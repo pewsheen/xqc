@@ -1,0 +1,12 @@
+{
+  "quota-auto-retry": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/quota_retry.py",
+        "timeout": 330
+      }
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+pub mod artifacts;
+pub mod error;
+pub mod governor;
+pub mod hub;
+pub mod ledger;
+pub mod quota;
+pub mod spellcaster;
+pub mod voice;
+pub mod worktree;
+
+pub use artifacts::{ArtifactServer, render_dark_markdown_html};
+pub use error::{CoreError, CoreResult};
+pub use governor::{GovernorConfig, GovernorDecision, HostTelemetry, SwarmGovernor};
+pub use hub::{
+    CustomizationHub, HubSyncReport, PROVIDER_DIRS, ProviderAssets, SkillEntry,
+    TARGET_SYNC_PROVIDERS, discover_skills, sync_workspace_hub,
+};
+pub use ledger::{Ledger, QuotaRetryRecord};
+pub use quota::{
+    QuotaConfig, QuotaEngine, RetryDecision, evaluate_failure, is_usage_limit_error,
+    parse_retry_after_seconds,
+};
+pub use spellcaster::{NormalizedPrompt, normalize_prompt};
+pub use voice::{MockSttProvider, SttProvider, VoicePipeline, WhisperCliStt};
+pub use worktree::{WorktreeHandle, WorktreeManager};

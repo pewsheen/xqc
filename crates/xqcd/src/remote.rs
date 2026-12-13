@@ -1,0 +1,176 @@
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use xqcode_adapters::find_binary_in_path;
+use xqcode_proto::{RemoteHostConfig, RemoteTransport};
+
+/// Build SSH command arguments to proxy `xqcd` NDJSON RPC over stdio (`ssh -T <target> xqcd serve-stdio`).
+pub fn build_ssh_stdio_args(target: &str) -> Vec<String> {
+    vec![
+        "ssh".to_string(),
+        "-T".to_string(),
+        target.to_string(),
+        "xqcd".to_string(),
+        "serve-stdio".to_string(),
+    ]
+}
+
+/// Discover online/offline Tailscale peers via `tailscale status --json` if `tailscale` is on PATH.
+/// Gracefully returns an empty `Vec` if the CLI is missing, fails, or times out.
+pub fn discover_tailscale_peers() -> Vec<RemoteHostConfig> {
+    let Some(bin_path) = find_binary_in_path("tailscale") else {
+        return Vec::new();
+    };
+
+    let Ok(mut child) = Command::new(bin_path)
+        .args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+
+    let stdout_thread = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let _ = stdout_thread.map(|h| h.join());
+                    return Vec::new();
+                }
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.map(|h| h.join());
+                    return Vec::new();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.map(|h| h.join());
+                return Vec::new();
+            }
+        }
+    }
+
+    let raw = stdout_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    parse_tailscale_status_json(&raw)
+}
+
+/// Parse `tailscale status --json` output into `RemoteHostConfig` entries.
+pub fn parse_tailscale_status_json(raw: &str) -> Vec<RemoteHostConfig> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(peers) = val.get("Peer").and_then(|p| p.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for peer in peers.values() {
+        let dns_name = peer
+            .get("DNSName")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('.').to_string())
+            .filter(|s| !s.is_empty());
+
+        let first_ip = peer
+            .get("TailscaleIPs")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.iter().find_map(|ip| ip.as_str()))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let host_name = peer
+            .get("HostName")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let name = host_name
+            .or_else(|| {
+                dns_name
+                    .as_deref()
+                    .and_then(|d| d.split('.').next())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| first_ip.clone())
+            .unwrap_or_else(|| "tailscale-peer".to_string());
+
+        let target = dns_name.or(first_ip).unwrap_or_else(|| name.clone());
+
+        let online = peer
+            .get("Online")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        out.push(RemoteHostConfig {
+            name,
+            transport: RemoteTransport::Tailscale,
+            target,
+            online,
+        });
+    }
+
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.target.cmp(&b.target)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_stdio_args_match_expected_format() {
+        assert_eq!(
+            build_ssh_stdio_args("dev@gpu-box"),
+            vec!["ssh", "-T", "dev@gpu-box", "xqcd", "serve-stdio"]
+        );
+    }
+
+    #[test]
+    fn parses_tailscale_status_json_peers() {
+        let json = r#"{
+            "Self": { "HostName": "laptop", "Online": true },
+            "Peer": {
+                "nodekey:b": {
+                    "HostName": "build-linux",
+                    "DNSName": "build-linux.tailnet.ts.net.",
+                    "TailscaleIPs": ["100.64.0.20"],
+                    "Online": false
+                },
+                "nodekey:a": {
+                    "HostName": "alpha-gpu",
+                    "DNSName": "alpha-gpu.tailnet.ts.net.",
+                    "TailscaleIPs": ["100.64.0.10"],
+                    "Online": true
+                }
+            }
+        }"#;
+        let peers = parse_tailscale_status_json(json);
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].name, "alpha-gpu");
+        assert_eq!(peers[0].transport, RemoteTransport::Tailscale);
+        assert_eq!(peers[0].target, "alpha-gpu.tailnet.ts.net");
+        assert!(peers[0].online);
+        assert_eq!(peers[1].name, "build-linux");
+        assert!(!peers[1].online);
+    }
+}

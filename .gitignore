@@ -1,0 +1,47 @@
+# Private specifications and internal docs (local only)
+/spec/
+/specs/
+/docs/
+*.spec.md
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Rust / Cargo
+/target/
+**/target/
+Cargo.lock
+
+# Node / Web / Tauri
+node_modules/
+dist/
+build/
+.turbo/
+.vite/
+*.tsbuildinfo
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime state, logs & scratch
+*.log
+.xqcode/
+.tmp/

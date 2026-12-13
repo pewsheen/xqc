@@ -1,0 +1,1621 @@
+mod client;
+
+use crate::client::{XqClient, default_socket_path};
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use uuid::Uuid;
+use xqcode_proto::{
+    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, DaemonRequest, DaemonStatusInfo,
+    HandoffPacket, ProviderStatus, QuotaPolicy, RemoteHostConfig, RemoteTransport, SessionId,
+    SessionInfo, SessionMode, SwarmId, SwarmPattern, SwarmRun,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "xqc",
+    version,
+    about = "Scriptable CLI for the xQcode orchestrator daemon (xqcd)"
+)]
+struct Cli {
+    /// Path to the local xqcd Unix socket (overrides XQCODE_SOCKET / ~/.xqcode/xqcd.sock)
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Connect to a remote xqcd daemon over SSH (`ssh -T <TARGET> xqcd serve-stdio`)
+    #[arg(long, global = true, value_name = "TARGET")]
+    ssh: Option<String>,
+
+    /// Emit raw JSON responses from xqcd
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Ping the daemon
+    Ping,
+    /// Show daemon status, artifact server URL, and providers
+    Status,
+    /// Manage the local xqcd daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+    /// List coding agent provider installation statuses
+    Providers,
+    /// Create a new agent or shell session
+    New(NewArgs),
+    /// List sessions ordered by the Attention Inbox
+    Ls,
+    /// Send a prompt to an existing session
+    Send(SendArgs),
+    /// Capture and print a session's screen buffer
+    Capture(CaptureArgs),
+    /// Print GUI chat transcript for a session
+    Messages(SessionTargetArgs),
+    /// Approve or deny a pending permission/question request
+    Approve(ApproveArgs),
+    /// Hand off a session to another agent or model
+    Handoff(HandoffArgs),
+    /// Terminate a session
+    Kill(SessionTargetArgs),
+    /// Manage multi-agent swarms
+    Swarm {
+        #[command(subcommand)]
+        action: SwarmCommand,
+    },
+    /// Inspect and sync skill hubs
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCommand,
+    },
+    /// Inspect and register artifacts
+    Artifacts {
+        #[command(subcommand)]
+        action: ArtifactsCommand,
+    },
+    /// Manage remote host configurations
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Start xqcd detached in the background and wait for ping
+    Start(DaemonStartArgs),
+}
+
+#[derive(Debug, Args)]
+struct DaemonStartArgs {
+    /// Path to the SQLite ledger database
+    #[arg(long, value_name = "PATH")]
+    db: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct NewArgs {
+    /// Session mode: gui or term
+    #[arg(long, default_value = "gui", value_parser = parse_session_mode, value_name = "MODE")]
+    mode: SessionMode,
+
+    /// Agent backend: agy, claude, codex, pi, opencode, shell, or mock
+    #[arg(long, default_value = "agy", value_parser = parse_agent_kind, value_name = "AGENT")]
+    agent: AgentKind,
+
+    /// Human-readable session label
+    #[arg(long, value_name = "NAME")]
+    label: Option<String>,
+
+    /// Workspace directory path (defaults to current working directory)
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+
+    /// Optional model identifier override
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+
+    /// Quota exhaustion policy: wait, pause, or failover:<agent>
+    #[arg(long, default_value = "wait", value_parser = parse_quota_policy, value_name = "POLICY")]
+    quota_policy: QuotaPolicy,
+
+    /// Optional explicit command to execute (`-- <CMD>...`)
+    #[arg(last = true, value_name = "CMD")]
+    command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct SendArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Prompt text to send
+    #[arg(required = true, num_args = 1..)]
+    prompt: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct CaptureArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Maximum number of bytes to return
+    #[arg(long, value_name = "N")]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+struct SessionTargetArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+}
+
+#[derive(Debug, Args)]
+struct ApproveArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Deny the pending action instead of approving it
+    #[arg(long)]
+    deny: bool,
+
+    /// Optional approval/denial note
+    #[arg(long, value_name = "TEXT")]
+    note: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct HandoffArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Target agent for handoff
+    #[arg(long, value_parser = parse_agent_kind, value_name = "AGENT")]
+    to: AgentKind,
+
+    /// Optional target model override
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+
+    /// Optional reason for handoff
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SwarmCommand {
+    /// Launch a multi-agent swarm
+    Start(SwarmStartArgs),
+    /// List active and historical swarms
+    Ls,
+    /// Roll back a swarm using its base commit checkpoint
+    Overcooked(SwarmTargetArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwarmPatternKind {
+    FanOut,
+    Tournament,
+    Rat,
+    RedTeam,
+}
+
+#[derive(Debug, Args)]
+struct SwarmStartArgs {
+    /// Mission description for the swarm
+    mission: String,
+
+    /// Workspace directory path (defaults to current working directory)
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+
+    /// Swarm orchestration pattern: fanout, tournament, rat, or redteam
+    #[arg(long, default_value = "fanout", value_parser = parse_swarm_pattern_kind, value_name = "PATTERN")]
+    pattern: SwarmPatternKind,
+
+    /// Number of tournament versions or rat fuzz seeds
+    #[arg(long, value_name = "N")]
+    versions: Option<usize>,
+
+    /// Comma-separated list of participating agents (e.g. agy,claude,codex)
+    #[arg(long, value_delimiter = ',', value_parser = parse_agent_kind, value_name = "AGENTS")]
+    agents: Vec<AgentKind>,
+}
+
+#[derive(Debug, Args)]
+struct SwarmTargetArgs {
+    /// Swarm UUID (or unique prefix)
+    swarm_id: String,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsCommand {
+    /// List discovered skills for a workspace
+    Ls(WorkspaceOptArgs),
+    /// Synchronize the shared skills hub for a workspace
+    Sync(WorkspaceOptArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkspaceOptArgs {
+    /// Workspace directory path (defaults to current working directory)
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ArtifactsCommand {
+    /// List registered artifacts
+    Ls,
+    /// Register a new artifact with the daemon
+    Add(ArtifactsAddArgs),
+}
+
+#[derive(Debug, Args)]
+struct ArtifactsAddArgs {
+    /// Artifact title
+    title: String,
+
+    /// Path to the artifact file or directory
+    path: String,
+
+    /// Artifact kind: markdown, html, webapp, diff, screenshot, or replay_seed
+    #[arg(long, default_value = "markdown", value_parser = parse_artifact_kind, value_name = "KIND")]
+    kind: ArtifactKind,
+
+    /// Optional owning session UUID
+    #[arg(long, value_name = "SESSION_ID")]
+    session: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteCommand {
+    /// List configured remote hosts
+    Ls,
+    /// Add a remote host configuration
+    Add(RemoteAddArgs),
+}
+
+#[derive(Debug, Args)]
+struct RemoteAddArgs {
+    /// Friendly name for the remote host
+    name: String,
+
+    /// Transport type: ssh or tailscale
+    #[arg(value_parser = parse_remote_transport)]
+    transport: RemoteTransport,
+
+    /// Target host (e.g. user@host or tailscale node)
+    target: String,
+}
+
+fn parse_session_mode(raw: &str) -> std::result::Result<SessionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gui" => Ok(SessionMode::Gui),
+        "term" | "terminal" => Ok(SessionMode::Terminal),
+        _ => Err(format!(
+            "invalid session mode '{raw}'; expected one of: gui, term"
+        )),
+    }
+}
+
+fn parse_agent_kind(raw: &str) -> std::result::Result<AgentKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" => Ok(AgentKind::Agy),
+        "claude" => Ok(AgentKind::Claude),
+        "codex" => Ok(AgentKind::Codex),
+        "pi" => Ok(AgentKind::Pi),
+        "opencode" | "open_code" | "open-code" => Ok(AgentKind::OpenCode),
+        "shell" => Ok(AgentKind::Shell),
+        "mock" => Ok(AgentKind::Mock),
+        _ => Err(format!(
+            "invalid agent '{raw}'; expected one of: agy, claude, codex, pi, opencode, shell, mock"
+        )),
+    }
+}
+
+fn parse_quota_policy(raw: &str) -> std::result::Result<QuotaPolicy, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "wait" | "wait_and_retry" | "wait-and-retry" => Ok(QuotaPolicy::WaitAndRetry),
+        "pause" | "checkpoint_and_pause" | "checkpoint-and-pause" => {
+            Ok(QuotaPolicy::CheckpointAndPause)
+        }
+        _ if lower.starts_with("failover:") => {
+            let agent_str = &trimmed["failover:".len()..];
+            let fallback = parse_agent_kind(agent_str)?;
+            Ok(QuotaPolicy::FailoverModel { fallback })
+        }
+        _ => Err(format!(
+            "invalid quota policy '{raw}'; expected wait, pause, or failover:<agent>"
+        )),
+    }
+}
+
+fn parse_swarm_pattern_kind(raw: &str) -> std::result::Result<SwarmPatternKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fanout" | "parallel" | "parallel_fan_out" => Ok(SwarmPatternKind::FanOut),
+        "tournament" | "best_of_n" | "best-of-n" | "megacook" => Ok(SwarmPatternKind::Tournament),
+        "rat" | "fuzz" | "adversarial_rat_fuzz" => Ok(SwarmPatternKind::Rat),
+        "redteam" | "red_team" | "red-team" | "cross_model_red_team" => {
+            Ok(SwarmPatternKind::RedTeam)
+        }
+        _ => Err(format!(
+            "invalid swarm pattern '{raw}'; expected one of: fanout, tournament, rat, redteam"
+        )),
+    }
+}
+
+fn parse_artifact_kind(raw: &str) -> std::result::Result<ArtifactKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "markdown" | "md" => Ok(ArtifactKind::Markdown),
+        "html" | "html_single_file" | "html-single-file" => Ok(ArtifactKind::HtmlSingleFile),
+        "webapp" | "web_app_dir" | "web-app-dir" => Ok(ArtifactKind::WebAppDir),
+        "diff" => Ok(ArtifactKind::Diff),
+        "screenshot" | "png" => Ok(ArtifactKind::Screenshot),
+        "replay_seed" | "replay-seed" | "seed" => Ok(ArtifactKind::ReplaySeed),
+        _ => Err(format!(
+            "invalid artifact kind '{raw}'; expected one of: markdown, html, webapp, diff, screenshot, replay_seed"
+        )),
+    }
+}
+
+fn parse_remote_transport(raw: &str) -> std::result::Result<RemoteTransport, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ssh" => Ok(RemoteTransport::Ssh),
+        "tailscale" | "ts" => Ok(RemoteTransport::Tailscale),
+        "local" => Ok(RemoteTransport::Local),
+        _ => Err(format!(
+            "invalid remote transport '{raw}'; expected ssh or tailscale"
+        )),
+    }
+}
+
+fn resolve_socket_path(cli_socket: Option<&Path>) -> PathBuf {
+    cli_socket
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_socket_path)
+}
+
+fn resolve_workspace_path(workspace: Option<PathBuf>) -> Result<String> {
+    let path = match workspace {
+        Some(p) => p,
+        None => std::env::current_dir().context("failed to determine current directory")?,
+    };
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn resolve_xqcd_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(if cfg!(windows) { "xqcd.exe" } else { "xqcd" });
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("xqcd")
+}
+
+async fn connect_client(cli: &Cli) -> Result<XqClient> {
+    if cli.ssh.is_some() && cli.socket.is_some() {
+        bail!("cannot specify both --ssh and --socket");
+    }
+    if let Some(target) = &cli.ssh {
+        XqClient::connect_ssh(target).await
+    } else {
+        let socket_path = resolve_socket_path(cli.socket.as_deref());
+        XqClient::connect_unix(&socket_path).await
+    }
+}
+
+fn extract_list<T: DeserializeOwned>(data: &serde_json::Value, key: &str) -> Result<Vec<T>> {
+    if data.is_array() {
+        return serde_json::from_value(data.clone())
+            .with_context(|| format!("failed to decode {key} list"));
+    }
+    if let Some(inner) = data.get(key) {
+        return serde_json::from_value(inner.clone())
+            .with_context(|| format!("failed to decode '{key}' list"));
+    }
+    bail!("unexpected response shape for {key}: {data}");
+}
+
+fn extract_object<T: DeserializeOwned>(data: &serde_json::Value, key: &str) -> Option<T> {
+    serde_json::from_value::<T>(data.clone()).ok().or_else(|| {
+        data.get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    })
+}
+
+async fn resolve_session_id(client: &mut XqClient, raw: &str) -> Result<SessionId> {
+    let trimmed = raw.trim();
+    if let Ok(id) = Uuid::parse_str(trimmed) {
+        return Ok(id);
+    }
+
+    let data = client.call(DaemonRequest::ListSessions).await?;
+    let sessions: Vec<SessionInfo> = extract_list(&data, "sessions")?;
+    let prefix = trimmed.to_ascii_lowercase();
+    let matches: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|s| s.id.to_string().to_ascii_lowercase().starts_with(&prefix))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].id),
+        0 => bail!("no session found matching '{raw}'"),
+        n => bail!("ambiguous session prefix '{raw}' matched {n} sessions"),
+    }
+}
+
+async fn resolve_swarm_id(client: &mut XqClient, raw: &str) -> Result<SwarmId> {
+    let trimmed = raw.trim();
+    if let Ok(id) = Uuid::parse_str(trimmed) {
+        return Ok(id);
+    }
+
+    let data = client.call(DaemonRequest::ListSwarms).await?;
+    let swarms: Vec<SwarmRun> = extract_list(&data, "swarms")?;
+    let prefix = trimmed.to_ascii_lowercase();
+    let matches: Vec<&SwarmRun> = swarms
+        .iter()
+        .filter(|s| s.id.to_string().to_ascii_lowercase().starts_with(&prefix))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].id),
+        0 => bail!("no swarm found matching '{raw}'"),
+        n => bail!("ambiguous swarm prefix '{raw}' matched {n} swarms"),
+    }
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (idx, cell) in row.iter().enumerate() {
+            if idx < widths.len() {
+                widths[idx] = widths[idx].max(cell.len());
+            }
+        }
+    }
+
+    let format_row = |cells: &[String]| -> String {
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let width = widths.get(i).copied().unwrap_or(0);
+                if i + 1 == cells.len() {
+                    cell.clone()
+                } else {
+                    format!("{cell:<width$}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    let header_cells: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
+    println!("{}", format_row(&header_cells));
+    let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    println!("{}", sep.join("-+-"));
+    for row in rows {
+        println!("{}", format_row(row));
+    }
+}
+
+fn print_json(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn mode_str(mode: SessionMode) -> &'static str {
+    match mode {
+        SessionMode::Gui => "gui",
+        SessionMode::Terminal => "term",
+    }
+}
+
+fn artifact_kind_str(kind: ArtifactKind) -> &'static str {
+    match kind {
+        ArtifactKind::Markdown => "markdown",
+        ArtifactKind::HtmlSingleFile => "html",
+        ArtifactKind::WebAppDir => "webapp",
+        ArtifactKind::Diff => "diff",
+        ArtifactKind::Screenshot => "screenshot",
+        ArtifactKind::ReplaySeed => "replay_seed",
+    }
+}
+
+fn transport_str(transport: RemoteTransport) -> &'static str {
+    match transport {
+        RemoteTransport::Local => "local",
+        RemoteTransport::Ssh => "ssh",
+        RemoteTransport::Tailscale => "tailscale",
+    }
+}
+
+fn chat_role_str(role: ChatRole) -> &'static str {
+    match role {
+        ChatRole::User => "user",
+        ChatRole::Assistant => "assistant",
+        ChatRole::Thought => "thought",
+        ChatRole::ToolCall => "tool_call",
+        ChatRole::ToolResult => "tool_result",
+        ChatRole::System => "system",
+        ChatRole::ApprovalRequest => "approval_request",
+    }
+}
+
+fn pattern_summary(pattern: &SwarmPattern) -> String {
+    match pattern {
+        SwarmPattern::ParallelFanOut => "fanout".to_string(),
+        SwarmPattern::TournamentBestOfN { versions } => format!("tournament({versions})"),
+        SwarmPattern::AdversarialRatFuzz { seeds } => format!("rat({seeds})"),
+        SwarmPattern::CrossModelRedTeam => "redteam".to_string(),
+    }
+}
+
+fn print_providers_table(providers: &[ProviderStatus]) {
+    if providers.is_empty() {
+        println!("No providers reported.");
+        return;
+    }
+    let rows: Vec<Vec<String>> = providers
+        .iter()
+        .map(|p| {
+            vec![
+                p.agent.as_str().to_string(),
+                p.agent.display_name().to_string(),
+                p.binary_name.clone(),
+                if p.installed { "yes" } else { "no" }.to_string(),
+                p.version.clone().unwrap_or_else(|| "-".to_string()),
+                p.binary_path.clone().unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "AGENT",
+            "PROVIDER",
+            "BINARY",
+            "INSTALLED",
+            "VERSION",
+            "PATH",
+        ],
+        &rows,
+    );
+}
+
+fn decode_capture_payload(data: &serde_json::Value) -> Result<String> {
+    use base64::Engine;
+
+    let decode_b64 = |b64: &str| -> Result<String> {
+        let cleaned = b64.trim();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(cleaned))
+            .context("failed to decode base64 screen capture")?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    match data {
+        serde_json::Value::String(s) => decode_b64(s),
+        serde_json::Value::Object(map) => {
+            for key in [
+                "data_b64",
+                "screen_b64",
+                "capture_b64",
+                "content_b64",
+                "output_b64",
+                "b64",
+            ] {
+                if let Some(val) = map.get(key).and_then(|v| v.as_str()) {
+                    return decode_b64(val);
+                }
+            }
+            for key in ["text", "screen", "capture", "content", "output"] {
+                if let Some(val) = map.get(key).and_then(|v| v.as_str()) {
+                    return Ok(val.to_string());
+                }
+            }
+            Ok(serde_json::to_string_pretty(data)?)
+        }
+        _ => Ok(serde_json::to_string_pretty(data)?),
+    }
+}
+
+async fn handle_daemon_start(
+    socket_override: Option<&Path>,
+    db: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let socket_path = resolve_socket_path(socket_override);
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create socket parent directory {}",
+                parent.display()
+            )
+        })?;
+    }
+
+    if let Ok(mut client) = XqClient::connect_unix(&socket_path).await
+        && client.call(DaemonRequest::Ping).await.is_ok()
+    {
+        if json_out {
+            print_json(&serde_json::json!({
+                "status": "already_running",
+                "socket_path": socket_path.display().to_string(),
+            }))?;
+        } else {
+            println!("xqcd is already running at {}", socket_path.display());
+        }
+        return Ok(());
+    }
+
+    let xqcd_bin = resolve_xqcd_binary();
+    let mut cmd = std::process::Command::new(&xqcd_bin);
+    cmd.arg("serve")
+        .arg("--socket")
+        .arg(&socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(db_path) = db {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create db parent directory {}", parent.display())
+            })?;
+        }
+        cmd.arg("--db").arg(db_path);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn xqcd using '{}'", xqcd_bin.display()))?;
+    let pid = child.id();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(mut client) = XqClient::connect_unix(&socket_path).await
+            && client.call(DaemonRequest::Ping).await.is_ok()
+        {
+            if json_out {
+                print_json(&serde_json::json!({
+                    "status": "started",
+                    "pid": pid,
+                    "socket_path": socket_path.display().to_string(),
+                }))?;
+            } else {
+                println!(
+                    "Started xqcd (pid {pid}) listening on {}",
+                    socket_path.display()
+                );
+            }
+            return Ok(());
+        }
+
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to poll xqcd child process status")?
+        {
+            bail!("xqcd exited prematurely with status {status}");
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "timed out after 3s waiting for xqcd at {} to respond to ping",
+                socket_path.display()
+            );
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if let Command::Daemon {
+        action: DaemonCommand::Start(args),
+    } = &cli.command
+    {
+        if cli.ssh.is_some() {
+            bail!("`xqc daemon start` only supports local Unix sockets (omit --ssh)");
+        }
+        return handle_daemon_start(cli.socket.as_deref(), args.db.as_deref(), cli.json).await;
+    }
+
+    let mut client = connect_client(&cli).await?;
+
+    match cli.command {
+        Command::Daemon { .. } => unreachable!("handled above"),
+        Command::Ping => {
+            let data = client.call(DaemonRequest::Ping).await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                println!("pong");
+            }
+        }
+        Command::Status => {
+            let data = client.call(DaemonRequest::DaemonStatus).await?;
+            if cli.json {
+                print_json(&data)?;
+            } else if let Some(status) = extract_object::<DaemonStatusInfo>(&data, "status") {
+                println!("xqcd v{} (pid {})", status.version, status.pid);
+                println!("Socket:          {}", status.socket_path);
+                println!(
+                    "Artifact Server: {}",
+                    status.artifact_server_url.as_deref().unwrap_or("(none)")
+                );
+                println!("Active Sessions: {}", status.active_sessions);
+                println!("Active Swarms:   {}", status.active_swarms);
+                println!("Uptime:          {}s", status.uptime_secs);
+                if !status.providers.is_empty() {
+                    println!();
+                    print_providers_table(&status.providers);
+                }
+            } else {
+                print_json(&data)?;
+            }
+        }
+        Command::Providers => {
+            let data = client.call(DaemonRequest::ListProviders).await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                let providers: Vec<ProviderStatus> = extract_list(&data, "providers")?;
+                print_providers_table(&providers);
+            }
+        }
+        Command::New(args) => {
+            let workspace_path = resolve_workspace_path(args.workspace)?;
+            let command = if args.command.is_empty() {
+                None
+            } else {
+                Some(args.command)
+            };
+            let data = client
+                .call(DaemonRequest::CreateSession {
+                    label: args.label,
+                    workspace_path,
+                    mode: args.mode,
+                    agent: args.agent,
+                    model: args.model,
+                    command,
+                    parent_id: None,
+                    die_with_parent: false,
+                    quota_policy: args.quota_policy,
+                    cols: None,
+                    rows: None,
+                })
+                .await?;
+
+            if cli.json {
+                print_json(&data)?;
+            } else if let Some(session) = extract_object::<SessionInfo>(&data, "session") {
+                println!(
+                    "Created session {} ({}, {}, {}) label={:?} workspace={}",
+                    session.id,
+                    session.state.badge(),
+                    mode_str(session.mode),
+                    session.agent.as_str(),
+                    session.label,
+                    session.workspace_path
+                );
+            } else {
+                print_json(&data)?;
+            }
+        }
+        Command::Ls => {
+            let data = client.call(DaemonRequest::ListSessions).await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                let mut sessions: Vec<SessionInfo> = extract_list(&data, "sessions")?;
+                sessions.sort_by(|a, b| {
+                    a.state
+                        .inbox_priority()
+                        .cmp(&b.state.inbox_priority())
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+                if sessions.is_empty() {
+                    println!("No active sessions.");
+                } else {
+                    let rows: Vec<Vec<String>> = sessions
+                        .iter()
+                        .map(|s| {
+                            vec![
+                                s.id.to_string(),
+                                s.state.badge().to_string(),
+                                mode_str(s.mode).to_string(),
+                                s.agent.as_str().to_string(),
+                                s.label.clone(),
+                                format!("${:.4}", s.telemetry.estimated_cost_usd),
+                                s.cwd.clone().unwrap_or_else(|| s.workspace_path.clone()),
+                            ]
+                        })
+                        .collect();
+                    print_table(
+                        &["ID", "STATE", "MODE", "AGENT", "LABEL", "COST", "CWD"],
+                        &rows,
+                    );
+                }
+            }
+        }
+        Command::Send(args) => {
+            let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+            let prompt = args.prompt.join(" ");
+            let data = client
+                .call(DaemonRequest::SendPrompt { session_id, prompt })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                println!("Sent prompt to session {session_id}");
+            }
+        }
+        Command::Capture(args) => {
+            let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+            let data = client
+                .call(DaemonRequest::CaptureScreen {
+                    session_id,
+                    max_bytes: args.max_bytes,
+                })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                let text = decode_capture_payload(&data)?;
+                if text.ends_with('\n') || text.is_empty() {
+                    print!("{text}");
+                } else {
+                    println!("{text}");
+                }
+            }
+        }
+        Command::Messages(args) => {
+            let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+            let data = client
+                .call(DaemonRequest::GetMessages { session_id })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                let messages: Vec<ChatMessage> = extract_list(&data, "messages")?;
+                if messages.is_empty() {
+                    println!("No chat messages for session {session_id}.");
+                } else {
+                    for msg in &messages {
+                        let ts = msg.created_at.format("%H:%M:%S");
+                        let role = chat_role_str(msg.role);
+                        if let Some(tool) = &msg.tool_name {
+                            println!("[{ts}] {role}({tool}): {}", msg.content);
+                        } else {
+                            println!("[{ts}] {role}: {}", msg.content);
+                        }
+                    }
+                }
+            }
+        }
+        Command::Approve(args) => {
+            let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+            let approved = !args.deny;
+            let data = client
+                .call(DaemonRequest::ApproveAction {
+                    session_id,
+                    approved,
+                    note: args.note,
+                })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                let verb = if approved { "Approved" } else { "Denied" };
+                println!("{verb} pending action for session {session_id}");
+            }
+        }
+        Command::Handoff(args) => {
+            let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+            let data = client
+                .call(DaemonRequest::HandoffSession {
+                    session_id,
+                    target_agent: args.to,
+                    target_model: args.model,
+                    reason: args.reason,
+                })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else if let Some(packet) = extract_object::<HandoffPacket>(&data, "packet") {
+                print!("{}", packet.render_markdown());
+            } else {
+                println!("Handed off session {session_id} to {}", args.to.as_str());
+            }
+        }
+        Command::Kill(args) => {
+            let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+            let data = client
+                .call(DaemonRequest::KillSession { session_id })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                println!("Killed session {session_id}");
+            }
+        }
+        Command::Swarm { action } => match action {
+            SwarmCommand::Start(args) => {
+                if let Some(0) = args.versions {
+                    bail!("--versions must be at least 1");
+                }
+                let workspace_path = resolve_workspace_path(args.workspace)?;
+                let pattern = match args.pattern {
+                    SwarmPatternKind::FanOut => SwarmPattern::ParallelFanOut,
+                    SwarmPatternKind::Tournament => SwarmPattern::TournamentBestOfN {
+                        versions: args.versions.unwrap_or(3),
+                    },
+                    SwarmPatternKind::Rat => SwarmPattern::AdversarialRatFuzz {
+                        seeds: args.versions.unwrap_or(5),
+                    },
+                    SwarmPatternKind::RedTeam => SwarmPattern::CrossModelRedTeam,
+                };
+                let agents = if args.agents.is_empty() {
+                    vec![AgentKind::Agy, AgentKind::Claude, AgentKind::Codex]
+                } else {
+                    args.agents
+                };
+                let data = client
+                    .call(DaemonRequest::StartSwarm {
+                        mission: args.mission,
+                        workspace_path,
+                        pattern,
+                        agents,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(swarm) = extract_object::<SwarmRun>(&data, "swarm") {
+                    println!(
+                        "Started swarm {} ({}) with {} worker(s)",
+                        swarm.id,
+                        pattern_summary(&swarm.pattern),
+                        swarm.workers.len()
+                    );
+                } else {
+                    print_json(&data)?;
+                }
+            }
+            SwarmCommand::Ls => {
+                let data = client.call(DaemonRequest::ListSwarms).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let swarms: Vec<SwarmRun> = extract_list(&data, "swarms")?;
+                    if swarms.is_empty() {
+                        println!("No swarms found.");
+                    } else {
+                        let rows: Vec<Vec<String>> = swarms
+                            .iter()
+                            .map(|s| {
+                                vec![
+                                    s.id.to_string(),
+                                    pattern_summary(&s.pattern),
+                                    s.workers.len().to_string(),
+                                    s.base_commit.clone(),
+                                    s.mission.clone(),
+                                ]
+                            })
+                            .collect();
+                        print_table(
+                            &["ID", "PATTERN", "WORKERS", "BASE COMMIT", "MISSION"],
+                            &rows,
+                        );
+                    }
+                }
+            }
+            SwarmCommand::Overcooked(args) => {
+                let swarm_id = resolve_swarm_id(&mut client, &args.swarm_id).await?;
+                let data = client
+                    .call(DaemonRequest::OvercookedRollback { swarm_id })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("Rolled back swarm {swarm_id}");
+                }
+            }
+        },
+        Command::Skills { action } => match action {
+            SkillsCommand::Ls(args) => {
+                let workspace_path = resolve_workspace_path(args.workspace)?;
+                let data = client
+                    .call(DaemonRequest::ListSkills { workspace_path })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_skills_output(&data)?;
+                }
+            }
+            SkillsCommand::Sync(args) => {
+                let workspace_path = resolve_workspace_path(args.workspace)?;
+                let data = client
+                    .call(DaemonRequest::SyncHub { workspace_path })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_skills_sync_output(&data)?;
+                }
+            }
+        },
+        Command::Artifacts { action } => match action {
+            ArtifactsCommand::Ls => {
+                let data = client.call(DaemonRequest::ListArtifacts).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let artifacts: Vec<ArtifactRef> = extract_list(&data, "artifacts")?;
+                    if artifacts.is_empty() {
+                        println!("No artifacts registered.");
+                    } else {
+                        let rows: Vec<Vec<String>> = artifacts
+                            .iter()
+                            .map(|a| {
+                                vec![
+                                    a.id.to_string(),
+                                    artifact_kind_str(a.kind).to_string(),
+                                    a.title.clone(),
+                                    a.path.clone(),
+                                    a.preview_url.clone().unwrap_or_else(|| "-".to_string()),
+                                ]
+                            })
+                            .collect();
+                        print_table(&["ID", "KIND", "TITLE", "PATH", "PREVIEW URL"], &rows);
+                    }
+                }
+            }
+            ArtifactsCommand::Add(args) => {
+                let session_id = match &args.session {
+                    Some(raw) => Some(resolve_session_id(&mut client, raw).await?),
+                    None => None,
+                };
+                let data = client
+                    .call(DaemonRequest::RegisterArtifact {
+                        session_id,
+                        title: args.title,
+                        kind: args.kind,
+                        path: args.path,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(artifact) = extract_object::<ArtifactRef>(&data, "artifact") {
+                    println!(
+                        "Registered artifact {} ({}) {}",
+                        artifact.id,
+                        artifact_kind_str(artifact.kind),
+                        artifact.title
+                    );
+                } else {
+                    print_json(&data)?;
+                }
+            }
+        },
+        Command::Remote { action } => match action {
+            RemoteCommand::Ls => {
+                let data = client.call(DaemonRequest::ListRemotes).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let remotes: Vec<RemoteHostConfig> = extract_list(&data, "remotes")?;
+                    if remotes.is_empty() {
+                        println!("No remote hosts configured.");
+                    } else {
+                        let rows: Vec<Vec<String>> = remotes
+                            .iter()
+                            .map(|r| {
+                                vec![
+                                    r.name.clone(),
+                                    transport_str(r.transport).to_string(),
+                                    r.target.clone(),
+                                    if r.online { "yes" } else { "no" }.to_string(),
+                                ]
+                            })
+                            .collect();
+                        print_table(&["NAME", "TRANSPORT", "TARGET", "ONLINE"], &rows);
+                    }
+                }
+            }
+            RemoteCommand::Add(args) => {
+                let data = client
+                    .call(DaemonRequest::AddRemote {
+                        name: args.name,
+                        transport: args.transport,
+                        target: args.target,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(remote) = extract_object::<RemoteHostConfig>(&data, "remote") {
+                    println!(
+                        "Added remote {} ({} -> {})",
+                        remote.name,
+                        transport_str(remote.transport),
+                        remote.target
+                    );
+                } else {
+                    print_json(&data)?;
+                }
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn print_skills_output(data: &serde_json::Value) -> Result<()> {
+    let items = if let Some(arr) = data.as_array() {
+        arr
+    } else if let Some(arr) = data.get("skills").and_then(|v| v.as_array()) {
+        arr
+    } else {
+        return print_json(data);
+    };
+
+    if items.is_empty() {
+        println!("No skills found.");
+        return Ok(());
+    }
+
+    if items.iter().all(|item| item.is_string()) {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                println!("{s}");
+            }
+        }
+        return Ok(());
+    }
+
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|item| {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-")
+                .to_string();
+            let source = item
+                .get("source")
+                .or_else(|| item.get("scope"))
+                .or_else(|| item.get("provider"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-")
+                .to_string();
+            let desc = item
+                .get("description")
+                .or_else(|| item.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            vec![name, source, desc]
+        })
+        .collect();
+    print_table(&["NAME", "SOURCE", "DESCRIPTION"], &rows);
+    Ok(())
+}
+
+fn print_skills_sync_output(data: &serde_json::Value) -> Result<()> {
+    if let Some(msg) = data.get("message").and_then(|v| v.as_str()) {
+        println!("{msg}");
+        return Ok(());
+    }
+    if data.is_null() {
+        println!("Skills hub synced.");
+        return Ok(());
+    }
+    print_json(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_definition_passes_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parse_agent_kind_supports_all_variants() {
+        assert_eq!(parse_agent_kind("agy").unwrap(), AgentKind::Agy);
+        assert_eq!(parse_agent_kind("Claude").unwrap(), AgentKind::Claude);
+        assert_eq!(parse_agent_kind("codex").unwrap(), AgentKind::Codex);
+        assert_eq!(parse_agent_kind("pi").unwrap(), AgentKind::Pi);
+        assert_eq!(parse_agent_kind("opencode").unwrap(), AgentKind::OpenCode);
+        assert_eq!(parse_agent_kind("open_code").unwrap(), AgentKind::OpenCode);
+        assert_eq!(parse_agent_kind("shell").unwrap(), AgentKind::Shell);
+        assert_eq!(parse_agent_kind("mock").unwrap(), AgentKind::Mock);
+        assert!(parse_agent_kind("unknown").is_err());
+    }
+
+    #[test]
+    fn parse_quota_policy_supports_all_variants() {
+        assert_eq!(
+            parse_quota_policy("wait").unwrap(),
+            QuotaPolicy::WaitAndRetry
+        );
+        assert_eq!(
+            parse_quota_policy("pause").unwrap(),
+            QuotaPolicy::CheckpointAndPause
+        );
+        assert_eq!(
+            parse_quota_policy("failover:claude").unwrap(),
+            QuotaPolicy::FailoverModel {
+                fallback: AgentKind::Claude
+            }
+        );
+        assert_eq!(
+            parse_quota_policy("failover:opencode").unwrap(),
+            QuotaPolicy::FailoverModel {
+                fallback: AgentKind::OpenCode
+            }
+        );
+        assert!(parse_quota_policy("failover:bad").is_err());
+        assert!(parse_quota_policy("failover:").is_err());
+        assert!(parse_quota_policy("retry").is_err());
+    }
+
+    #[test]
+    fn parse_other_cli_enums() {
+        assert_eq!(parse_session_mode("gui").unwrap(), SessionMode::Gui);
+        assert_eq!(parse_session_mode("term").unwrap(), SessionMode::Terminal);
+        assert!(parse_session_mode("web").is_err());
+
+        assert_eq!(
+            parse_swarm_pattern_kind("fanout").unwrap(),
+            SwarmPatternKind::FanOut
+        );
+        assert_eq!(
+            parse_swarm_pattern_kind("tournament").unwrap(),
+            SwarmPatternKind::Tournament
+        );
+        assert_eq!(
+            parse_swarm_pattern_kind("rat").unwrap(),
+            SwarmPatternKind::Rat
+        );
+        assert_eq!(
+            parse_swarm_pattern_kind("redteam").unwrap(),
+            SwarmPatternKind::RedTeam
+        );
+        assert!(parse_swarm_pattern_kind("solo").is_err());
+
+        assert_eq!(
+            parse_artifact_kind("markdown").unwrap(),
+            ArtifactKind::Markdown
+        );
+        assert_eq!(
+            parse_artifact_kind("html").unwrap(),
+            ArtifactKind::HtmlSingleFile
+        );
+        assert_eq!(
+            parse_artifact_kind("webapp").unwrap(),
+            ArtifactKind::WebAppDir
+        );
+        assert_eq!(parse_artifact_kind("diff").unwrap(), ArtifactKind::Diff);
+        assert_eq!(
+            parse_artifact_kind("screenshot").unwrap(),
+            ArtifactKind::Screenshot
+        );
+        assert_eq!(
+            parse_artifact_kind("replay_seed").unwrap(),
+            ArtifactKind::ReplaySeed
+        );
+        assert!(parse_artifact_kind("video").is_err());
+
+        assert_eq!(parse_remote_transport("ssh").unwrap(), RemoteTransport::Ssh);
+        assert_eq!(
+            parse_remote_transport("tailscale").unwrap(),
+            RemoteTransport::Tailscale
+        );
+        assert!(parse_remote_transport("http").is_err());
+    }
+
+    #[test]
+    fn cli_parses_core_daemon_and_session_commands() {
+        let cli = Cli::try_parse_from(["xqc", "--json", "ping"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.command, Command::Ping));
+
+        let cli = Cli::try_parse_from(["xqc", "--socket", "/tmp/xq.sock", "status"]).unwrap();
+        assert_eq!(cli.socket, Some(PathBuf::from("/tmp/xq.sock")));
+        assert!(matches!(cli.command, Command::Status));
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "daemon",
+            "start",
+            "--socket",
+            "/tmp/d.sock",
+            "--db",
+            "/tmp/d.db",
+        ])
+        .unwrap();
+        assert_eq!(cli.socket, Some(PathBuf::from("/tmp/d.sock")));
+        match cli.command {
+            Command::Daemon {
+                action: DaemonCommand::Start(args),
+            } => assert_eq!(args.db, Some(PathBuf::from("/tmp/d.db"))),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "--ssh", "alice@devbox", "providers"]).unwrap();
+        assert_eq!(cli.ssh.as_deref(), Some("alice@devbox"));
+        assert!(matches!(cli.command, Command::Providers));
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "new",
+            "--mode",
+            "term",
+            "--agent",
+            "claude",
+            "--label",
+            "worker1",
+            "--workspace",
+            "/tmp/repo",
+            "--model",
+            "claude-sonnet-4-5",
+            "--quota-policy",
+            "failover:codex",
+            "--",
+            "bash",
+            "-lc",
+            "echo hi",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::New(args) => {
+                assert_eq!(args.mode, SessionMode::Terminal);
+                assert_eq!(args.agent, AgentKind::Claude);
+                assert_eq!(args.label.as_deref(), Some("worker1"));
+                assert_eq!(args.workspace, Some(PathBuf::from("/tmp/repo")));
+                assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-5"));
+                assert_eq!(
+                    args.quota_policy,
+                    QuotaPolicy::FailoverModel {
+                        fallback: AgentKind::Codex
+                    }
+                );
+                assert_eq!(args.command, vec!["bash", "-lc", "echo hi"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "ls"]).unwrap();
+        assert!(matches!(cli.command, Command::Ls));
+    }
+
+    #[test]
+    fn cli_parses_session_interaction_commands() {
+        let sid = Uuid::now_v7().to_string();
+
+        let cli = Cli::try_parse_from(["xqc", "send", &sid, "fix", "all", "tests"]).unwrap();
+        match cli.command {
+            Command::Send(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.prompt, vec!["fix", "all", "tests"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "capture", &sid, "--max-bytes", "8192"]).unwrap();
+        match cli.command {
+            Command::Capture(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.max_bytes, Some(8192));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "messages", &sid]).unwrap();
+        match cli.command {
+            Command::Messages(args) => assert_eq!(args.session_id, sid),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "approve", &sid, "--deny", "--note", "needs review"])
+            .unwrap();
+        match cli.command {
+            Command::Approve(args) => {
+                assert_eq!(args.session_id, sid);
+                assert!(args.deny);
+                assert_eq!(args.note.as_deref(), Some("needs review"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "handoff",
+            &sid,
+            "--to",
+            "codex",
+            "--model",
+            "gpt-5",
+            "--reason",
+            "context full",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Handoff(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.to, AgentKind::Codex);
+                assert_eq!(args.model.as_deref(), Some("gpt-5"));
+                assert_eq!(args.reason.as_deref(), Some("context full"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "kill", &sid]).unwrap();
+        match cli.command {
+            Command::Kill(args) => assert_eq!(args.session_id, sid),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_swarm_skills_artifacts_and_remote_commands() {
+        let id = Uuid::now_v7().to_string();
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "swarm",
+            "start",
+            "ship feature",
+            "--workspace",
+            "/tmp/ws",
+            "--pattern",
+            "tournament",
+            "--versions",
+            "4",
+            "--agents",
+            "agy,claude,codex",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Swarm {
+                action: SwarmCommand::Start(args),
+            } => {
+                assert_eq!(args.mission, "ship feature");
+                assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws")));
+                assert_eq!(args.pattern, SwarmPatternKind::Tournament);
+                assert_eq!(args.versions, Some(4));
+                assert_eq!(
+                    args.agents,
+                    vec![AgentKind::Agy, AgentKind::Claude, AgentKind::Codex]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "swarm", "ls"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Swarm {
+                action: SwarmCommand::Ls
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["xqc", "swarm", "overcooked", &id]).unwrap();
+        match cli.command {
+            Command::Swarm {
+                action: SwarmCommand::Overcooked(args),
+            } => assert_eq!(args.swarm_id, id),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "skills", "ls", "--workspace", "/tmp/ws"]).unwrap();
+        match cli.command {
+            Command::Skills {
+                action: SkillsCommand::Ls(args),
+            } => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "skills", "sync", "--workspace", "/tmp/ws"]).unwrap();
+        match cli.command {
+            Command::Skills {
+                action: SkillsCommand::Sync(args),
+            } => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "artifacts", "ls"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Artifacts {
+                action: ArtifactsCommand::Ls
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "artifacts",
+            "add",
+            "Report",
+            "/tmp/report.md",
+            "--kind",
+            "markdown",
+            "--session",
+            &id,
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Artifacts {
+                action: ArtifactsCommand::Add(args),
+            } => {
+                assert_eq!(args.title, "Report");
+                assert_eq!(args.path, "/tmp/report.md");
+                assert_eq!(args.kind, ArtifactKind::Markdown);
+                assert_eq!(args.session.as_deref(), Some(id.as_str()));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "remote", "ls"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Remote {
+                action: RemoteCommand::Ls
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["xqc", "remote", "add", "gpu1", "tailscale", "gpu1.ts.net"])
+            .unwrap();
+        match cli.command {
+            Command::Remote {
+                action: RemoteCommand::Add(args),
+            } => {
+                assert_eq!(args.name, "gpu1");
+                assert_eq!(args.transport, RemoteTransport::Tailscale);
+                assert_eq!(args.target, "gpu1.ts.net");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_capture_payload_decodes_base64_variants() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode("hello terminal\n");
+        let obj = serde_json::json!({ "data_b64": encoded });
+        assert_eq!(decode_capture_payload(&obj).unwrap(), "hello terminal\n");
+
+        let raw = serde_json::json!(encoded);
+        assert_eq!(decode_capture_payload(&raw).unwrap(), "hello terminal\n");
+    }
+}

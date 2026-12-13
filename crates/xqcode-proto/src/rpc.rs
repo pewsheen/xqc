@@ -1,0 +1,188 @@
+use crate::session::{
+    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ProviderStatus, QuotaPolicy,
+    RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode, UsageTelemetry,
+};
+use crate::swarm::{HandoffPacket, SwarmId, SwarmPattern, SwarmRun};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Envelope sent from client (`xqc`, `xqcode-desktop`, mobile) to `xqcd` over NDJSON transport.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcEnvelope {
+    pub id: u64,
+    pub request: DaemonRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum DaemonRequest {
+    Ping,
+    DaemonStatus,
+    ListProviders,
+    CreateSession {
+        label: Option<String>,
+        workspace_path: String,
+        mode: SessionMode,
+        agent: AgentKind,
+        model: Option<String>,
+        command: Option<Vec<String>>,
+        parent_id: Option<SessionId>,
+        #[serde(default)]
+        die_with_parent: bool,
+        #[serde(default)]
+        quota_policy: QuotaPolicy,
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+    },
+    ListSessions,
+    GetSession {
+        session_id: SessionId,
+    },
+    GetMessages {
+        session_id: SessionId,
+    },
+    SendPrompt {
+        session_id: SessionId,
+        prompt: String,
+    },
+    PtyInput {
+        session_id: SessionId,
+        data_b64: String,
+    },
+    PtyResize {
+        session_id: SessionId,
+        cols: u16,
+        rows: u16,
+    },
+    CaptureScreen {
+        session_id: SessionId,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
+    ApproveAction {
+        session_id: SessionId,
+        approved: bool,
+        note: Option<String>,
+    },
+    KillSession {
+        session_id: SessionId,
+    },
+    HandoffSession {
+        session_id: SessionId,
+        target_agent: AgentKind,
+        target_model: Option<String>,
+        reason: Option<String>,
+    },
+    StartSwarm {
+        mission: String,
+        workspace_path: String,
+        pattern: SwarmPattern,
+        agents: Vec<AgentKind>,
+    },
+    ListSwarms,
+    OvercookedRollback {
+        swarm_id: SwarmId,
+    },
+    ListSkills {
+        workspace_path: String,
+    },
+    SyncHub {
+        workspace_path: String,
+    },
+    ListArtifacts,
+    RegisterArtifact {
+        session_id: Option<SessionId>,
+        title: String,
+        kind: ArtifactKind,
+        path: String,
+    },
+    ListRemotes,
+    AddRemote {
+        name: String,
+        transport: RemoteTransport,
+        target: String,
+    },
+    Subscribe {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcResponseEnvelope {
+    pub id: u64,
+    pub result: DaemonResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Ok { data: serde_json::Value },
+    Error { code: i32, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum WireMessage {
+    Response(RpcResponseEnvelope),
+    Event(DaemonEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    SessionCreated {
+        session: SessionInfo,
+    },
+    SessionUpdated {
+        session: SessionInfo,
+    },
+    SessionClosed {
+        session_id: SessionId,
+        exit_code: Option<i32>,
+    },
+    ChatMessageAdded {
+        message: ChatMessage,
+    },
+    PtyOutput {
+        session_id: SessionId,
+        data_b64: String,
+    },
+    QuotaRetryScheduled {
+        session_id: SessionId,
+        attempt: u32,
+        max_attempts: u32,
+        resume_at: DateTime<Utc>,
+        reason: String,
+    },
+    HandoffCompleted {
+        session_id: SessionId,
+        packet: HandoffPacket,
+    },
+    SwarmUpdated {
+        swarm: SwarmRun,
+    },
+    ArtifactAdded {
+        artifact: ArtifactRef,
+    },
+    TelemetryUpdated {
+        session_id: SessionId,
+        telemetry: UsageTelemetry,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatusInfo {
+    pub version: String,
+    pub pid: u32,
+    pub socket_path: String,
+    pub artifact_server_url: Option<String>,
+    pub active_sessions: usize,
+    pub active_swarms: usize,
+    pub uptime_secs: u64,
+    pub providers: Vec<ProviderStatus>,
+    pub remotes: Vec<RemoteHostConfig>,
+}
