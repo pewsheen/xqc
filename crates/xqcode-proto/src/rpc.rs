@@ -1,5 +1,5 @@
 use crate::session::{
-    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ProviderStatus, QuotaPolicy,
+    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, ProviderStatus, QuotaPolicy,
     RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode, UsageTelemetry,
 };
 use crate::swarm::{HandoffPacket, SwarmId, SwarmPattern, SwarmRun};
@@ -108,6 +108,22 @@ pub enum DaemonRequest {
         #[serde(default)]
         session_id: Option<SessionId>,
     },
+    GetGitStatus {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        workspace_path: Option<String>,
+    },
+    GetGitDiff {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        staged: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +162,11 @@ pub enum DaemonEvent {
     },
     ChatMessageAdded {
         message: ChatMessage,
+    },
+    MessageDelta {
+        session_id: SessionId,
+        role: ChatRole,
+        delta: String,
     },
     PtyOutput {
         session_id: SessionId,

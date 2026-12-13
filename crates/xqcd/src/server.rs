@@ -205,6 +205,7 @@ fn event_matches_filter(event: &DaemonEvent, filter: Option<SessionId>) -> bool 
             session.id == target
         }
         DaemonEvent::SessionClosed { session_id, .. }
+        | DaemonEvent::MessageDelta { session_id, .. }
         | DaemonEvent::PtyOutput { session_id, .. }
         | DaemonEvent::QuotaRetryScheduled { session_id, .. }
         | DaemonEvent::HandoffCompleted { session_id, .. }
@@ -245,4 +246,24 @@ async fn remove_stale_socket(socket_path: &Path) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed removing stale socket {}", socket_path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xqcode_proto::{ChatRole, new_id};
+
+    #[test]
+    fn event_filter_matches_message_delta_by_session() {
+        let s1 = new_id();
+        let s2 = new_id();
+        let ev = DaemonEvent::MessageDelta {
+            session_id: s1,
+            role: ChatRole::Assistant,
+            delta: "hello".to_string(),
+        };
+        assert!(event_matches_filter(&ev, None));
+        assert!(event_matches_filter(&ev, Some(s1)));
+        assert!(!event_matches_filter(&ev, Some(s2)));
+    }
 }

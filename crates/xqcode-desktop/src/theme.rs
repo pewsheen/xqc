@@ -3,29 +3,46 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use xqcode_proto::{AgentKind, AgentState, BlockedKind, WorkerState};
 
-// Rage Engineering dark palette (RGB hex constants for gpui::rgb).
-pub const BG_BASE: u32 = 0x0a0d12;
-pub const BG_SURFACE: u32 = 0x111621;
-pub const BG_ELEVATED: u32 = 0x192030;
-pub const BG_HOVER: u32 = 0x222b3f;
-pub const BG_SELECTED: u32 = 0x1a283d;
+// Restrained macOS-native neutral dark palette (modeled on Codex, Claude Code Desktop, and Herdr).
+// Four-step neutral charcoal luminance hierarchy + 1px hairlines, zero neon glow.
+pub const BG_CHROME: u32 = 0x141416; // Window outer frame & sidebar
+pub const BG_CANVAS: u32 = 0x19191c; // Main inset work sheet & conversation canvas
+pub const BG_SURFACE: u32 = 0x1f2024; // Hover states, code blocks, quiet accordions
+pub const BG_ELEVATED: u32 = 0x25262b; // Active sidebar pill, floating composer, dialogs
+pub const BG_TERMINAL: u32 = 0x121316; // Deep high-contrast terminal canvas
+pub const BG_USER_MSG: u32 = 0x22262e; // Soft neutral-slate tint for user prompt bubbles
 
-pub const BORDER: u32 = 0x283246;
-pub const BORDER_ACTIVE: u32 = 0x38bdf8;
+pub const BORDER_HAIRLINE: u32 = 0x27282e; // 1px structural divider (~8% white on canvas)
+pub const BORDER_SUBTLE: u32 = 0x31333b; // Interactive control / composer ring
+pub const BORDER_FOCUS: u32 = 0x4c8bf5; // Desaturated native macOS focus accent
 
-pub const TEXT_PRIMARY: u32 = 0xe6edf3;
-pub const TEXT_MUTED: u32 = 0x8b949e;
-pub const TEXT_SUBTLE: u32 = 0x64748b;
+pub const TEXT_PRIMARY: u32 = 0xededf0;
+pub const TEXT_SECONDARY: u32 = 0x9b9ca3;
+pub const TEXT_MUTED: u32 = 0x666870;
 
-pub const ACCENT_CYAN: u32 = 0x38bdf8;
-pub const ACCENT_PURPLE: u32 = 0xa855f7;
+pub const BTN_PRIMARY_BG: u32 = 0xededf0; // Crisp light-on-dark primary send button
+pub const BTN_PRIMARY_FG: u32 = 0x141416;
 
-pub const STATUS_BLOCKED: u32 = 0xf59e0b;
-pub const STATUS_ERROR: u32 = 0xef4444;
-pub const STATUS_WORKING: u32 = 0x38bdf8;
-pub const STATUS_DONE: u32 = 0x22c55e;
-pub const STATUS_IDLE: u32 = 0x64748b;
-pub const STATUS_QUOTA: u32 = 0xe879f9;
+// Desaturated semantic accents
+pub const ACCENT_BLUE: u32 = 0x4c8bf5;
+pub const STATUS_BLOCKED: u32 = 0xe5a93c;
+pub const STATUS_ERROR: u32 = 0xe5534b;
+pub const STATUS_WORKING: u32 = 0x4c8bf5;
+pub const STATUS_DONE: u32 = 0x3fb950;
+pub const STATUS_IDLE: u32 = 0x5c5e66;
+pub const STATUS_QUOTA: u32 = 0xc084fc;
+
+// Unified git diff tokens (low-saturation line washes + crisp +/- text)
+pub const DIFF_ADD_BG: u32 = 0x172b1f;
+pub const DIFF_DEL_BG: u32 = 0x30191b;
+pub const DIFF_HUNK_BG: u32 = 0x1a2230;
+pub const DIFF_ADD_TEXT: u32 = 0x57d16b;
+pub const DIFF_DEL_TEXT: u32 = 0xf47067;
+pub const DIFF_HUNK_TEXT: u32 = 0x79b8ff;
+
+// Subtle muted tint for approval banner background
+pub const BG_BLOCKED_TINT: u32 = 0x262015;
+pub const BORDER_BLOCKED: u32 = 0x594520;
 
 pub fn state_color(state: &AgentState) -> u32 {
     match state {
@@ -46,24 +63,36 @@ pub fn state_label(state: &AgentState) -> &'static str {
         AgentState::Blocked {
             kind: BlockedKind::QuotaLimit,
             ..
-        } => "QUOTA WAIT",
-        AgentState::Blocked { .. } => "BLOCKED",
-        AgentState::Error { .. } => "ERROR",
-        AgentState::Working { .. } => "WORKING",
-        AgentState::Done { .. } => "DONE",
-        AgentState::Idle => "IDLE",
+        } => "Quota wait",
+        AgentState::Blocked { .. } => "Needs you",
+        AgentState::Error { .. } => "Error",
+        AgentState::Working { .. } => "Running",
+        AgentState::Done { .. } => "Done",
+        AgentState::Idle => "Idle",
     }
 }
 
 pub fn provider_color(agent: AgentKind) -> u32 {
     match agent {
-        AgentKind::Agy => ACCENT_CYAN,
-        AgentKind::Claude => 0xf97316,
-        AgentKind::Codex => 0x10b981,
-        AgentKind::Pi => ACCENT_PURPLE,
-        AgentKind::OpenCode => 0xec4899,
-        AgentKind::Shell => 0x94a3b8,
-        AgentKind::Mock => 0x64748b,
+        AgentKind::Agy => 0x58a6ff,
+        AgentKind::Claude => 0xd98a5f,
+        AgentKind::Codex => 0x57b887,
+        AgentKind::Pi => 0xa78bfa,
+        AgentKind::OpenCode => 0xd47ca5,
+        AgentKind::Shell => 0x8b909a,
+        AgentKind::Mock => 0x666870,
+    }
+}
+
+pub fn provider_short(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Agy => "Agy",
+        AgentKind::Claude => "Claude",
+        AgentKind::Codex => "Codex",
+        AgentKind::Pi => "Pi",
+        AgentKind::OpenCode => "OpenCode",
+        AgentKind::Shell => "Shell",
+        AgentKind::Mock => "Mock",
     }
 }
 
@@ -73,8 +102,18 @@ pub fn worker_state_color(state: WorkerState) -> u32 {
         WorkerState::Running => STATUS_WORKING,
         WorkerState::Verified | WorkerState::Winner => STATUS_DONE,
         WorkerState::Failed => STATUS_ERROR,
-        WorkerState::Canceled | WorkerState::Discarded => TEXT_SUBTLE,
+        WorkerState::Canceled | WorkerState::Discarded => TEXT_MUTED,
     }
+}
+
+pub fn project_avatar_color(name: &str) -> u32 {
+    const PALETTE: &[u32] = &[
+        0x3b6ea5, 0x3b8a6b, 0x8a643b, 0x6d5699, 0x99566b, 0x4a7d8a,
+    ];
+    let hash = name
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    PALETTE[hash % PALETTE.len()]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

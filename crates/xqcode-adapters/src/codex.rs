@@ -36,10 +36,24 @@ impl CodexAdapter {
     }
 
     pub fn build_args(req: &AdapterRunRequest) -> Vec<String> {
-        let mut args = vec!["exec".to_string(), "--json".to_string()];
+        let resume = req
+            .resume_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut args = vec!["exec".to_string()];
+        if resume.is_some() {
+            args.push("resume".to_string());
+        }
+        args.push("--json".to_string());
+        args.push("--skip-git-repo-check".to_string());
         if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push("--model".to_string());
             args.push(model.to_string());
+        }
+        if let Some(tok) = resume {
+            args.push(tok.to_string());
         }
         args.push(req.prompt.clone());
         args
@@ -91,6 +105,7 @@ impl AgentAdapter for CodexAdapter {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::with_capacity(4096);
         let mut seen_tokens = HashSet::new();
+        let mut stream_state = CodexStreamState::default();
         let mut saw_terminal = false;
 
         let mut receiver_closed = false;
@@ -100,7 +115,7 @@ impl AgentAdapter for CodexAdapter {
             if trimmed.is_empty() {
                 continue;
             }
-            let events = parse_codex_ndjson_line(trimmed);
+            let events = parse_codex_ndjson_line_with_state(trimmed, Some(&mut stream_state));
             if events.is_empty() && is_explicit_rate_limit_line(trimmed) {
                 saw_terminal = true;
                 if tx
@@ -162,8 +177,110 @@ impl AgentAdapter for CodexAdapter {
     }
 }
 
+#[derive(Default)]
+struct CodexStreamState {
+    streamed_text_item_ids: HashSet<String>,
+    streamed_thought_item_ids: HashSet<String>,
+    active_text_item_id: Option<String>,
+    active_thought_item_id: Option<String>,
+    streamed_anonymous_text: bool,
+    streamed_anonymous_thought: bool,
+}
+
+impl CodexStreamState {
+    fn on_turn_started(&mut self) {
+        self.active_text_item_id = None;
+        self.active_thought_item_id = None;
+        self.streamed_anonymous_text = false;
+        self.streamed_anonymous_thought = false;
+    }
+
+    fn on_item_started(&mut self, item: &Value) {
+        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let item_id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        match item_type {
+            "agent_message" | "message" | "assistant_message" => {
+                self.active_text_item_id = item_id;
+            }
+            "reasoning" | "thought" => {
+                self.active_thought_item_id = item_id;
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_text_delta(&mut self, item_id: Option<String>) {
+        if let Some(id) = item_id.or_else(|| self.active_text_item_id.clone()) {
+            self.streamed_text_item_ids.insert(id);
+        } else {
+            self.streamed_anonymous_text = true;
+        }
+    }
+
+    fn mark_thought_delta(&mut self, item_id: Option<String>) {
+        if let Some(id) = item_id.or_else(|| self.active_thought_item_id.clone()) {
+            self.streamed_thought_item_ids.insert(id);
+        } else {
+            self.streamed_anonymous_thought = true;
+        }
+    }
+
+    fn should_skip_completed_text(&mut self, item_id: Option<&str>) -> bool {
+        if item_id.is_some() && self.active_text_item_id.as_deref() == item_id {
+            self.active_text_item_id = None;
+        }
+        if let Some(id) = item_id
+            && self.streamed_text_item_ids.remove(id)
+        {
+            self.streamed_anonymous_text = false;
+            return true;
+        }
+        if self.streamed_anonymous_text {
+            self.streamed_anonymous_text = false;
+            return true;
+        }
+        false
+    }
+
+    fn should_skip_completed_thought(&mut self, item_id: Option<&str>) -> bool {
+        if item_id.is_some() && self.active_thought_item_id.as_deref() == item_id {
+            self.active_thought_item_id = None;
+        }
+        if let Some(id) = item_id
+            && self.streamed_thought_item_ids.remove(id)
+        {
+            self.streamed_anonymous_thought = false;
+            return true;
+        }
+        if self.streamed_anonymous_thought {
+            self.streamed_anonymous_thought = false;
+            return true;
+        }
+        false
+    }
+}
+
+fn extract_codex_item_id(val: &Value) -> Option<String> {
+    val.get("item_id")
+        .or_else(|| val.get("item").and_then(|i| i.get("id")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 /// Pure NDJSON parser for `codex exec --json`.
 pub fn parse_codex_ndjson_line(line: &str) -> Vec<AgentEvent> {
+    parse_codex_ndjson_line_with_state(line, None)
+}
+
+fn parse_codex_ndjson_line_with_state(
+    line: &str,
+    mut state: Option<&mut CodexStreamState>,
+) -> Vec<AgentEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -204,6 +321,9 @@ pub fn parse_codex_ndjson_line(line: &str) -> Vec<AgentEvent> {
             }
         }
         "turn.started" => {
+            if let Some(st) = state.as_deref_mut() {
+                st.on_turn_started();
+            }
             events.push(AgentEvent::StateChanged(AgentState::Working {
                 progress: None,
                 message: Some("Codex turn started".to_string()),
@@ -242,6 +362,9 @@ pub fn parse_codex_ndjson_line(line: &str) -> Vec<AgentEvent> {
                 .map(extract_text_content)
                 .filter(|s| !s.is_empty());
             if let Some(text) = delta {
+                if let Some(st) = state.as_deref_mut() {
+                    st.mark_text_delta(extract_codex_item_id(&val));
+                }
                 events.push(AgentEvent::TextDelta(text));
             }
         }
@@ -254,11 +377,17 @@ pub fn parse_codex_ndjson_line(line: &str) -> Vec<AgentEvent> {
                 .map(extract_text_content)
                 .filter(|s| !s.is_empty());
             if let Some(text) = delta {
+                if let Some(st) = state.as_deref_mut() {
+                    st.mark_thought_delta(extract_codex_item_id(&val));
+                }
                 events.push(AgentEvent::ThoughtDelta(text));
             }
         }
         "item.started" => {
             if let Some(item) = val.get("item") {
+                if let Some(st) = state.as_deref_mut() {
+                    st.on_item_started(item);
+                }
                 parse_codex_item_started(item, &mut events);
             }
         }
@@ -273,16 +402,23 @@ pub fn parse_codex_ndjson_line(line: &str) -> Vec<AgentEvent> {
                     .and_then(|i| i.get("type"))
                     .and_then(|t| t.as_str())
                     .unwrap_or("");
+                let item_id = extract_codex_item_id(&val);
                 if matches!(item_type, "reasoning" | "thought") {
+                    if let Some(st) = state.as_deref_mut() {
+                        st.mark_thought_delta(item_id);
+                    }
                     events.push(AgentEvent::ThoughtDelta(delta));
                 } else {
+                    if let Some(st) = state.as_deref_mut() {
+                        st.mark_text_delta(item_id);
+                    }
                     events.push(AgentEvent::TextDelta(delta));
                 }
             }
         }
         "item.completed" => {
             if let Some(item) = val.get("item") {
-                parse_codex_item_completed(item, &mut events);
+                parse_codex_item_completed(item, state, &mut events);
             }
         }
         "usage" => {
@@ -349,10 +485,21 @@ fn parse_codex_item_started(item: &Value, events: &mut Vec<AgentEvent>) {
     }
 }
 
-fn parse_codex_item_completed(item: &Value, events: &mut Vec<AgentEvent>) {
+fn parse_codex_item_completed(
+    item: &Value,
+    state: Option<&mut CodexStreamState>,
+    events: &mut Vec<AgentEvent>,
+) {
     let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let item_id = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
     match item_type {
         "agent_message" | "message" | "assistant_message" => {
+            if state.is_some_and(|st| st.should_skip_completed_text(item_id)) {
+                return;
+            }
             let text = item
                 .get("text")
                 .or_else(|| item.get("content"))
@@ -363,6 +510,9 @@ fn parse_codex_item_completed(item: &Value, events: &mut Vec<AgentEvent>) {
             }
         }
         "reasoning" | "thought" => {
+            if state.is_some_and(|st| st.should_skip_completed_thought(item_id)) {
+                return;
+            }
             let text = item
                 .get("text")
                 .or_else(|| item.get("summary"))
@@ -542,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn build_args_includes_exec_json_and_optional_model() {
+    fn build_args_includes_exec_json_skip_git_check_model_and_resume() {
         let req = AdapterRunRequest {
             session_id: xqcode_proto::new_id(),
             workspace_path: "/tmp".into(),
@@ -553,7 +703,109 @@ mod tests {
         };
         assert_eq!(
             CodexAdapter::build_args(&req),
-            vec!["exec", "--json", "--model", "o3", "refactor parser"]
+            vec![
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--model",
+                "o3",
+                "refactor parser",
+            ]
+        );
+
+        let resume_req = AdapterRunRequest {
+            session_id: xqcode_proto::new_id(),
+            workspace_path: "/tmp".into(),
+            prompt: "continue refactor".into(),
+            model: Some("o3".into()),
+            resume_token: Some("thread_abc".into()),
+            extra_env: vec![],
+        };
+        assert_eq!(
+            CodexAdapter::build_args(&resume_req),
+            vec![
+                "exec",
+                "resume",
+                "--json",
+                "--skip-git-repo-check",
+                "--model",
+                "o3",
+                "thread_abc",
+                "continue refactor",
+            ]
+        );
+
+        let resume_no_model = AdapterRunRequest {
+            session_id: xqcode_proto::new_id(),
+            workspace_path: "/tmp".into(),
+            prompt: "next step".into(),
+            model: None,
+            resume_token: Some("thread_abc".into()),
+            extra_env: vec![],
+        };
+        assert_eq!(
+            CodexAdapter::build_args(&resume_no_model),
+            vec![
+                "exec",
+                "resume",
+                "--json",
+                "--skip-git-repo-check",
+                "thread_abc",
+                "next step",
+            ]
+        );
+    }
+
+    #[test]
+    fn deduplicates_completed_agent_message_after_streamed_deltas() {
+        let mut state = CodexStreamState::default();
+
+        // Case 1: item.delta with item_id followed by item.completed with same id.
+        let d1 = r#"{"type":"item.delta","item_id":"item_1","delta":"Hello "}"#;
+        let d2 = r#"{"type":"item.delta","item_id":"item_1","delta":"world"}"#;
+        let done1 = r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Hello world"}}"#;
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(d1, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Hello ".into())]
+        );
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(d2, Some(&mut state)),
+            vec![AgentEvent::TextDelta("world".into())]
+        );
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(done1, Some(&mut state)),
+            Vec::<AgentEvent>::new()
+        );
+
+        // Case 2: Subsequent item.completed WITHOUT prior deltas still emits text.
+        let done2 = r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Second message."}}"#;
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(done2, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Second message.".into())]
+        );
+
+        // Case 3: item.updated delta followed by item.completed suppresses duplicate.
+        let upd = r#"{"type":"item.updated","item":{"id":"item_3","type":"agent_message"},"delta":"Updated chunk"}"#;
+        let done3 = r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Updated chunk"}}"#;
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(upd, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Updated chunk".into())]
+        );
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(done3, Some(&mut state)),
+            Vec::<AgentEvent>::new()
+        );
+
+        // Case 4: Anonymous item.delta (no item_id) followed by item.completed suppresses duplicate.
+        let anon_d = r#"{"type":"item.delta","delta":"Anon text"}"#;
+        let done4 = r#"{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"Anon text"}}"#;
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(anon_d, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Anon text".into())]
+        );
+        assert_eq!(
+            parse_codex_ndjson_line_with_state(done4, Some(&mut state)),
+            Vec::<AgentEvent>::new()
         );
     }
 }

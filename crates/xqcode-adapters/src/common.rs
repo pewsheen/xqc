@@ -248,6 +248,7 @@ pub(crate) fn parse_usage_json(
         .unwrap_or(0);
     let cache_read = usage
         .get("cache_read_input_tokens")
+        .or_else(|| usage.get("cache_read_tokens"))
         .or_else(|| usage.get("cacheRead"))
         .or_else(|| usage.get("cached_input_tokens"))
         .and_then(|v| v.as_u64())
@@ -326,8 +327,11 @@ pub(crate) fn spawn_adapter_process(
     req: &AdapterRunRequest,
     stdin_piped: bool,
 ) -> anyhow::Result<Child> {
-    let mut cmd = Command::new(binary);
+    let resolved_binary = crate::discovery::find_binary_in_path(binary)
+        .unwrap_or_else(|| std::path::PathBuf::from(binary));
+    let mut cmd = Command::new(&resolved_binary);
     cmd.args(args);
+    cmd.env("PATH", crate::discovery::resolve_enriched_path());
     if !req.workspace_path.is_empty() {
         cmd.current_dir(&req.workspace_path);
     }
@@ -343,8 +347,12 @@ pub(crate) fn spawn_adapter_process(
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
 
-    cmd.spawn()
-        .map_err(|err| anyhow::anyhow!("failed to spawn `{binary}`: {err}"))
+    cmd.spawn().map_err(|err| {
+        anyhow::anyhow!(
+            "failed to spawn `{binary}` (resolved: `{}`): {err}",
+            resolved_binary.display()
+        )
+    })
 }
 
 pub(crate) async fn read_line_lossy<R: AsyncBufRead + Unpin>(
@@ -426,5 +434,40 @@ pub(crate) fn make_error_or_rate_limit_event(
         }
     } else {
         AgentEvent::Failed(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_adapter_process_resolves_binary_and_sets_enriched_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = AdapterRunRequest {
+            session_id: xqcode_proto::new_id(),
+            workspace_path: dir.path().display().to_string(),
+            prompt: String::new(),
+            model: None,
+            resume_token: None,
+            extra_env: vec![],
+        };
+        let args = vec!["-c".to_string(), "printf %s \"$PATH\"".to_string()];
+        let mut child = spawn_adapter_process("sh", &args, &req, false).unwrap();
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .await
+            .unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
+
+        let expected = crate::discovery::resolve_enriched_path();
+        assert_eq!(out, expected.to_string_lossy());
     }
 }

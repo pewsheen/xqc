@@ -3,19 +3,26 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc};
 use xqcode_core::{HubSyncReport, SkillEntry};
 use xqcode_proto::{
     AgentKind, ArtifactRef, ChatMessage, DaemonEvent, DaemonRequest, DaemonResponse,
-    DaemonStatusInfo, HandoffPacket, ProviderStatus, QuotaPolicy, RemoteHostConfig,
-    RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo, SessionMode,
-    SwarmId, SwarmPattern, SwarmRun, WireMessage,
+    DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, ProviderStatus, QuotaPolicy,
+    RemoteHostConfig, RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo,
+    SessionMode, SwarmId, SwarmPattern, SwarmRun, WireMessage,
 };
+
+const MAX_QUEUED_OFFLINE_REQUESTS: usize = 64;
+const AUTOSTART_COOLDOWN: Duration = Duration::from_secs(10);
+const AUTOSTART_RETRY_DELAYS_MS: &[u64] = &[
+    50, 100, 150, 200, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+];
 
 #[derive(Debug, Clone)]
 pub enum BridgeNotification {
@@ -39,6 +46,11 @@ pub enum BridgeNotification {
     ProvidersLoaded(Vec<ProviderStatus>),
     RemotesLoaded(Vec<RemoteHostConfig>),
     DaemonStatusLoaded(DaemonStatusInfo),
+    GitStatusLoaded {
+        workspace_path: String,
+        status: GitStatusSnapshot,
+    },
+    GitDiffLoaded(GitDiffResult),
     HandoffAck {
         session_id: SessionId,
         packet: Option<HandoffPacket>,
@@ -69,6 +81,8 @@ enum PendingRpcKind {
     ListArtifacts,
     ListRemotes,
     AddRemote,
+    GetGitStatus(String),
+    GetGitDiff,
     Other,
 }
 
@@ -95,6 +109,10 @@ impl PendingRpcKind {
             DaemonRequest::ListArtifacts => Self::ListArtifacts,
             DaemonRequest::ListRemotes => Self::ListRemotes,
             DaemonRequest::AddRemote { .. } => Self::AddRemote,
+            DaemonRequest::GetGitStatus { workspace_path, .. } => {
+                Self::GetGitStatus(workspace_path.clone().unwrap_or_default())
+            }
+            DaemonRequest::GetGitDiff { .. } => Self::GetGitDiff,
             _ => Self::Other,
         }
     }
@@ -110,6 +128,20 @@ pub fn default_socket_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".xqcode")
         .join("xqcd.sock")
+}
+
+/// Resolves the `xqcd` daemon binary path, preferring a sibling binary next to the
+/// running executable (e.g. `target/debug/xqcd` or inside a macOS app bundle) before
+/// falling back to `xqcd` on `PATH`.
+pub fn resolve_xqcd_binary() -> PathBuf {
+    if let Some(sibling) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("xqcd")))
+        && sibling.is_file()
+    {
+        return sibling;
+    }
+    PathBuf::from("xqcd")
 }
 
 pub struct DaemonBridge {
@@ -133,10 +165,18 @@ impl Drop for DaemonBridge {
 
 impl DaemonBridge {
     pub fn connect_default(workspace_path: String) -> Self {
-        Self::connect_to(default_socket_path(), workspace_path)
+        Self::connect_to_with_autostart(default_socket_path(), workspace_path, true)
     }
 
     pub fn connect_to(socket_path: PathBuf, workspace_path: String) -> Self {
+        Self::connect_to_with_autostart(socket_path, workspace_path, false)
+    }
+
+    pub fn connect_to_with_autostart(
+        socket_path: PathBuf,
+        workspace_path: String,
+        auto_start: bool,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let connected = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -169,6 +209,7 @@ impl DaemonBridge {
                 rt.block_on(run_bridge_loop(
                     thread_socket,
                     workspace_path,
+                    auto_start,
                     cmd_rx,
                     thread_connected,
                     thread_shutdown,
@@ -193,7 +234,7 @@ impl DaemonBridge {
     }
 
     /// Creates an in-memory offline bridge (never opens sockets or spawns OS threads).
-    /// Useful for headless GPUI tests and offline UI preview.
+    /// Useful for headless GPUI unit tests.
     pub fn disconnected_mock() -> Self {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         Self {
@@ -251,6 +292,7 @@ impl DaemonBridge {
         self.list_providers();
         self.list_remotes();
         self.list_skills(workspace_path.to_string());
+        self.get_git_status(None, Some(workspace_path.to_string()));
     }
 
     pub fn list_sessions(&self) {
@@ -391,16 +433,97 @@ impl DaemonBridge {
             target,
         });
     }
+
+    pub fn get_git_status(&self, session_id: Option<SessionId>, workspace_path: Option<String>) {
+        self.send_request(DaemonRequest::GetGitStatus {
+            session_id,
+            workspace_path,
+        });
+    }
+
+    pub fn get_git_diff(
+        &self,
+        session_id: Option<SessionId>,
+        workspace_path: Option<String>,
+        file_path: Option<String>,
+        staged: bool,
+    ) {
+        self.send_request(DaemonRequest::GetGitDiff {
+            session_id,
+            workspace_path,
+            file_path,
+            staged,
+        });
+    }
 }
 
 fn push_note(inbound: &Arc<Mutex<VecDeque<BridgeNotification>>>, note: BridgeNotification) {
     inbound.lock().push_back(note);
 }
 
+fn buffer_offline_request(queue: &mut VecDeque<DaemonRequest>, req: DaemonRequest) {
+    if queue.len() >= MAX_QUEUED_OFFLINE_REQUESTS {
+        queue.pop_front();
+    }
+    queue.push_back(req);
+}
+
+fn spawn_xqcd_detached(socket_path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let bin = resolve_xqcd_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("serve")
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    cmd.spawn().map(|_| ())
+}
+
+async fn wait_and_buffer(
+    duration: Duration,
+    shutdown: &AtomicBool,
+    shutdown_notify: &Notify,
+    cmd_rx: &mut mpsc::UnboundedReceiver<DaemonRequest>,
+    queued_requests: &mut VecDeque<DaemonRequest>,
+) {
+    let sleep = tokio::time::sleep(duration);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = shutdown_notify.notified() => break,
+            _ = &mut sleep => break,
+            maybe_req = cmd_rx.recv() => {
+                match maybe_req {
+                    Some(req) => buffer_offline_request(queued_requests, req),
+                    None => {
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_bridge_loop(
     socket_path: PathBuf,
     workspace_path: String,
+    auto_start: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<DaemonRequest>,
     connected: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -408,8 +531,61 @@ async fn run_bridge_loop(
     inbound: Arc<Mutex<VecDeque<BridgeNotification>>>,
     next_id: Arc<AtomicU64>,
 ) {
+    let mut queued_requests: VecDeque<DaemonRequest> = VecDeque::new();
+    let mut last_autostart: Option<Instant> = None;
+
     while !shutdown.load(Ordering::Acquire) {
-        match UnixStream::connect(&socket_path).await {
+        let mut connect_res = UnixStream::connect(&socket_path).await;
+
+        if connect_res.is_err()
+            && auto_start
+            && last_autostart.is_none_or(|t| t.elapsed() >= AUTOSTART_COOLDOWN)
+        {
+            last_autostart = Some(Instant::now());
+            match spawn_xqcd_detached(&socket_path) {
+                Ok(()) => {
+                    tracing::info!(
+                        socket = %socket_path.display(),
+                        "auto-started detached xqcd daemon"
+                    );
+                    for &delay_ms in AUTOSTART_RETRY_DELAYS_MS {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        wait_and_buffer(
+                            Duration::from_millis(delay_ms),
+                            &shutdown,
+                            &shutdown_notify,
+                            &mut cmd_rx,
+                            &mut queued_requests,
+                        )
+                        .await;
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        connect_res = UnixStream::connect(&socket_path).await;
+                        if connect_res.is_ok() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        socket = %socket_path.display(),
+                        error = %err,
+                        "failed to auto-start xqcd daemon"
+                    );
+                    push_note(
+                        &inbound,
+                        BridgeNotification::ErrorMessage(format!(
+                            "Failed to auto-start xqcd daemon: {err}"
+                        )),
+                    );
+                }
+            }
+        }
+
+        match connect_res {
             Ok(stream) => {
                 connected.store(true, Ordering::Release);
                 push_note(&inbound, BridgeNotification::ConnectionChanged(true));
@@ -429,6 +605,10 @@ async fn run_bridge_loop(
                     DaemonRequest::ListSkills {
                         workspace_path: workspace_path.clone(),
                     },
+                    DaemonRequest::GetGitStatus {
+                        session_id: None,
+                        workspace_path: Some(workspace_path.clone()),
+                    },
                 ];
 
                 let mut write_failed = false;
@@ -437,6 +617,21 @@ async fn run_bridge_loop(
                         .await
                         .is_err()
                     {
+                        write_failed = true;
+                        break;
+                    }
+                }
+
+                // Flush any requests buffered while connecting or waiting for auto-start.
+                while !write_failed {
+                    let Some(req) = queued_requests.pop_front() else {
+                        break;
+                    };
+                    if send_rpc_frame(&mut write_half, &next_id, &mut pending, req.clone())
+                        .await
+                        .is_err()
+                    {
+                        queued_requests.push_front(req);
                         write_failed = true;
                         break;
                     }
@@ -463,7 +658,8 @@ async fn run_bridge_loop(
                         maybe_req = cmd_rx.recv() => {
                             match maybe_req {
                                 Some(req) => {
-                                    if send_rpc_frame(&mut write_half, &next_id, &mut pending, req).await.is_err() {
+                                    if send_rpc_frame(&mut write_half, &next_id, &mut pending, req.clone()).await.is_err() {
+                                        buffer_offline_request(&mut queued_requests, req);
                                         break;
                                     }
                                 }
@@ -491,21 +687,15 @@ async fn run_bridge_loop(
             break;
         }
 
-        // Drain any stale commands queued while offline, then wait briefly before reconnecting.
-        let sleep = tokio::time::sleep(Duration::from_millis(1500));
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                _ = shutdown_notify.notified() => break,
-                _ = &mut sleep => break,
-                maybe_req = cmd_rx.recv() => {
-                    if maybe_req.is_none() {
-                        shutdown.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-            }
-        }
+        // Wait before periodic reconnect, buffering up to MAX_QUEUED_OFFLINE_REQUESTS requests.
+        wait_and_buffer(
+            Duration::from_millis(1500),
+            &shutdown,
+            &shutdown_notify,
+            &mut cmd_rx,
+            &mut queued_requests,
+        )
+        .await;
     }
 }
 
@@ -678,6 +868,35 @@ fn dispatch_ok_payload(
                 push_note(inbound, BridgeNotification::DaemonStatusLoaded(status));
             }
         }
+        PendingRpcKind::GetGitStatus(requested_workspace) => {
+            if let Some(status) = decode_direct_or_field::<GitStatusSnapshot>(&data, "status")
+                .or_else(|| decode_direct_or_field::<GitStatusSnapshot>(&data, "git_status"))
+            {
+                let workspace_path = if !requested_workspace.is_empty() {
+                    requested_workspace
+                } else {
+                    data.get("workspace_path")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .or_else(|| status.repo_root.clone())
+                        .unwrap_or_default()
+                };
+                push_note(
+                    inbound,
+                    BridgeNotification::GitStatusLoaded {
+                        workspace_path,
+                        status,
+                    },
+                );
+            }
+        }
+        PendingRpcKind::GetGitDiff => {
+            if let Some(diff) = decode_direct_or_field::<GitDiffResult>(&data, "git_diff")
+                .or_else(|| decode_direct_or_field::<GitDiffResult>(&data, "diff"))
+            {
+                push_note(inbound, BridgeNotification::GitDiffLoaded(diff));
+            }
+        }
         PendingRpcKind::HandoffSession(session_id) => {
             if let Some(session) = data
                 .get("session")
@@ -704,7 +923,13 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use tokio::net::UnixListener;
-    use xqcode_proto::{AgentState, QuotaPolicy, UsageTelemetry, new_id};
+    use xqcode_proto::{AgentState, GitFileChange, QuotaPolicy, UsageTelemetry, new_id};
+
+    #[test]
+    fn resolve_xqcd_binary_returns_valid_name() {
+        let bin = resolve_xqcd_binary();
+        assert_eq!(bin.file_name().and_then(|s| s.to_str()), Some("xqcd"));
+    }
 
     #[test]
     fn mock_bridge_records_requests_and_drains_notifications() {
@@ -714,12 +939,30 @@ mod tests {
         let sid = new_id();
         bridge.send_pty_input(sid, b"ls -la\r");
         bridge.approve_action(sid, true, None);
+        bridge.get_git_status(None, Some("/tmp/ws".into()));
+        bridge.get_git_diff(None, Some("/tmp/ws".into()), Some("README.md".into()), true);
+
         let sent = bridge.take_recorded_requests();
-        assert_eq!(sent.len(), 2);
+        assert_eq!(sent.len(), 4);
         assert!(matches!(sent[0], DaemonRequest::PtyInput { .. }));
         assert!(matches!(
             sent[1],
             DaemonRequest::ApproveAction { approved: true, .. }
+        ));
+        assert!(matches!(
+            sent[2],
+            DaemonRequest::GetGitStatus {
+                session_id: None,
+                workspace_path: Some(_)
+            }
+        ));
+        assert!(matches!(
+            sent[3],
+            DaemonRequest::GetGitDiff {
+                staged: true,
+                file_path: Some(_),
+                ..
+            }
         ));
 
         bridge.push_local_notification(BridgeNotification::ConnectionChanged(true));
@@ -732,10 +975,11 @@ mod tests {
     }
 
     #[test]
-    fn connects_to_unix_socket_and_parses_wire_messages() {
-        let dir = std::env::temp_dir().join(format!("xqcode-bridge-test-{}", new_id()));
+    fn connects_to_unix_socket_and_parses_wire_messages_including_git() {
+        let short = &new_id().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/xq-bt-{short}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("xqcd.sock");
+        let sock_path = dir.join("s.sock");
 
         let expected_session = SessionInfo {
             id: new_id(),
@@ -759,6 +1003,32 @@ mod tests {
         };
         let session_clone = expected_session.clone();
 
+        let expected_git_status = GitStatusSnapshot {
+            is_git_repo: true,
+            repo_root: Some("/tmp/ws".into()),
+            branch: Some("main".into()),
+            ahead: 1,
+            behind: 0,
+            total_additions: 12,
+            total_deletions: 3,
+            files: vec![GitFileChange {
+                path: "src/lib.rs".into(),
+                status: "M".into(),
+                staged: false,
+                additions: 12,
+                deletions: 3,
+            }],
+        };
+        let git_status_clone = expected_git_status.clone();
+
+        let expected_diff = GitDiffResult {
+            file_path: Some("src/lib.rs".into()),
+            staged: false,
+            diff: "@@ -1,2 +1,3 @@\n+pub fn ok() {}\n".into(),
+            truncated: false,
+        };
+        let git_diff_clone = expected_diff.clone();
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -768,11 +1038,15 @@ mod tests {
         let server = std::thread::spawn(move || {
             rt.block_on(async move {
                 let listener = UnixListener::bind(&listener_sock).unwrap();
-                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(Ok((stream, _))) =
+                    tokio::time::timeout(Duration::from_secs(4), listener.accept()).await
+                else {
+                    return;
+                };
                 let (r, mut w) = stream.into_split();
                 let mut lines = BufReader::new(r).lines();
 
-                for _ in 0..8 {
+                for _ in 0..10 {
                     let Some(line) = lines.next_line().await.unwrap() else {
                         break;
                     };
@@ -786,6 +1060,12 @@ mod tests {
                         DaemonRequest::ListSwarms => serde_json::json!([]),
                         DaemonRequest::ListArtifacts => serde_json::json!([]),
                         DaemonRequest::ListSkills { .. } => serde_json::json!([]),
+                        DaemonRequest::GetGitStatus { .. } => {
+                            serde_json::to_value(&git_status_clone).unwrap()
+                        }
+                        DaemonRequest::GetGitDiff { .. } => {
+                            serde_json::to_value(&git_diff_clone).unwrap()
+                        }
                         _ => serde_json::json!({"ok": true}),
                     };
                     let msg = WireMessage::Response(RpcResponseEnvelope {
@@ -810,15 +1090,40 @@ mod tests {
         });
 
         let bridge = DaemonBridge::connect_to(sock_path.clone(), "/tmp/ws".into());
+        // Queue a GetGitDiff immediately (even before socket connects) to verify buffering works.
+        bridge.get_git_diff(
+            None,
+            Some("/tmp/ws".into()),
+            Some("src/lib.rs".into()),
+            false,
+        );
+
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut saw_sessions = false;
         let mut saw_pty = false;
-        while std::time::Instant::now() < deadline && !(saw_sessions && saw_pty) {
+        let mut saw_git_status = false;
+        let mut saw_git_diff = false;
+        while std::time::Instant::now() < deadline
+            && !(saw_sessions && saw_pty && saw_git_status && saw_git_diff)
+        {
             for note in bridge.drain_notifications() {
                 match note {
                     BridgeNotification::SessionsLoaded(list) => {
                         if list.iter().any(|s| s.id == expected_session.id) {
                             saw_sessions = true;
+                        }
+                    }
+                    BridgeNotification::GitStatusLoaded {
+                        workspace_path,
+                        status,
+                    } => {
+                        if workspace_path == "/tmp/ws" && status == expected_git_status {
+                            saw_git_status = true;
+                        }
+                    }
+                    BridgeNotification::GitDiffLoaded(diff) => {
+                        if diff == expected_diff {
+                            saw_git_diff = true;
                         }
                     }
                     BridgeNotification::Event(DaemonEvent::PtyOutput { session_id, .. })
@@ -836,6 +1141,8 @@ mod tests {
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(saw_sessions);
+        assert!(saw_git_status);
+        assert!(saw_git_diff);
         assert!(saw_pty);
     }
 
@@ -896,5 +1203,25 @@ mod tests {
             BridgeNotification::ScreenCaptured { session_id, bytes }
                 if *session_id == sid && bytes == b"plain fallback screen"
         ));
+    }
+
+    #[test]
+    fn offline_request_buffer_caps_at_limit() {
+        let mut queue = VecDeque::new();
+        for i in 0..(MAX_QUEUED_OFFLINE_REQUESTS + 10) {
+            buffer_offline_request(
+                &mut queue,
+                DaemonRequest::ListSkills {
+                    workspace_path: format!("/ws/{i}"),
+                },
+            );
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_OFFLINE_REQUESTS);
+        match queue.front() {
+            Some(DaemonRequest::ListSkills { workspace_path }) => {
+                assert_eq!(workspace_path, "/ws/10");
+            }
+            other => panic!("unexpected front item: {other:?}"),
+        }
     }
 }

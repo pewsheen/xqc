@@ -1,5 +1,6 @@
 pub mod artifacts;
 pub mod error;
+pub mod git;
 pub mod governor;
 pub mod hub;
 pub mod ledger;
@@ -10,6 +11,7 @@ pub mod worktree;
 
 pub use artifacts::{ArtifactServer, render_dark_markdown_html};
 pub use error::{CoreError, CoreResult};
+pub use git::{get_git_diff, inspect_git_status};
 pub use governor::{GovernorConfig, GovernorDecision, HostTelemetry, SwarmGovernor};
 pub use hub::{
     CustomizationHub, HubSyncReport, PROVIDER_DIRS, ProviderAssets, SkillEntry,

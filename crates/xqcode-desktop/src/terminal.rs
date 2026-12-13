@@ -6,7 +6,7 @@ use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Line},
     term::{
-        Config,
+        Config, TermMode,
         cell::{Cell, Flags},
     },
     vte::ansi::{Color, NamedColor, Processor},
@@ -17,7 +17,27 @@ use gpui::{
 };
 use xqcode_proto::{AgentState, Osc7577Resume, OscEvent, OscStreamParser};
 
-use crate::theme::{CursorStyle, TerminalPreferences, TerminalTheme, xterm_256_color};
+use crate::theme::{
+    CursorStyle, TerminalPreferences, TerminalTheme, find_terminal_theme, xterm_256_color,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledTerminalSpan {
+    pub text: String,
+    pub fg: u32,         // 0xRRGGBB
+    pub bg: Option<u32>, // None = transparent / default terminal bg
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub dim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledTerminalLine {
+    pub spans: Vec<StyledTerminalSpan>,
+    pub is_cursor_row: bool,
+    pub cursor_col: Option<usize>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
@@ -118,6 +138,35 @@ impl TerminalPaneState {
     pub fn cursor_position(&self) -> (usize, usize) {
         let point = self.term.grid().cursor.point;
         (point.line.0.max(0) as usize, point.column.0)
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    pub fn reset_scroll(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    pub fn is_app_cursor_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn is_bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        if self.is_bracketed_paste() {
+            let sanitized = text.replace("\x1b[201~", "");
+            let mut out = Vec::with_capacity(sanitized.len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(sanitized.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            out
+        } else {
+            text.as_bytes().to_vec()
+        }
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -285,104 +334,330 @@ impl TerminalPaneState {
         rows
     }
 
-    pub fn encode_key_event(ev: &KeyDownEvent) -> Option<Vec<u8>> {
-        let ks = &ev.keystroke;
-        let mods = ks.modifiers;
+    pub fn visible_styled_lines(&self) -> Vec<StyledTerminalLine> {
+        self.visible_styled_lines_for_theme(find_terminal_theme("midnight"), true)
+    }
 
-        // Reserve platform/command shortcuts (e.g. Cmd+K, Cmd+Q) for the desktop shell.
-        if mods.platform {
-            return None;
-        }
+    pub fn visible_styled_lines_for_theme(
+        &self,
+        theme: &TerminalTheme,
+        bold_as_bright: bool,
+    ) -> Vec<StyledTerminalLine> {
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        let screen_lines = grid.screen_lines();
+        let columns = grid.columns();
+        let show_cursor = self.term.mode().contains(TermMode::SHOW_CURSOR);
+        let cursor_point = grid.cursor.point;
+        let cursor_screen_row = cursor_point.line.0 + display_offset;
 
-        let key_lower = ks.key.to_ascii_lowercase();
+        let mut lines = Vec::with_capacity(screen_lines);
 
-        // Special non-character keys first so simulated key_char ("\n", "\t") cannot override.
-        match key_lower.as_str() {
-            "enter" | "return" => return Some(vec![b'\r']),
-            "backspace" => return Some(vec![0x7f]),
-            "tab" => {
-                return Some(if mods.shift {
-                    b"\x1b[Z".to_vec()
+        for row_idx in 0..screen_lines {
+            let line = Line((row_idx as i32) - display_offset);
+            let grid_row = &grid[line];
+            let is_cursor_row =
+                show_cursor && cursor_screen_row >= 0 && (cursor_screen_row as usize) == row_idx;
+            let cursor_col = is_cursor_row.then_some(cursor_point.column.0);
+
+            let mut spans: Vec<StyledTerminalSpan> = Vec::new();
+
+            for col_idx in 0..columns {
+                let cell = &grid_row[Column(col_idx)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+
+                let style = resolve_cell_style_for_theme(
+                    cell.fg,
+                    cell.bg,
+                    cell.flags,
+                    theme,
+                    bold_as_bright,
+                );
+                let ch = if cell.flags.contains(Flags::HIDDEN) {
+                    ' '
                 } else {
-                    vec![b'\t']
-                });
-            }
-            "escape" | "esc" => return Some(vec![0x1b]),
-            "up" => return Some(b"\x1b[A".to_vec()),
-            "down" => return Some(b"\x1b[B".to_vec()),
-            "right" => return Some(b"\x1b[C".to_vec()),
-            "left" => return Some(b"\x1b[D".to_vec()),
-            "home" => return Some(b"\x1b[H".to_vec()),
-            "end" => return Some(b"\x1b[F".to_vec()),
-            "delete" => return Some(b"\x1b[3~".to_vec()),
-            "pageup" => return Some(b"\x1b[5~".to_vec()),
-            "pagedown" => return Some(b"\x1b[6~".to_vec()),
-            "insert" => return Some(b"\x1b[2~".to_vec()),
-            _ => {}
-        }
+                    cell.c
+                };
 
-        if mods.control {
-            if key_lower == "space" {
-                return Some(vec![0x00]);
-            }
-            if key_lower.len() == 1 {
-                let b = key_lower.as_bytes()[0];
-                if b.is_ascii_lowercase() {
-                    let ctrl_byte = b - b'a' + 1;
-                    return Some(if mods.alt {
-                        vec![0x1b, ctrl_byte]
-                    } else {
-                        vec![ctrl_byte]
+                let merge_prev = spans.last().is_some_and(|prev| {
+                    prev.fg == style.fg
+                        && prev.bg == style.bg
+                        && prev.bold == style.bold
+                        && prev.italic == style.italic
+                        && prev.underline == style.underline
+                        && prev.dim == style.dim
+                });
+
+                if merge_prev {
+                    let prev = spans.last_mut().expect("checked above");
+                    prev.text.push(ch);
+                    if !cell.flags.contains(Flags::HIDDEN)
+                        && let Some(extra) = cell.zerowidth()
+                    {
+                        for &zw in extra {
+                            prev.text.push(zw);
+                        }
+                    }
+                } else {
+                    let mut text = String::new();
+                    text.push(ch);
+                    if !cell.flags.contains(Flags::HIDDEN)
+                        && let Some(extra) = cell.zerowidth()
+                    {
+                        for &zw in extra {
+                            text.push(zw);
+                        }
+                    }
+                    spans.push(StyledTerminalSpan {
+                        text,
+                        fg: style.fg,
+                        bg: style.bg,
+                        bold: style.bold,
+                        italic: style.italic,
+                        underline: style.underline,
+                        dim: style.dim,
                     });
                 }
-                let mapped = match b {
-                    b'[' => Some(0x1b),
-                    b'\\' => Some(0x1c),
-                    b']' => Some(0x1d),
-                    b'^' => Some(0x1e),
-                    b'_' => Some(0x1f),
-                    b'@' => Some(0x00),
-                    _ => None,
-                };
-                if let Some(code) = mapped {
-                    return Some(vec![code]);
-                }
             }
-            return None;
-        }
 
-        if key_lower == "space" {
-            return Some(if mods.alt {
-                vec![0x1b, b' ']
-            } else {
-                vec![b' ']
+            // Trim trailing unstyled default-background whitespace for lean rendering.
+            while let Some(last) = spans.last_mut() {
+                if last.bg.is_none() && !last.underline {
+                    let trimmed_len = last.text.trim_end_matches(' ').len();
+                    last.text.truncate(trimmed_len);
+                    if last.text.is_empty() {
+                        spans.pop();
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            lines.push(StyledTerminalLine {
+                spans,
+                is_cursor_row,
+                cursor_col,
             });
         }
 
-        if let Some(ch) = ks.key_char.as_deref().filter(|s| !s.is_empty()) {
-            let mut bytes = Vec::with_capacity(ch.len() + 1);
-            if mods.alt {
-                bytes.push(0x1b);
-            }
-            bytes.extend_from_slice(ch.as_bytes());
-            return Some(bytes);
-        }
-
-        if ks.key.chars().count() == 1 {
-            let mut ch_str = ks.key.clone();
-            if mods.shift {
-                ch_str = ch_str.to_uppercase();
-            }
-            let mut bytes = Vec::with_capacity(ch_str.len() + 1);
-            if mods.alt {
-                bytes.push(0x1b);
-            }
-            bytes.extend_from_slice(ch_str.as_bytes());
-            return Some(bytes);
-        }
-
-        None
+        lines
     }
+
+    pub fn encode_key_event(ev: &KeyDownEvent) -> Option<Vec<u8>> {
+        encode_key_event_impl(ev, false)
+    }
+
+    pub fn encode_key_event_for_term(&self, ev: &KeyDownEvent) -> Option<Vec<u8>> {
+        encode_key_event_impl(ev, self.is_app_cursor_mode())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellStyle {
+    fg: u32,
+    bg: Option<u32>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    dim: bool,
+}
+
+fn resolve_cell_style_for_theme(
+    fg_color: Color,
+    bg_color: Color,
+    flags: Flags,
+    theme: &TerminalTheme,
+    bold_as_bright: bool,
+) -> CellStyle {
+    let inverse = flags.contains(Flags::INVERSE);
+    let bold = flags.contains(Flags::BOLD);
+    let italic = flags.contains(Flags::ITALIC);
+    let underline = flags.intersects(Flags::ALL_UNDERLINES);
+
+    let (resolved_fg, fg_named_dim) =
+        resolve_cell_color(fg_color, theme, bold_as_bright, true, bold);
+    let bg_is_default = matches!(bg_color, Color::Named(NamedColor::Background));
+    let (resolved_bg, _) = resolve_cell_color(bg_color, theme, false, false, false);
+    let dim = flags.contains(Flags::DIM) || fg_named_dim;
+
+    let (fg, bg) = if inverse {
+        (resolved_bg, Some(resolved_fg))
+    } else {
+        (
+            resolved_fg,
+            if bg_is_default {
+                None
+            } else {
+                Some(resolved_bg)
+            },
+        )
+    };
+
+    CellStyle {
+        fg,
+        bg,
+        bold,
+        italic,
+        underline,
+        dim,
+    }
+}
+
+fn encode_key_event_impl(ev: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
+    let ks = &ev.keystroke;
+    let mods = ks.modifiers;
+
+    // Reserve platform/command shortcuts (e.g. Cmd+K, Cmd+Q) for the desktop shell.
+    if mods.platform {
+        return None;
+    }
+
+    let key_lower = ks.key.to_ascii_lowercase();
+
+    // Let desktop shell handle Shift+PageUp / Shift+PageDown for local scrollback.
+    if mods.shift && matches!(key_lower.as_str(), "pageup" | "pagedown") {
+        return None;
+    }
+
+    // Special non-character keys first so simulated key_char ("\n", "\t") cannot override.
+    match key_lower.as_str() {
+        "enter" | "return" => return Some(vec![b'\r']),
+        "backspace" => return Some(vec![0x7f]),
+        "tab" => {
+            return Some(if mods.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                vec![b'\t']
+            });
+        }
+        "escape" | "esc" => return Some(vec![0x1b]),
+        "up" => {
+            return Some(if app_cursor {
+                b"\x1bOA".to_vec()
+            } else {
+                b"\x1b[A".to_vec()
+            });
+        }
+        "down" => {
+            return Some(if app_cursor {
+                b"\x1bOB".to_vec()
+            } else {
+                b"\x1b[B".to_vec()
+            });
+        }
+        "right" => {
+            return Some(if app_cursor {
+                b"\x1bOC".to_vec()
+            } else {
+                b"\x1b[C".to_vec()
+            });
+        }
+        "left" => {
+            return Some(if app_cursor {
+                b"\x1bOD".to_vec()
+            } else {
+                b"\x1b[D".to_vec()
+            });
+        }
+        "home" => {
+            return Some(if app_cursor {
+                b"\x1bOH".to_vec()
+            } else {
+                b"\x1b[H".to_vec()
+            });
+        }
+        "end" => {
+            return Some(if app_cursor {
+                b"\x1bOF".to_vec()
+            } else {
+                b"\x1b[F".to_vec()
+            });
+        }
+        "delete" => return Some(b"\x1b[3~".to_vec()),
+        "pageup" => return Some(b"\x1b[5~".to_vec()),
+        "pagedown" => return Some(b"\x1b[6~".to_vec()),
+        "insert" => return Some(b"\x1b[2~".to_vec()),
+        "f1" => return Some(b"\x1bOP".to_vec()),
+        "f2" => return Some(b"\x1bOQ".to_vec()),
+        "f3" => return Some(b"\x1bOR".to_vec()),
+        "f4" => return Some(b"\x1bOS".to_vec()),
+        "f5" => return Some(b"\x1b[15~".to_vec()),
+        "f6" => return Some(b"\x1b[17~".to_vec()),
+        "f7" => return Some(b"\x1b[18~".to_vec()),
+        "f8" => return Some(b"\x1b[19~".to_vec()),
+        "f9" => return Some(b"\x1b[20~".to_vec()),
+        "f10" => return Some(b"\x1b[21~".to_vec()),
+        "f11" => return Some(b"\x1b[23~".to_vec()),
+        "f12" => return Some(b"\x1b[24~".to_vec()),
+        _ => {}
+    }
+
+    if mods.control {
+        if key_lower == "space" {
+            return Some(vec![0x00]);
+        }
+        if key_lower.len() == 1 {
+            let b = key_lower.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                let ctrl_byte = b - b'a' + 1;
+                return Some(if mods.alt {
+                    vec![0x1b, ctrl_byte]
+                } else {
+                    vec![ctrl_byte]
+                });
+            }
+            let mapped = match b {
+                b'[' => Some(0x1b),
+                b'\\' => Some(0x1c),
+                b']' => Some(0x1d),
+                b'^' => Some(0x1e),
+                b'_' => Some(0x1f),
+                b'@' => Some(0x00),
+                _ => None,
+            };
+            if let Some(code) = mapped {
+                return Some(vec![code]);
+            }
+        }
+        return None;
+    }
+
+    if key_lower == "space" {
+        return Some(if mods.alt {
+            vec![0x1b, b' ']
+        } else {
+            vec![b' ']
+        });
+    }
+
+    if let Some(ch) = ks.key_char.as_deref().filter(|s| !s.is_empty()) {
+        let mut bytes = Vec::with_capacity(ch.len() + 1);
+        if mods.alt {
+            bytes.push(0x1b);
+        }
+        bytes.extend_from_slice(ch.as_bytes());
+        return Some(bytes);
+    }
+
+    if ks.key.chars().count() == 1 {
+        let mut ch_str = ks.key.clone();
+        if mods.shift {
+            ch_str = ch_str.to_uppercase();
+        }
+        let mut bytes = Vec::with_capacity(ch_str.len() + 1);
+        if mods.alt {
+            bytes.push(0x1b);
+        }
+        bytes.extend_from_slice(ch_str.as_bytes());
+        return Some(bytes);
+    }
+
+    None
 }
 
 fn resolve_cell_color(
@@ -739,6 +1014,101 @@ mod tests {
         // Empty lines preserve row height with a single space
         assert_eq!(rows[4].text, " ");
         assert!(rows[4].highlights.is_empty());
+    }
+
+    #[test]
+    fn renders_styled_ansi_colors_truecolor_256_and_flags() {
+        let mut term = TerminalPaneState::new(80, 10);
+        // Green bold, reset + plain, 256-color fg (196 = bright red cube), truecolor fg+bg, inverse
+        term.feed_bytes(
+            b"\x1b[1;32mOK\x1b[0m \x1b[38;5;196m256\x1b[0m \x1b[38;2;18;52;86;48;2;1;2;3;3;4mTC\x1b[0m \x1b[7;2mINV\x1b[0m",
+        );
+
+        let midnight = find_terminal_theme("midnight");
+        let styled = term.visible_styled_lines();
+        assert_eq!(styled.len(), 10);
+        assert!(styled[0].is_cursor_row);
+        assert_eq!(styled[0].cursor_col, Some(13));
+
+        let spans = &styled[0].spans;
+        assert_eq!(spans[0].text, "OK");
+        assert_eq!(spans[0].fg, midnight.ansi[10]);
+        assert!(spans[0].bold);
+        assert_eq!(spans[0].bg, None);
+
+        assert_eq!(spans[1].text, " ");
+        assert_eq!(spans[1].fg, midnight.fg);
+
+        assert_eq!(spans[2].text, "256");
+        assert_eq!(spans[2].fg, xterm_256_color(196, midnight));
+
+        assert_eq!(spans[4].text, "TC");
+        assert_eq!(spans[4].fg, 0x123456);
+        assert_eq!(spans[4].bg, Some(0x010203));
+        assert!(spans[4].italic);
+        assert!(spans[4].underline);
+
+        assert_eq!(spans[6].text, "INV");
+        assert_eq!(spans[6].fg, midnight.bg);
+        assert_eq!(spans[6].bg, Some(midnight.fg));
+        assert!(spans[6].dim);
+
+        // Verify bold_as_bright=false keeps non-bright ANSI green and theme switching works.
+        let non_bright = term.visible_styled_lines_for_theme(midnight, false);
+        assert_eq!(non_bright[0].spans[0].fg, midnight.ansi[2]);
+
+        let tokyo = find_terminal_theme("tokyo-night");
+        let tokyo_lines = term.visible_styled_lines_for_theme(tokyo, true);
+        assert_eq!(tokyo_lines[0].spans[0].fg, tokyo.ansi[10]);
+        assert_eq!(tokyo_lines[0].spans[1].fg, tokyo.fg);
+    }
+
+    #[test]
+    fn supports_app_cursor_bracketed_paste_function_keys_and_scrollback() {
+        let mut term = TerminalPaneState::new(40, 4);
+        assert!(!term.is_app_cursor_mode());
+        assert!(!term.is_bracketed_paste());
+        assert_eq!(term.encode_paste("hi"), b"hi");
+
+        // Enable DECCKM (app cursor) and bracketed paste.
+        term.feed_bytes(b"\x1b[?1h\x1b[?2004h");
+        assert!(term.is_app_cursor_mode());
+        assert!(term.is_bracketed_paste());
+        assert_eq!(term.encode_paste("hi"), b"\x1b[200~hi\x1b[201~");
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("up", None, Modifiers::none())),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("down", None, Modifiers::none())),
+            Some(b"\x1bOB".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("f1", None, Modifiers::none())),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("f12", None, Modifiers::none())),
+            Some(b"\x1b[24~".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("pageup", None, Modifiers::shift())),
+            None
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("pagedown", None, Modifiers::shift())),
+            None
+        );
+
+        // Push scrollback lines and test scrollback_offset + reset_scroll.
+        for i in 0..12 {
+            term.feed_bytes(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(term.scrollback_offset(), 0);
+        term.scroll_display(3);
+        assert_eq!(term.scrollback_offset(), 3);
+        term.reset_scroll();
+        assert_eq!(term.scrollback_offset(), 0);
     }
 
     #[test]

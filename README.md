@@ -122,13 +122,24 @@ xQcode dogfoods its own distilled methodology under [`.agents/skills/`](./.agent
 
 ### Prerequisites
 - **Rust** (Edition 2024 toolchain via `rustup`)
-- **macOS** (first target): Xcode Command Line Tools (`xcode-select --install`)
+- **macOS** (first target): Xcode + Xcode Command Line Tools (`xcode-select --install`). On Xcode 26+, the Metal compiler used by `gpui` is a separate downloadable component — install it once with:
+  ```bash
+  xcodebuild -downloadComponent MetalToolchain && xcrun --kill-cache
+  ```
 - **Ubuntu Linux**: `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libwayland-dev`, `libxcb1-dev`, `libvulkan-dev`, `libfontconfig1-dev`, `libssl-dev`, `pkg-config`
 - **Optional Python Sidecar & Quota Hook**: Python 3.10+
 
-### 1. Build the Workspace
+### 1. Build or Install
+
+This repository is a Cargo workspace with separate crates for the CLI, daemon, desktop app, and mobile FFI.
 
 ```bash
+# Install binaries into ~/.cargo/bin (pick only what you need)
+cargo install --path crates/xqcode-cli --locked      # installs `xqc` (lightweight, no GPUI/Metal)
+cargo install --path crates/xqcd --locked            # installs `xqcd` daemon (no GPUI/Metal)
+cargo install --path crates/xqcode-desktop --locked  # installs `xqcode-desktop` (requires Metal on macOS)
+
+# Or build the entire workspace locally
 cargo build --release --workspace
 ```
 

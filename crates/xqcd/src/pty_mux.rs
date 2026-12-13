@@ -6,12 +6,13 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pt
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+use xqcode_adapters::discovery::{find_binary_in_path, resolve_enriched_path};
 use xqcode_core::Ledger;
 use xqcode_proto::{
     AgentKind, AgentState, BlockedKind, DaemonEvent, OscEvent, OscStreamParser, SessionId,
@@ -169,14 +170,24 @@ pub struct PtyManager {
     ledger: Arc<Ledger>,
     events_tx: broadcast::Sender<DaemonEvent>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<PtySessionHandle>>>>,
+    closed_sessions: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 impl PtyManager {
     pub fn new(ledger: Arc<Ledger>, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+        Self::with_closed_sessions(ledger, events_tx, Arc::new(Mutex::new(HashSet::new())))
+    }
+
+    pub fn with_closed_sessions(
+        ledger: Arc<Ledger>,
+        events_tx: broadcast::Sender<DaemonEvent>,
+        closed_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    ) -> Self {
         Self {
             ledger,
             events_tx,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            closed_sessions,
         }
     }
 
@@ -192,6 +203,21 @@ impl PtyManager {
             bail!("PTY command cannot be empty");
         }
 
+        let trimmed_ws = workspace_path.trim();
+        if trimmed_ws.is_empty() {
+            bail!("PTY workspace path cannot be empty");
+        }
+        let ws_path = Path::new(trimmed_ws);
+        if !ws_path.exists() {
+            bail!("PTY workspace path does not exist: {}", ws_path.display());
+        }
+        if !ws_path.is_dir() {
+            bail!(
+                "PTY workspace path is not a directory: {}",
+                ws_path.display()
+            );
+        }
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -203,13 +229,16 @@ impl PtyManager {
             .context("failed to open native PTY")?;
         let PtyPair { slave, master } = pair;
 
-        let mut cmd = CommandBuilder::new(&command[0]);
+        let mut cmd = if let Some(bin_path) = find_binary_in_path(&command[0]) {
+            CommandBuilder::new(bin_path)
+        } else {
+            CommandBuilder::new(&command[0])
+        };
         if command.len() > 1 {
             cmd.args(&command[1..]);
         }
-        if !workspace_path.trim().is_empty() && Path::new(workspace_path).is_dir() {
-            cmd.cwd(workspace_path);
-        }
+        cmd.cwd(ws_path);
+        cmd.env("PATH", resolve_enriched_path());
 
         let osc7577_token = format!("xq7577_{}", Uuid::now_v7().simple());
         cmd.env("OSC7577_TOKEN", &osc7577_token);
@@ -265,6 +294,9 @@ impl PtyManager {
         let events_tx = self.events_tx.clone();
         let reader_detected = detected_agent.clone();
         let reader_osc7501 = last_explicit_osc7501.clone();
+        let sessions = self.sessions.clone();
+        let closed_sessions = self.closed_sessions.clone();
+        let handle_weak = Arc::downgrade(&handle);
         std::thread::Builder::new()
             .name(format!("xqcd-pty-{session_id}"))
             .spawn(move || {
@@ -280,6 +312,9 @@ impl PtyManager {
                     reader_osc7501,
                     ledger,
                     events_tx,
+                    sessions,
+                    closed_sessions,
+                    handle_weak,
                 );
             })
             .context("failed to spawn PTY reader thread")?;
@@ -337,12 +372,14 @@ impl PtyManager {
         handle.capture(max_bytes)
     }
 
-    /// Kills the PTY child process if a PTY exists for `session_id`.
+    /// Kills the PTY child process if a PTY exists for `session_id` and removes its handle
+    /// so PTY resources and scrollback ring buffers never leak.
     /// Returns `Ok(true)` if a PTY session existed and was killed, `Ok(false)` otherwise.
     pub fn kill(&self, session_id: SessionId) -> anyhow::Result<bool> {
-        let Some(handle) = self.get(session_id) else {
+        let Some(handle) = self.sessions.lock().remove(&session_id) else {
             return Ok(false);
         };
+        self.closed_sessions.lock().insert(session_id);
         handle.kill()?;
         Ok(true)
     }
@@ -356,8 +393,15 @@ impl PtyManager {
     }
 
     pub fn kill_all(&self) {
-        let handles: Vec<Arc<PtySessionHandle>> = self.sessions.lock().values().cloned().collect();
-        for handle in handles {
+        let entries: Vec<(SessionId, Arc<PtySessionHandle>)> =
+            self.sessions.lock().drain().collect();
+        {
+            let mut closed = self.closed_sessions.lock();
+            for (sid, _) in &entries {
+                closed.insert(*sid);
+            }
+        }
+        for (_, handle) in entries {
             let _ = handle.kill();
         }
     }
@@ -376,6 +420,9 @@ fn run_pty_reader_loop(
     last_explicit_osc7501: Arc<Mutex<Option<Instant>>>,
     ledger: Arc<Ledger>,
     events_tx: broadcast::Sender<DaemonEvent>,
+    sessions: Arc<Mutex<HashMap<SessionId, Arc<PtySessionHandle>>>>,
+    closed_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    handle_weak: Weak<PtySessionHandle>,
 ) {
     let mut osc_parser = OscStreamParser::new();
     let mut buf = [0u8; 8192];
@@ -439,6 +486,15 @@ fn run_pty_reader_loop(
     let child_opt = child_arc.lock().take();
     let status_opt = child_opt.and_then(|mut child| child.wait().ok());
     exited.store(true, Ordering::SeqCst);
+    closed_sessions.lock().insert(session_id);
+    {
+        let mut guard = sessions.lock();
+        if let Some(current) = guard.get(&session_id)
+            && handle_weak.upgrade().is_none_or(|h| Arc::ptr_eq(current, &h))
+        {
+            guard.remove(&session_id);
+        }
+    }
 
     let exit_code = status_opt.as_ref().and_then(|s| {
         if s.signal().is_some() {
@@ -965,6 +1021,7 @@ fn truncate_snippet(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xqcode_proto::new_id;
 
     #[test]
     fn detects_coding_agent_from_shell_command_lines() {
@@ -1022,5 +1079,77 @@ mod tests {
             infer_heuristic_state("⠋ Thinking about architecture".as_bytes()),
             Some(AgentState::Working { .. })
         ));
+    }
+
+    #[test]
+    fn spawn_rejects_nonexistent_workspace_path() {
+        let ledger = Arc::new(Ledger::open_in_memory().unwrap());
+        let (tx, _rx) = broadcast::channel(64);
+        let mgr = PtyManager::new(ledger, tx);
+
+        let missing = "/tmp/xqcode_nonexistent_dir_948172635";
+        let err = match mgr.spawn(new_id(), missing, &["/bin/sh".to_string()], 80, 24) {
+            Ok(_) => panic!("expected spawn to fail for missing workspace_path"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("does not exist"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn exited_and_killed_ptys_are_cleaned_up_from_sessions_and_marked_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().display().to_string();
+        let ledger = Arc::new(Ledger::open_in_memory().unwrap());
+        let (tx, _rx) = broadcast::channel(64);
+        let closed = Arc::new(Mutex::new(HashSet::new()));
+        let mgr = PtyManager::with_closed_sessions(ledger, tx, closed.clone());
+
+        // 1) Naturally exiting short-lived process should clean itself up on EOF.
+        let sid_exit = new_id();
+        mgr.spawn(
+            sid_exit,
+            &ws,
+            &["/bin/sh".into(), "-c".into(), "echo done".into()],
+            80,
+            24,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && mgr.has_session(sid_exit) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !mgr.has_session(sid_exit),
+            "exited PTY entry must be removed from PtyManager.sessions"
+        );
+        assert!(
+            closed.lock().contains(&sid_exit),
+            "exited PTY must be marked in closed_sessions"
+        );
+
+        // 2) Explicitly killed long-lived process should immediately be removed & marked closed.
+        let sid_kill = new_id();
+        mgr.spawn(
+            sid_kill,
+            &ws,
+            &["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            80,
+            24,
+        )
+        .unwrap();
+        assert!(mgr.has_session(sid_kill));
+        assert!(mgr.kill(sid_kill).unwrap());
+        assert!(
+            !mgr.has_session(sid_kill),
+            "killed PTY entry must be removed from PtyManager.sessions"
+        );
+        assert!(
+            closed.lock().contains(&sid_kill),
+            "killed PTY must be marked in closed_sessions"
+        );
     }
 }

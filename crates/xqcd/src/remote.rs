@@ -1,8 +1,21 @@
+use parking_lot::Mutex;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use xqcode_adapters::find_binary_in_path;
+use xqcode_adapters::discovery::{find_binary_in_path, resolve_enriched_path};
 use xqcode_proto::{RemoteHostConfig, RemoteTransport};
+
+const TAILSCALE_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+const TAILSCALE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type TailscaleCacheEntry = (Instant, Vec<RemoteHostConfig>);
+
+static TAILSCALE_CACHE: OnceLock<Mutex<Option<TailscaleCacheEntry>>> = OnceLock::new();
+
+fn tailscale_cache() -> &'static Mutex<Option<TailscaleCacheEntry>> {
+    TAILSCALE_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 /// Build SSH command arguments to proxy `xqcd` NDJSON RPC over stdio (`ssh -T <target> xqcd serve-stdio`).
 pub fn build_ssh_stdio_args(target: &str) -> Vec<String> {
@@ -16,14 +29,32 @@ pub fn build_ssh_stdio_args(target: &str) -> Vec<String> {
 }
 
 /// Discover online/offline Tailscale peers via `tailscale status --json` if `tailscale` is on PATH.
+/// Uses an enriched PATH lookup, a strict 400ms timeout, and a 30-second cache so status/remote
+/// RPCs never stall interactive PTY traffic or UI startup.
 /// Gracefully returns an empty `Vec` if the CLI is missing, fails, or times out.
 pub fn discover_tailscale_peers() -> Vec<RemoteHostConfig> {
+    {
+        let cache = tailscale_cache().lock();
+        if let Some((captured_at, peers)) = cache.as_ref()
+            && captured_at.elapsed() < TAILSCALE_CACHE_TTL
+        {
+            return peers.clone();
+        }
+    }
+
+    let peers = probe_tailscale_peers_uncached();
+    *tailscale_cache().lock() = Some((Instant::now(), peers.clone()));
+    peers
+}
+
+fn probe_tailscale_peers_uncached() -> Vec<RemoteHostConfig> {
     let Some(bin_path) = find_binary_in_path("tailscale") else {
         return Vec::new();
     };
 
     let Ok(mut child) = Command::new(bin_path)
         .args(["status", "--json"])
+        .env("PATH", resolve_enriched_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -40,7 +71,7 @@ pub fn discover_tailscale_peers() -> Vec<RemoteHostConfig> {
         })
     });
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + TAILSCALE_PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -57,7 +88,7 @@ pub fn discover_tailscale_peers() -> Vec<RemoteHostConfig> {
                     let _ = stdout_thread.map(|h| h.join());
                     return Vec::new();
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
                 let _ = child.kill();

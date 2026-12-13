@@ -153,8 +153,8 @@ mod tests {
 
     #[tokio::test]
     async fn unix_client_skips_events_and_returns_matching_response() {
-        let sock_path =
-            std::env::temp_dir().join(format!("xqcode_cli_test_{}.sock", Uuid::now_v7()));
+        let short = &Uuid::now_v7().to_string()[..8];
+        let sock_path = PathBuf::from(format!("/tmp/xq_cli_{short}.sock"));
         let _ = std::fs::remove_file(&sock_path);
 
         let listener = UnixListener::bind(&sock_path).expect("bind test unix socket");
@@ -209,8 +209,8 @@ mod tests {
 
     #[tokio::test]
     async fn unix_client_surfaces_daemon_error() {
-        let sock_path =
-            std::env::temp_dir().join(format!("xqcode_cli_err_{}.sock", Uuid::now_v7()));
+        let short = &Uuid::now_v7().to_string()[..8];
+        let sock_path = PathBuf::from(format!("/tmp/xq_cli_err_{short}.sock"));
         let _ = std::fs::remove_file(&sock_path);
 
         let listener = UnixListener::bind(&sock_path).expect("bind test unix socket");

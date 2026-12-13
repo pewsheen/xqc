@@ -100,6 +100,7 @@ impl AgentAdapter for ClaudeAdapter {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::with_capacity(4096);
         let mut seen_tokens = HashSet::new();
+        let mut stream_state = ClaudeStreamState::default();
         let mut saw_terminal = false;
 
         let mut receiver_closed = false;
@@ -109,7 +110,7 @@ impl AgentAdapter for ClaudeAdapter {
             if trimmed.is_empty() {
                 continue;
             }
-            let events = parse_claude_ndjson_line(trimmed);
+            let events = parse_claude_ndjson_line_with_state(trimmed, Some(&mut stream_state));
             if events.is_empty() && is_explicit_rate_limit_line(trimmed) {
                 saw_terminal = true;
                 if tx
@@ -171,8 +172,21 @@ impl AgentAdapter for ClaudeAdapter {
     }
 }
 
+#[derive(Default)]
+struct ClaudeStreamState {
+    streamed_text_delta: bool,
+    streamed_thinking_delta: bool,
+}
+
 /// Pure NDJSON parser for `claude -p ... --output-format stream-json --verbose`.
 pub fn parse_claude_ndjson_line(line: &str) -> Vec<AgentEvent> {
+    parse_claude_ndjson_line_with_state(line, None)
+}
+
+fn parse_claude_ndjson_line_with_state(
+    line: &str,
+    mut state: Option<&mut ClaudeStreamState>,
+) -> Vec<AgentEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -215,6 +229,13 @@ pub fn parse_claude_ndjson_line(line: &str) -> Vec<AgentEvent> {
                 events.push(make_error_or_rate_limit_event(msg, Some(ctx)));
             }
 
+            let skip_text = state.as_deref().is_some_and(|st| st.streamed_text_delta);
+            let skip_thinking = state
+                .as_deref()
+                .is_some_and(|st| st.streamed_thinking_delta);
+            let mut saw_text = false;
+            let mut saw_thinking = false;
+
             let content_arr = val
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -223,11 +244,40 @@ pub fn parse_claude_ndjson_line(line: &str) -> Vec<AgentEvent> {
 
             if let Some(blocks) = content_arr {
                 for block in blocks {
+                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match btype {
+                        "text" => {
+                            saw_text = true;
+                            if skip_text {
+                                continue;
+                            }
+                        }
+                        "thinking" => {
+                            saw_thinking = true;
+                            if skip_thinking {
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
                     parse_claude_content_block(block, &mut events);
+                }
+            }
+
+            if let Some(st) = state.as_deref_mut() {
+                if saw_text {
+                    st.streamed_text_delta = false;
+                }
+                if saw_thinking {
+                    st.streamed_thinking_delta = false;
                 }
             }
         }
         "user" => {
+            if let Some(st) = state.as_deref_mut() {
+                st.streamed_text_delta = false;
+                st.streamed_thinking_delta = false;
+            }
             let content_arr = val
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -242,7 +292,7 @@ pub fn parse_claude_ndjson_line(line: &str) -> Vec<AgentEvent> {
         }
         "stream_event" => {
             if let Some(inner) = val.get("event") {
-                parse_claude_stream_event(inner, &mut events);
+                parse_claude_stream_event(inner, state, &mut events);
             }
         }
         "result" => {
@@ -375,9 +425,19 @@ fn parse_claude_content_block(block: &Value, events: &mut Vec<AgentEvent>) {
     }
 }
 
-fn parse_claude_stream_event(event: &Value, events: &mut Vec<AgentEvent>) {
+fn parse_claude_stream_event(
+    event: &Value,
+    state: Option<&mut ClaudeStreamState>,
+    events: &mut Vec<AgentEvent>,
+) {
     let ev_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match ev_type {
+        "message_start" => {
+            if let Some(st) = state {
+                st.streamed_text_delta = false;
+                st.streamed_thinking_delta = false;
+            }
+        }
         "content_block_delta" => {
             if let Some(delta) = event.get("delta") {
                 let dtype = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -386,6 +446,9 @@ fn parse_claude_stream_event(event: &Value, events: &mut Vec<AgentEvent>) {
                         if let Some(t) = delta.get("text").and_then(|v| v.as_str())
                             && !t.is_empty()
                         {
+                            if let Some(st) = state {
+                                st.streamed_text_delta = true;
+                            }
                             events.push(AgentEvent::TextDelta(t.to_string()));
                         }
                     }
@@ -396,6 +459,9 @@ fn parse_claude_stream_event(event: &Value, events: &mut Vec<AgentEvent>) {
                             .and_then(|v| v.as_str())
                             && !t.is_empty()
                         {
+                            if let Some(st) = state {
+                                st.streamed_thinking_delta = true;
+                            }
                             events.push(AgentEvent::ThoughtDelta(t.to_string()));
                         }
                     }
@@ -591,6 +657,46 @@ mod tests {
                 "--resume",
                 "sess_99",
             ]
+        );
+    }
+
+    #[test]
+    fn deduplicates_assistant_text_and_thinking_after_stream_event_deltas() {
+        let mut state = ClaudeStreamState::default();
+
+        let think_delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Inspecting..."}}}"#;
+        let text_d1 = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}"#;
+        let text_d2 = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude"}}}"#;
+        let assistant_full = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Inspecting..."},{"type":"text","text":"Hello Claude"},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"Cargo.toml"}}]}}"#;
+
+        assert_eq!(
+            parse_claude_ndjson_line_with_state(think_delta, Some(&mut state)),
+            vec![AgentEvent::ThoughtDelta("Inspecting...".into())]
+        );
+        assert_eq!(
+            parse_claude_ndjson_line_with_state(text_d1, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Hello ".into())]
+        );
+        assert_eq!(
+            parse_claude_ndjson_line_with_state(text_d2, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Claude".into())]
+        );
+        // Full assistant frame must skip already-streamed text & thinking, while still emitting tool_use.
+        assert_eq!(
+            parse_claude_ndjson_line_with_state(assistant_full, Some(&mut state)),
+            vec![AgentEvent::ToolCall {
+                name: "Read".into(),
+                args: serde_json::json!({"file_path": "Cargo.toml"}),
+            }]
+        );
+
+        // Next assistant frame without prior stream_event deltas still emits text normally.
+        let user_tr = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}"#;
+        let _ = parse_claude_ndjson_line_with_state(user_tr, Some(&mut state));
+        let assistant_next = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Follow-up answer."}]}}"#;
+        assert_eq!(
+            parse_claude_ndjson_line_with_state(assistant_next, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Follow-up answer.".into())]
         );
     }
 }

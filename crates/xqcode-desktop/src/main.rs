@@ -1,6 +1,11 @@
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, point, prelude::*, px, size,
+};
 use gpui_platform::application;
 use xqcode_desktop::XqcodeApp;
+
+actions!(xqcode, [Quit]);
 
 fn main() {
     let _ = tracing_subscriber::fmt()
@@ -11,13 +16,22 @@ fn main() {
         .try_init();
 
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus([Menu::new("xQcode").items([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit xQcode", Quit),
+        ])]);
+
+        let bounds = Bounds::centered(None, size(px(1380.0), px(880.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("xQcode — Rage Engineering ADE".into()),
-                    ..Default::default()
+                    title: Some("xQcode".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(15.0))),
                 }),
                 ..Default::default()
             },

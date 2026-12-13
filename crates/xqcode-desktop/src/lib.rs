@@ -6,6 +6,8 @@ pub mod theme;
 pub mod views;
 
 pub use app::XqcodeApp;
-pub use daemon_bridge::{BridgeNotification, DaemonBridge};
-pub use state::{RightTab, VoiceState, WorkspaceState};
-pub use terminal::TerminalPaneState;
+pub use daemon_bridge::{
+    BridgeNotification, DaemonBridge, default_socket_path, resolve_xqcd_binary,
+};
+pub use state::{CommandAction, ProjectEntry, RightTab, WorkspaceState, launch_providers};
+pub use terminal::{StyledTerminalLine, StyledTerminalSpan, TerminalPaneState};

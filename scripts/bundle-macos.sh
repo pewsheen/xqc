@@ -18,6 +18,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+if ! xcrun metal --version >/dev/null 2>&1; then
+  echo "error: Xcode Metal Toolchain is missing (required by gpui shader compilation)." >&2
+  echo "Fix: run 'xcodebuild -downloadComponent MetalToolchain && xcrun --kill-cache' and retry." >&2
+  exit 1
+fi
+
 echo "==> Building release binaries (xqcode-desktop, xqcd, xqc)..."
 cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p xqcode-desktop -p xqcd -p xqcode-cli

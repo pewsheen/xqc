@@ -9,11 +9,12 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::AbortHandle;
+use xqcode_adapters::discovery::find_binary_in_path;
 use xqcode_adapters::{AdapterRegistry, AdapterRunRequest, AgentEvent, build_handoff_packet};
 use xqcode_core::{
     ArtifactServer, CustomizationHub, GovernorConfig, GovernorDecision, Ledger, QuotaConfig,
-    RetryDecision, SwarmGovernor, WorktreeHandle, WorktreeManager, evaluate_failure,
-    is_usage_limit_error, normalize_prompt, parse_retry_after_seconds,
+    RetryDecision, SwarmGovernor, WorktreeHandle, WorktreeManager, evaluate_failure, get_git_diff,
+    inspect_git_status, is_usage_limit_error, normalize_prompt, parse_retry_after_seconds,
 };
 use xqcode_plugins::{OverlayPipeline, discover_antigravity_hooks, discover_plugins};
 use xqcode_proto::{
@@ -118,10 +119,33 @@ impl DaemonState {
             })?)
         };
 
+        // Reset any sessions left in `AgentState::Working` from a previous daemon crash/restart
+        // so stale spinners never persist forever.
+        if let Ok(sessions) = ledger.list_sessions() {
+            let now = Utc::now();
+            for mut session in sessions {
+                if matches!(session.state, AgentState::Working { .. }) {
+                    session.state = AgentState::Idle;
+                    session.updated_at = now;
+                    if let Err(err) = ledger.upsert_session(&session) {
+                        tracing::warn!(
+                            session_id = %session.id,
+                            "failed resetting stale Working session on startup: {err}"
+                        );
+                    }
+                }
+            }
+        }
+
         let adapters = Arc::new(AdapterRegistry::new());
         let overlays = Arc::new(load_overlay_pipeline(&config.workspace_path));
         let (events_tx, _) = broadcast::channel(4096);
-        let pty = Arc::new(PtyManager::new(ledger.clone(), events_tx.clone()));
+        let closed_sessions = Arc::new(Mutex::new(HashSet::new()));
+        let pty = Arc::new(PtyManager::with_closed_sessions(
+            ledger.clone(),
+            events_tx.clone(),
+            closed_sessions.clone(),
+        ));
         let artifact_server = Arc::new(
             ArtifactServer::start()
                 .await
@@ -146,7 +170,7 @@ impl DaemonState {
             last_prompts: Arc::new(Mutex::new(HashMap::new())),
             resume_tokens: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
-            closed_sessions: Arc::new(Mutex::new(HashSet::new())),
+            closed_sessions,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
         });
@@ -504,6 +528,26 @@ impl DaemonState {
                 "subscribed": true,
                 "session_id": session_id,
             })),
+
+            DaemonRequest::GetGitStatus {
+                session_id,
+                workspace_path,
+            } => {
+                let dir = self.resolve_git_target_dir(session_id, workspace_path.as_deref())?;
+                let snapshot = inspect_git_status(&dir).await;
+                Ok(serde_json::to_value(snapshot)?)
+            }
+
+            DaemonRequest::GetGitDiff {
+                session_id,
+                workspace_path,
+                file_path,
+                staged,
+            } => {
+                let dir = self.resolve_git_target_dir(session_id, workspace_path.as_deref())?;
+                let diff = get_git_diff(&dir, file_path.as_deref(), staged).await;
+                Ok(serde_json::to_value(diff)?)
+            }
         }
     }
 
@@ -680,7 +724,7 @@ impl DaemonState {
                 .ok()
                 .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
                 .unwrap_or_else(|| "/bin/sh".to_string());
-            return vec![shell];
+            return vec![shell, "-l".to_string()];
         }
         if let Some(adapter) = self.adapters.get(agent) {
             let cmd = adapter.interactive_command(workspace_path, model);
@@ -899,11 +943,25 @@ impl DaemonState {
             match ev {
                 AgentEvent::ThoughtDelta(delta) => {
                     self.flush_text_buf(session_id, &mut text_buf, &mut saw_any_assistant_text);
-                    thought_buf.push_str(&delta);
+                    if !delta.is_empty() {
+                        let _ = self.events_tx.send(DaemonEvent::MessageDelta {
+                            session_id,
+                            role: ChatRole::Thought,
+                            delta: delta.clone(),
+                        });
+                        thought_buf.push_str(&delta);
+                    }
                 }
                 AgentEvent::TextDelta(delta) => {
                     self.flush_thought_buf(session_id, &mut thought_buf);
-                    text_buf.push_str(&delta);
+                    if !delta.is_empty() {
+                        let _ = self.events_tx.send(DaemonEvent::MessageDelta {
+                            session_id,
+                            role: ChatRole::Assistant,
+                            delta: delta.clone(),
+                        });
+                        text_buf.push_str(&delta);
+                    }
                 }
                 AgentEvent::ToolCall { name, args } => {
                     self.flush_thought_buf(session_id, &mut thought_buf);
@@ -1036,6 +1094,7 @@ impl DaemonState {
                         let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
                             session: session.clone(),
                         });
+                        self.sync_swarm_worker_state(session_id, WorkerState::Failed);
                     }
                     break;
                 }
@@ -1115,6 +1174,7 @@ impl DaemonState {
                     let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
                         session: session.clone(),
                     });
+                    self.sync_swarm_worker_state(session_id, WorkerState::Verified);
                     break;
                 }
             }
@@ -1136,6 +1196,7 @@ impl DaemonState {
                         session.updated_at = Utc::now();
                         let _ = self.ledger.upsert_session(&session);
                         let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+                        self.sync_swarm_worker_state(session_id, WorkerState::Verified);
                     }
                 }
                 Ok(Err(err)) => {
@@ -1163,6 +1224,7 @@ impl DaemonState {
                             None,
                         );
                         let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+                        self.sync_swarm_worker_state(session_id, WorkerState::Failed);
                     }
                 }
                 Err(join_err) => {
@@ -1181,6 +1243,7 @@ impl DaemonState {
                             None,
                         );
                         let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+                        self.sync_swarm_worker_state(session_id, WorkerState::Failed);
                     }
                 }
             }
@@ -1698,7 +1761,9 @@ impl DaemonState {
             Err(_) => ("no-git".to_string(), false),
         };
 
+        let now = Utc::now();
         let mut workers = Vec::with_capacity(worker_templates.len());
+        let mut turns_to_spawn: Vec<(SessionInfo, String)> = Vec::new();
         for (idx, (role, agent, worker_prompt)) in worker_templates.into_iter().enumerate() {
             let mut worktree_path = None;
             let mut branch = None;
@@ -1718,11 +1783,91 @@ impl DaemonState {
                 }
             }
 
-            let state = if idx < max_running {
-                WorkerState::Running
+            let worker_ws = worktree_path.clone().unwrap_or_else(|| ws_str.clone());
+            let is_runnable = agent == AgentKind::Mock
+                || (self.adapters.get(agent).is_some()
+                    && find_binary_in_path(agent.as_str()).is_some());
+
+            let (state, session_state, failure_reason) = if idx >= max_running {
+                (WorkerState::Queued, AgentState::Idle, None)
+            } else if is_runnable {
+                (
+                    WorkerState::Running,
+                    AgentState::Working {
+                        progress: None,
+                        message: Some(format!("Running swarm worker {role}")),
+                    },
+                    None,
+                )
             } else {
-                WorkerState::Queued
+                let reason = format!(
+                    "agent `{}` is not installed on PATH; skipping swarm worker spawn",
+                    agent.as_str()
+                );
+                tracing::warn!(%swarm_id, role = %role, "{reason}");
+                (
+                    WorkerState::Failed,
+                    AgentState::Error {
+                        message: reason.clone(),
+                    },
+                    Some(reason),
+                )
             };
+
+            let sess_id = new_id();
+            let sess = SessionInfo {
+                id: sess_id,
+                label: format!("swarm: {} ({})", agent.as_str(), idx + 1),
+                workspace_path: worker_ws.clone(),
+                host: self.config.host_name.clone(),
+                mode: SessionMode::Gui,
+                agent,
+                model: None,
+                state: session_state,
+                parent_id: None,
+                children: Vec::new(),
+                die_with_parent: false,
+                worktree_branch: branch.clone(),
+                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                telemetry: UsageTelemetry::default(),
+                cwd: Some(worker_ws),
+                resume_command: None,
+                created_at: now,
+                updated_at: now,
+            };
+
+            self.ledger.upsert_session(&sess)?;
+            let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+                session: sess.clone(),
+            });
+
+            if let Some(reason) = failure_reason {
+                let _ = self.append_and_emit_message(
+                    sess_id,
+                    ChatRole::System,
+                    reason,
+                    None,
+                    Some(serde_json::json!({
+                        "swarm_id": swarm_id,
+                        "role": role,
+                    })),
+                );
+            } else if state == WorkerState::Running {
+                let _ = self.append_and_emit_message(
+                    sess_id,
+                    ChatRole::User,
+                    worker_prompt.clone(),
+                    None,
+                    Some(serde_json::json!({
+                        "swarm_id": swarm_id,
+                        "role": role,
+                    })),
+                );
+                self.last_prompts
+                    .lock()
+                    .insert(sess_id, worker_prompt.clone());
+                turns_to_spawn.push((sess, worker_prompt.clone()));
+            }
 
             workers.push(WorkerSpec {
                 id: new_id(),
@@ -1734,12 +1879,11 @@ impl DaemonState {
                 worktree_path,
                 branch,
                 state,
-                session_id: None,
+                session_id: Some(sess_id),
                 score: None,
             });
         }
 
-        let now = Utc::now();
         let swarm = SwarmRun {
             id: swarm_id,
             mission,
@@ -1756,6 +1900,10 @@ impl DaemonState {
             swarm: swarm.clone(),
         });
 
+        for (sess, worker_prompt) in turns_to_spawn {
+            self.spawn_gui_turn(sess, worker_prompt, 0, 0, false);
+        }
+
         Ok(serde_json::to_value(swarm)?)
     }
 
@@ -1767,6 +1915,32 @@ impl DaemonState {
             .ledger
             .get_swarm(swarm_id)?
             .ok_or_else(|| RpcError::not_found(format!("swarm {swarm_id} not found")))?;
+
+        // Abort active worker turns and kill PTYs first so running child processes release
+        // worktree directory handles before git removes the worktrees.
+        for worker in &mut swarm.workers {
+            worker.state = WorkerState::Canceled;
+            if let Some(sid) = worker.session_id {
+                self.closed_sessions.lock().insert(sid);
+                let _ = self.ledger.clear_retry(sid);
+                self.pending_retries.lock().remove(&sid);
+                self.retry_attempts.lock().remove(&sid);
+                if let Some((_, abort)) = self.active_turns.lock().remove(&sid) {
+                    abort.abort();
+                }
+                let pty = self.pty.clone();
+                let _ = tokio::task::spawn_blocking(move || pty.kill(sid)).await;
+                if let Ok(Some(mut session)) = self.ledger.get_session(sid) {
+                    session.state = AgentState::Done {
+                        summary: Some("Swarm rolled back".to_string()),
+                    };
+                    session.updated_at = Utc::now();
+                    let _ = self.ledger.upsert_session(&session);
+                    let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+                }
+            }
+        }
+        tokio::task::yield_now().await;
 
         let handles: Vec<WorktreeHandle> = swarm
             .workers
@@ -1786,16 +1960,6 @@ impl DaemonState {
                 .await?;
         }
 
-        for worker in &mut swarm.workers {
-            worker.state = WorkerState::Canceled;
-            if let Some(sid) = worker.session_id {
-                if let Some((_, abort)) = self.active_turns.lock().remove(&sid) {
-                    abort.abort();
-                }
-                let pty = self.pty.clone();
-                let _ = tokio::task::spawn_blocking(move || pty.kill(sid)).await;
-            }
-        }
         swarm.updated_at = Utc::now();
 
         self.ledger.upsert_swarm(&swarm)?;
@@ -1827,6 +1991,56 @@ impl DaemonState {
             self.config.workspace_path.clone()
         } else {
             PathBuf::from(trimmed)
+        }
+    }
+
+    fn resolve_git_target_dir(
+        &self,
+        session_id: Option<SessionId>,
+        workspace_path: Option<&str>,
+    ) -> Result<PathBuf, RpcError> {
+        if let Some(sid) = session_id
+            && let Some(session) = self.ledger.get_session(sid)?
+        {
+            if let Some(cwd) = session
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(PathBuf::from(cwd));
+            }
+            if !session.workspace_path.trim().is_empty() {
+                return Ok(PathBuf::from(session.workspace_path.trim()));
+            }
+        }
+        if let Some(ws) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(PathBuf::from(ws));
+        }
+        Ok(self.config.workspace_path.clone())
+    }
+
+    fn sync_swarm_worker_state(&self, session_id: SessionId, new_state: WorkerState) {
+        if self.closed_sessions.lock().contains(&session_id) {
+            return;
+        }
+        let Ok(swarms) = self.ledger.list_swarms() else {
+            return;
+        };
+        for mut swarm in swarms {
+            let mut changed = false;
+            for worker in &mut swarm.workers {
+                if worker.session_id == Some(session_id) && worker.state == WorkerState::Running {
+                    worker.state = new_state;
+                    changed = true;
+                }
+            }
+            if changed {
+                swarm.updated_at = Utc::now();
+                if self.ledger.upsert_swarm(&swarm).is_ok() {
+                    let _ = self.events_tx.send(DaemonEvent::SwarmUpdated { swarm });
+                }
+            }
         }
     }
 
@@ -2049,5 +2263,368 @@ impl From<xqcode_core::CoreError> for RpcError {
 impl From<serde_json::Error> for RpcError {
     fn from(err: serde_json::Error) -> Self {
         Self::internal(err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as StdCommand;
+    use tempfile::TempDir;
+    use xqcode_proto::{GitDiffResult, GitStatusSnapshot, QuotaPolicy};
+
+    fn run_git_sync(dir: &Path, args: &[&str]) {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    async fn test_state(dir: &Path, db_path: PathBuf) -> Arc<DaemonState> {
+        let config = DaemonConfig {
+            socket_path: dir.join("xqcd.sock"),
+            db_path,
+            workspace_path: dir.to_path_buf(),
+            ..DaemonConfig::default()
+        };
+        DaemonState::new(config).await.expect("start DaemonState")
+    }
+
+    #[tokio::test]
+    async fn git_status_and_diff_rpcs_resolve_session_explicit_and_default_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git_sync(&repo, &["init", "-b", "main"]);
+        run_git_sync(&repo, &["config", "user.email", "test@xqcode.dev"]);
+        run_git_sync(&repo, &["config", "user.name", "xQcode Tester"]);
+        run_git_sync(&repo, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(repo.join("app.rs"), "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
+        run_git_sync(&repo, &["add", "app.rs"]);
+        run_git_sync(&repo, &["commit", "-m", "initial"]);
+
+        std::fs::write(repo.join("app.rs"), "fn main() {\n    println!(\"v2\");\n}\n").unwrap();
+        std::fs::write(repo.join("extra.txt"), "new line\n").unwrap();
+
+        // Daemon default workspace is `repo`
+        let state = test_state(&repo, PathBuf::from(":memory:")).await;
+
+        // 1) Default daemon workspace resolution (both session_id and workspace_path = None)
+        let resp = state
+            .handle_request(DaemonRequest::GetGitStatus {
+                session_id: None,
+                workspace_path: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = resp else {
+            panic!("expected Ok from GetGitStatus, got {resp:?}");
+        };
+        let snap: GitStatusSnapshot = serde_json::from_value(data).unwrap();
+        assert!(snap.is_git_repo);
+        assert_eq!(snap.branch.as_deref(), Some("main"));
+        assert!(snap.files.iter().any(|f| f.path == "app.rs" && f.status == "M"));
+        assert!(snap.files.iter().any(|f| f.path == "extra.txt" && f.status == "?"));
+
+        // 2) Create a session whose workspace_path is `repo`, then resolve via session_id
+        let sess_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("git-sess".into()),
+                workspace_path: repo.display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: sess_data } = sess_resp else {
+            panic!("create session failed: {sess_resp:?}");
+        };
+        let sess: SessionInfo = serde_json::from_value(sess_data).unwrap();
+
+        let diff_resp = state
+            .handle_request(DaemonRequest::GetGitDiff {
+                session_id: Some(sess.id),
+                workspace_path: None,
+                file_path: Some("app.rs".into()),
+                staged: false,
+            })
+            .await;
+        let DaemonResponse::Ok { data: diff_data } = diff_resp else {
+            panic!("expected Ok from GetGitDiff, got {diff_resp:?}");
+        };
+        let diff: GitDiffResult = serde_json::from_value(diff_data).unwrap();
+        assert!(diff.diff.contains("-    println!(\"v1\");"));
+        assert!(diff.diff.contains("+    println!(\"v2\");"));
+
+        // 3) Explicit workspace_path override to a non-git temp dir
+        let non_git = tmp.path().join("plain");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let non_git_resp = state
+            .handle_request(DaemonRequest::GetGitStatus {
+                session_id: None,
+                workspace_path: Some(non_git.display().to_string()),
+            })
+            .await;
+        let DaemonResponse::Ok { data: ng_data } = non_git_resp else {
+            panic!("expected Ok from non-git GetGitStatus, got {non_git_resp:?}");
+        };
+        let ng_snap: GitStatusSnapshot = serde_json::from_value(ng_data).unwrap();
+        assert!(!ng_snap.is_git_repo);
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn run_gui_turn_streams_message_deltas_and_persists_final_messages() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+        let mut rx = state.subscribe();
+
+        let created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("delta-test".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = created else {
+            panic!("create session failed: {created:?}");
+        };
+        let sess: SessionInfo = serde_json::from_value(data).unwrap();
+
+        let send_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: sess.id,
+                prompt: "stream real-time tokens".into(),
+            })
+            .await;
+        assert!(matches!(send_resp, DaemonResponse::Ok { .. }));
+
+        let mut thought_deltas = Vec::new();
+        let mut assistant_deltas = Vec::new();
+        let mut saw_done = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_done {
+            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                Ok(Ok(DaemonEvent::MessageDelta {
+                    session_id,
+                    role,
+                    delta,
+                })) if session_id == sess.id => match role {
+                    ChatRole::Thought => thought_deltas.push(delta),
+                    ChatRole::Assistant => assistant_deltas.push(delta),
+                    _ => {}
+                },
+                Ok(Ok(DaemonEvent::SessionUpdated { session }))
+                    if session.id == sess.id && matches!(session.state, AgentState::Done { .. }) =>
+                {
+                    saw_done = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_done, "expected GUI turn to reach AgentState::Done");
+        assert!(
+            !thought_deltas.is_empty(),
+            "expected Thought MessageDelta events during turn"
+        );
+        assert!(
+            assistant_deltas.len() >= 2,
+            "expected streaming Assistant MessageDelta chunks, got: {assistant_deltas:?}"
+        );
+        let streamed_assistant: String = assistant_deltas.concat();
+        assert!(streamed_assistant.contains("Mock response (attempt 1):"));
+
+        // Final persisted SQLite messages must also contain Thought and Assistant messages cleanly.
+        let msgs = state.ledger().list_messages(sess.id).unwrap();
+        assert!(msgs.iter().any(|m| m.role == ChatRole::Thought));
+        assert!(
+            msgs.iter()
+                .any(|m| m.role == ChatRole::Assistant && m.content == streamed_assistant),
+            "persisted Assistant message should match concatenated deltas; msgs={msgs:?}"
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn start_swarm_creates_worker_sessions_and_runs_mock_turns() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("swarm_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git_sync(&repo, &["init", "-b", "main"]);
+        run_git_sync(&repo, &["config", "user.email", "test@xqcode.dev"]);
+        run_git_sync(&repo, &["config", "user.name", "xQcode Tester"]);
+        run_git_sync(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README.md"), "# Swarm\n").unwrap();
+        run_git_sync(&repo, &["add", "README.md"]);
+        run_git_sync(&repo, &["commit", "-m", "init"]);
+
+        let state = test_state(&repo, PathBuf::from(":memory:")).await;
+        let resp = state
+            .handle_request(DaemonRequest::StartSwarm {
+                mission: "implement real swarm execution".into(),
+                workspace_path: repo.display().to_string(),
+                pattern: SwarmPattern::TournamentBestOfN { versions: 2 },
+                agents: vec![AgentKind::Mock],
+            })
+            .await;
+        let DaemonResponse::Ok { data } = resp else {
+            panic!("StartSwarm failed: {resp:?}");
+        };
+        let swarm: SwarmRun = serde_json::from_value(data).unwrap();
+        assert_eq!(swarm.workers.len(), 2);
+
+        for (idx, worker) in swarm.workers.iter().enumerate() {
+            assert_eq!(worker.state, WorkerState::Running);
+            let sid = worker
+                .session_id
+                .expect("swarm worker must have a real session_id");
+            let sess = state
+                .ledger()
+                .get_session(sid)
+                .unwrap()
+                .expect("swarm worker session must be persisted");
+            assert_eq!(sess.mode, SessionMode::Gui);
+            assert_eq!(sess.label, format!("swarm: mock ({})", idx + 1));
+            assert_eq!(
+                Some(sess.workspace_path.as_str()),
+                worker.worktree_path.as_deref()
+            );
+            assert_eq!(sess.worktree_branch, worker.branch);
+        }
+
+        // Wait until both mock worker sessions complete their spawned turns.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut all_verified = false;
+        while tokio::time::Instant::now() < deadline {
+            let latest = state.ledger().get_swarm(swarm.id).unwrap().unwrap();
+            if latest
+                .workers
+                .iter()
+                .all(|w| w.state == WorkerState::Verified)
+            {
+                all_verified = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            all_verified,
+            "expected spawned mock swarm workers to complete and become Verified"
+        );
+
+        // Clean up worktrees cleanly
+        let _ = state
+            .handle_request(DaemonRequest::OvercookedRollback { swarm_id: swarm.id })
+            .await;
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn startup_resets_stale_working_sessions_to_idle() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("persist.db");
+
+        // Seed a session left in `Working` from a simulated previous daemon crash.
+        let stale_id = new_id();
+        let done_id = new_id();
+        {
+            let ledger = Ledger::open(&db_path).unwrap();
+            let now = Utc::now();
+            let mk = |id: SessionId, state: AgentState| SessionInfo {
+                id,
+                label: "seed".into(),
+                workspace_path: tmp.path().display().to_string(),
+                host: "local".into(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                state,
+                parent_id: None,
+                children: Vec::new(),
+                die_with_parent: false,
+                worktree_branch: None,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                telemetry: UsageTelemetry::default(),
+                cwd: Some(tmp.path().display().to_string()),
+                resume_command: None,
+                created_at: now,
+                updated_at: now,
+            };
+            ledger
+                .upsert_session(&mk(
+                    stale_id,
+                    AgentState::Working {
+                        progress: Some(42),
+                        message: Some("stale crash spinner".into()),
+                    },
+                ))
+                .unwrap();
+            ledger
+                .upsert_session(&mk(
+                    done_id,
+                    AgentState::Done {
+                        summary: Some("finished".into()),
+                    },
+                ))
+                .unwrap();
+        }
+
+        let state = test_state(tmp.path(), db_path).await;
+        let stale = state.ledger().get_session(stale_id).unwrap().unwrap();
+        assert_eq!(
+            stale.state,
+            AgentState::Idle,
+            "stale Working session must be reset to Idle on daemon startup"
+        );
+
+        let done = state.ledger().get_session(done_id).unwrap().unwrap();
+        assert!(
+            matches!(done.state, AgentState::Done { .. }),
+            "Done session must not be altered on daemon startup"
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn resolve_terminal_command_launches_shell_as_login_shell() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+        let cmd = state.resolve_terminal_command(
+            AgentKind::Shell,
+            &tmp.path().display().to_string(),
+            None,
+            None,
+        );
+        assert_eq!(cmd.len(), 2);
+        assert_eq!(cmd[1], "-l");
+        state.shutdown();
     }
 }

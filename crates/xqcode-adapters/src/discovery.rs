@@ -1,20 +1,132 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::process::Command;
 use xqcode_proto::{AgentKind, ProviderStatus};
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Returns all `PATH` directories from the current process environment.
+static ENRICHED_PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Resolves an enriched list of executable search directories suitable for GUI/daemon processes
+/// launched outside a login shell (e.g. macOS `.app` bundles where `PATH` is stripped).
+/// Combines the current process `PATH`, the user's login-shell `PATH` (best-effort), and common
+/// developer binary directories (`~/.local/bin`, `/opt/homebrew/bin`, `~/.cargo/bin`, nvm, bun).
+pub fn enriched_path_dirs() -> &'static [PathBuf] {
+    ENRICHED_PATH.get_or_init(compute_enriched_path_dirs)
+}
+
+/// Returns the joined `PATH` environment string from `enriched_path_dirs()`.
+pub fn resolve_enriched_path() -> OsString {
+    std::env::join_paths(enriched_path_dirs()).unwrap_or_else(|_| {
+        std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"))
+    })
+}
+
+fn compute_enriched_path_dirs() -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+
+    // 1. Current process PATH first (preserves explicit user/test overrides).
+    if let Some(raw) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&raw) {
+            push(p);
+        }
+    }
+
+    // 2. Best-effort login-shell PATH probe (only when PATH looks stripped, e.g. macOS .app).
+    #[cfg(unix)]
+    {
+        if let Some(shell_path) = probe_login_shell_path() {
+            for p in std::env::split_paths(&shell_path) {
+                push(p);
+            }
+        }
+    }
+
+    // 3. Common user & package-manager binary locations.
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        push(home.join(".local/bin"));
+        push(home.join(".cargo/bin"));
+        push(home.join(".bun/bin"));
+        push(home.join(".volta/bin"));
+        push(home.join(".asdf/shims"));
+        push(home.join(".mise/shims"));
+        push(home.join("Library/pnpm"));
+        push(home.join("go/bin"));
+        // Include newest nvm node bin directory if present.
+        let nvm_dir = home.join(".nvm/versions/node");
+        if let Ok(read_dir) = std::fs::read_dir(&nvm_dir) {
+            let mut versions: Vec<PathBuf> = read_dir
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            for v in versions.into_iter().rev() {
+                push(v);
+            }
+        }
+    }
+
+    for sys in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push(PathBuf::from(sys));
+    }
+
+    dirs
+}
+
+#[cfg(unix)]
+fn probe_login_shell_path() -> Option<OsString> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    if !Path::new(&shell).is_file() {
+        return None;
+    }
+    let mut child = std::process::Command::new(&shell)
+        .args(["-lc", "printf %s \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                return None;
+            }
+            let out = child.wait_with_output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!text.is_empty()).then(|| OsString::from(text));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Returns all `PATH` directories (including enriched login-shell and standard macOS/Unix dirs).
 pub fn path_dirs() -> Vec<PathBuf> {
-    std::env::var_os("PATH")
-        .map(|raw| {
-            std::env::split_paths(&raw)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    enriched_path_dirs().to_vec()
 }
 
 /// Checks whether `path` refers to an existing executable regular file (following symlinks).
@@ -93,6 +205,7 @@ pub fn discover_providers_in_dirs(dirs: &[PathBuf]) -> Vec<ProviderStatus> {
 pub async fn probe_binary_version(binary_path: &str) -> Option<String> {
     let mut cmd = Command::new(binary_path);
     cmd.arg("--version")
+        .env("PATH", resolve_enriched_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

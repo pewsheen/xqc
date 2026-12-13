@@ -36,10 +36,21 @@ impl AgyAdapter {
     }
 
     pub fn build_args(req: &AdapterRunRequest) -> Vec<String> {
-        let mut args = vec!["-p".to_string(), req.prompt.clone()];
+        let mut args = vec![
+            "-p".to_string(),
+            req.prompt.clone(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--mode".to_string(),
+            "auto".to_string(),
+        ];
         if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push("--model".to_string());
             args.push(model.to_string());
+        }
+        if let Some(resume) = req.resume_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.push("--conversation".to_string());
+            args.push(resume.to_string());
         }
         args
     }
@@ -90,6 +101,7 @@ impl AgentAdapter for AgyAdapter {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::with_capacity(4096);
         let mut seen_tokens = HashSet::new();
+        let mut stream_state = AgyStreamState::default();
         let mut saw_terminal = false;
         let mut saw_plain_text = false;
 
@@ -107,7 +119,7 @@ impl AgentAdapter for AgyAdapter {
 
             let is_json_line =
                 trimmed.starts_with('{') && serde_json::from_str::<Value>(trimmed).is_ok();
-            let events = parse_agy_output_line(&line);
+            let events = parse_agy_output_line_with_state(&line, Some(&mut stream_state));
             for mut ev in events {
                 match &mut ev {
                     AgentEvent::SessionToken(tok) => {
@@ -161,9 +173,26 @@ impl AgentAdapter for AgyAdapter {
     }
 }
 
-/// Pure output-line parser for `agy -p ...`, supporting JSON event lines, plain-text streaming,
-/// and `RESOURCE_EXHAUSTED` / HTTP 429 detection.
+#[derive(Default)]
+struct AgyStreamState {
+    streamed_text_steps: HashSet<i64>,
+    streamed_thought_steps: HashSet<i64>,
+    emitted_tool_call_steps: HashSet<i64>,
+    streamed_text_delta: bool,
+    streamed_thought_delta: bool,
+}
+
+/// Pure output-line parser for `agy -p ... --output-format stream-json`, supporting real `agy`
+/// NDJSON envelopes (`init`, `step_update`, `result`), flat/Anthropic-style JSON event lines,
+/// plain-text streaming, and `RESOURCE_EXHAUSTED` / HTTP 429 detection.
 pub fn parse_agy_output_line(line: &str) -> Vec<AgentEvent> {
+    parse_agy_output_line_with_state(line, None)
+}
+
+fn parse_agy_output_line_with_state(
+    line: &str,
+    state: Option<&mut AgyStreamState>,
+) -> Vec<AgentEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -172,7 +201,7 @@ pub fn parse_agy_output_line(line: &str) -> Vec<AgentEvent> {
     if trimmed.starts_with('{')
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
     {
-        return parse_agy_json_event(&val);
+        return parse_agy_json_event(&val, state);
     }
 
     if is_explicit_rate_limit_line(trimmed) {
@@ -185,53 +214,468 @@ pub fn parse_agy_output_line(line: &str) -> Vec<AgentEvent> {
     vec![AgentEvent::TextDelta(line.to_string())]
 }
 
-fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
+fn extract_agy_session_id(val: &Value) -> Option<String> {
+    val.get("conversation_id")
+        .or_else(|| val.get("conversationId"))
+        .or_else(|| val.get("session_id"))
+        .or_else(|| val.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_agy_cost_override(primary: &Value, fallback: &Value) -> Option<f64> {
+    primary
+        .get("total_cost_usd")
+        .or_else(|| primary.get("cost_usd"))
+        .or_else(|| primary.get("estimated_cost_usd"))
+        .or_else(|| fallback.get("total_cost_usd"))
+        .or_else(|| fallback.get("cost_usd"))
+        .or_else(|| fallback.get("estimated_cost_usd"))
+        .and_then(|v| v.as_f64())
+}
+
+fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> Vec<AgentEvent> {
     let mut events = Vec::new();
     let ev_type = val
         .get("type")
-        .or_else(|| val.get("event"))
-        .or_else(|| val.get("kind"))
         .and_then(|v| v.as_str())
+        .or_else(|| val.get("event").and_then(|v| v.as_str()))
+        .or_else(|| val.get("kind").and_then(|v| v.as_str()))
         .unwrap_or("");
 
     match ev_type {
         "session" | "init" | "system" => {
-            if let Some(sid) = val
-                .get("session_id")
-                .or_else(|| val.get("sessionId"))
+            let inner = val.get("init").filter(|v| v.is_object()).unwrap_or(val);
+            if let Some(sid) =
+                extract_agy_session_id(inner).or_else(|| extract_agy_session_id(val))
+            {
+                events.push(AgentEvent::SessionToken(sid));
+            }
+            if inner
+                .get("error")
+                .or_else(|| val.get("error"))
+                .is_some_and(|v| !v.is_null())
+            {
+                let err_root = if inner.get("error").is_some_and(|v| !v.is_null()) {
+                    inner
+                } else {
+                    val
+                };
+                events.push(parse_agy_error(err_root));
+            }
+        }
+        "step_update" => {
+            let step = val
+                .get("step_update")
+                .filter(|v| v.is_object())
+                .unwrap_or(val);
+            if let Some(sid) = extract_agy_session_id(step).or_else(|| extract_agy_session_id(val))
+            {
+                events.push(AgentEvent::SessionToken(sid));
+            }
+
+            let step_index = step
+                .get("step_index")
+                .or_else(|| step.get("stepIndex"))
+                .and_then(|v| v.as_i64());
+            let step_type = step
+                .get("step_type")
+                .or_else(|| step.get("stepType"))
+                .or_else(|| step.get("type"))
                 .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let step_state = step
+                .get("state")
+                .or_else(|| step.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let is_user_step = step_type.eq_ignore_ascii_case("user_input")
+                || step_type.eq_ignore_ascii_case("user");
+            let is_tool_step = step_type.eq_ignore_ascii_case("tool")
+                || step_type.eq_ignore_ascii_case("tool_call")
+                || step_type.eq_ignore_ascii_case("tool_use")
+                || step_type.eq_ignore_ascii_case("tool_result")
+                || step.get("tool_name").is_some()
+                || step.get("toolName").is_some();
+            let is_thinking_step = step_type.eq_ignore_ascii_case("thinking")
+                || step_type.eq_ignore_ascii_case("thought")
+                || step_type.eq_ignore_ascii_case("reasoning");
+
+            if is_tool_step {
+                let name = step
+                    .get("tool_name")
+                    .or_else(|| step.get("toolName"))
+                    .or_else(|| step.get("name"))
+                    .or_else(|| step.get("tool"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+                let is_done = step_state.eq_ignore_ascii_case("DONE")
+                    || step_state.eq_ignore_ascii_case("COMPLETED")
+                    || step_state.eq_ignore_ascii_case("ERROR")
+                    || step_state.eq_ignore_ascii_case("FAILED")
+                    || step_state.eq_ignore_ascii_case("CANCELLED");
+                let has_result = step
+                    .get("tool_output")
+                    .or_else(|| step.get("tool_result"))
+                    .or_else(|| step.get("output"))
+                    .or_else(|| step.get("result"))
+                    .is_some();
+
+                if step_type.eq_ignore_ascii_case("tool_result") || is_done || has_result {
+                    let err_val = step.get("error").filter(|v| !v.is_null());
+                    let is_error = step
+                        .get("is_error")
+                        .or_else(|| step.get("isError"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || step_state.eq_ignore_ascii_case("ERROR")
+                        || step_state.eq_ignore_ascii_case("FAILED")
+                        || err_val.is_some();
+                    let output = if let Some(err) = err_val {
+                        extract_text_content(err)
+                    } else {
+                        step.get("tool_output")
+                            .or_else(|| step.get("tool_result"))
+                            .or_else(|| step.get("output"))
+                            .or_else(|| step.get("result"))
+                            .or_else(|| step.get("content"))
+                            .map(extract_text_content)
+                            .unwrap_or_default()
+                    };
+                    events.push(AgentEvent::ToolResult {
+                        name,
+                        output,
+                        is_error,
+                    });
+                } else {
+                    let should_emit = match (&mut state, step_index) {
+                        (Some(st), Some(idx)) => st.emitted_tool_call_steps.insert(idx),
+                        _ => true,
+                    };
+                    if should_emit {
+                        let args = step
+                            .get("tool_args")
+                            .or_else(|| step.get("tool_input"))
+                            .or_else(|| step.get("args"))
+                            .or_else(|| step.get("arguments"))
+                            .or_else(|| step.get("input"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        events.push(AgentEvent::ToolCall { name, args });
+                    }
+                }
+            } else if !is_user_step {
+                if step
+                    .get("error")
+                    .or_else(|| val.get("error"))
+                    .is_some_and(|v| !v.is_null())
+                {
+                    let err_root = if step.get("error").is_some_and(|v| !v.is_null()) {
+                        step
+                    } else {
+                        val
+                    };
+                    events.push(parse_agy_error(err_root));
+                }
+
+                // Thought / thinking deltas.
+                let thought_delta = step
+                    .get("thought_delta")
+                    .or_else(|| step.get("thinking_delta"))
+                    .or_else(|| step.get("reasoning_delta"))
+                    .or_else(|| {
+                        if is_thinking_step {
+                            step.get("text_delta").or_else(|| step.get("delta"))
+                        } else {
+                            None
+                        }
+                    })
+                    .map(extract_text_content)
+                    .filter(|s| !s.is_empty());
+
+                if let Some(thought) = thought_delta {
+                    if let Some(st) = state.as_deref_mut() {
+                        st.streamed_thought_delta = true;
+                        if let Some(idx) = step_index {
+                            st.streamed_thought_steps.insert(idx);
+                        }
+                    }
+                    events.push(AgentEvent::ThoughtDelta(thought));
+                } else {
+                    let full_thought = step
+                        .get("thinking")
+                        .or_else(|| step.get("thought"))
+                        .or_else(|| {
+                            if is_thinking_step {
+                                step.get("text").or_else(|| step.get("content"))
+                            } else {
+                                None
+                            }
+                        })
+                        .map(extract_text_content)
+                        .filter(|s| !s.is_empty());
+                    if let Some(thought) = full_thought {
+                        let already_streamed = match (&state, step_index) {
+                            (Some(st), Some(idx)) => st.streamed_thought_steps.contains(&idx),
+                            (Some(st), None) => st.streamed_thought_delta,
+                            _ => false,
+                        };
+                        if !already_streamed {
+                            events.push(AgentEvent::ThoughtDelta(thought));
+                        }
+                    }
+                }
+
+                // Assistant text deltas.
+                if !is_thinking_step {
+                    let text_delta = step
+                        .get("text_delta")
+                        .or_else(|| step.get("delta"))
+                        .map(extract_text_content)
+                        .filter(|s| !s.is_empty());
+                    if let Some(text) = text_delta {
+                        if let Some(st) = state.as_deref_mut() {
+                            st.streamed_text_delta = true;
+                            if let Some(idx) = step_index {
+                                st.streamed_text_steps.insert(idx);
+                            }
+                        }
+                        events.push(AgentEvent::TextDelta(text));
+                    } else if step_type.is_empty()
+                        || step_type.eq_ignore_ascii_case("agent_response")
+                        || step_type.eq_ignore_ascii_case("assistant")
+                        || step_type.eq_ignore_ascii_case("response")
+                        || step_type.eq_ignore_ascii_case("text")
+                        || step_type.eq_ignore_ascii_case("message")
+                    {
+                        let full_text = step
+                            .get("text")
+                            .or_else(|| step.get("response"))
+                            .or_else(|| step.get("content"))
+                            .map(extract_text_content)
+                            .filter(|s| !s.is_empty());
+                        if let Some(text) = full_text {
+                            let already_streamed = match (&state, step_index) {
+                                (Some(st), Some(idx)) => st.streamed_text_steps.contains(&idx),
+                                (Some(st), None) => st.streamed_text_delta,
+                                _ => false,
+                            };
+                            if !already_streamed {
+                                events.push(AgentEvent::TextDelta(text));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(usage) = step.get("usage").filter(|v| v.is_object()) {
+                let cost = extract_agy_cost_override(step, val);
+                events.push(AgentEvent::Usage(parse_usage_json(
+                    usage, cost, None, false,
+                )));
+            }
+        }
+        "assistant" => {
+            if let Some(sid) = extract_agy_session_id(val) {
+                events.push(AgentEvent::SessionToken(sid));
+            }
+            if let Some(err_val) = val
+                .get("error")
+                .or_else(|| val.get("message").and_then(|m| m.get("error")))
+                .filter(|v| !v.is_null())
+            {
+                let err_root = if err_val.is_object() { err_val } else { val };
+                events.push(parse_agy_error(err_root));
+            }
+
+            let skip_text = state.as_deref().is_some_and(|st| st.streamed_text_delta);
+            let skip_thought = state.as_deref().is_some_and(|st| st.streamed_thought_delta);
+            let mut saw_text = false;
+            let mut saw_thought = false;
+
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .or_else(|| val.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                for block in blocks {
+                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match btype {
+                        "text" => {
+                            saw_text = true;
+                            if !skip_text
+                                && let Some(text) = block.get("text").and_then(|v| v.as_str())
+                                && !text.is_empty()
+                            {
+                                events.push(AgentEvent::TextDelta(text.to_string()));
+                            }
+                        }
+                        "thinking" | "thought" => {
+                            saw_thought = true;
+                            if !skip_thought
+                                && let Some(t) = block
+                                    .get("thinking")
+                                    .or_else(|| block.get("thought"))
+                                    .or_else(|| block.get("text"))
+                                    .and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                events.push(AgentEvent::ThoughtDelta(t.to_string()));
+                            }
+                        }
+                        "tool_use" | "tool_call" => {
+                            let name = block
+                                .get("name")
+                                .or_else(|| block.get("tool_name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            let args = block
+                                .get("input")
+                                .or_else(|| block.get("args"))
+                                .or_else(|| block.get("arguments"))
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            events.push(AgentEvent::ToolCall { name, args });
+                        }
+                        "tool_result" => {
+                            let name = block
+                                .get("name")
+                                .or_else(|| block.get("tool_name"))
+                                .or_else(|| block.get("tool_use_id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            let output = block
+                                .get("content")
+                                .or_else(|| block.get("output"))
+                                .map(extract_text_content)
+                                .unwrap_or_default();
+                            let is_error = block
+                                .get("is_error")
+                                .or_else(|| block.get("isError"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            events.push(AgentEvent::ToolResult {
+                                name,
+                                output,
+                                is_error,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(text) = val
+                .get("text")
+                .or_else(|| val.get("content"))
+                .or_else(|| val.get("message"))
+                .map(extract_text_content)
                 .filter(|s| !s.is_empty())
             {
-                events.push(AgentEvent::SessionToken(sid.to_string()));
+                saw_text = true;
+                if !skip_text {
+                    events.push(AgentEvent::TextDelta(text));
+                }
+            }
+
+            if let Some(st) = state.as_deref_mut() {
+                if saw_text {
+                    st.streamed_text_delta = false;
+                }
+                if saw_thought {
+                    st.streamed_thought_delta = false;
+                }
+            }
+        }
+        "stream_event" | "content_block_delta" => {
+            let inner = if ev_type == "stream_event" {
+                val.get("event").unwrap_or(val)
+            } else {
+                val
+            };
+            let inner_type = inner.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if inner_type == "content_block_delta" || ev_type == "content_block_delta" {
+                if let Some(delta) = inner.get("delta") {
+                    let dtype = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match dtype {
+                        "text_delta" => {
+                            if let Some(t) = delta.get("text").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                if let Some(st) = state.as_deref_mut() {
+                                    st.streamed_text_delta = true;
+                                }
+                                events.push(AgentEvent::TextDelta(t.to_string()));
+                            }
+                        }
+                        "thinking_delta" | "thought_delta" => {
+                            if let Some(t) = delta
+                                .get("thinking")
+                                .or_else(|| delta.get("thought"))
+                                .or_else(|| delta.get("text"))
+                                .and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                if let Some(st) = state.as_deref_mut() {
+                                    st.streamed_thought_delta = true;
+                                }
+                                events.push(AgentEvent::ThoughtDelta(t.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if inner_type == "error" {
+                events.push(parse_agy_error(inner));
             }
         }
         "text" | "text_delta" | "assistant_delta" | "output_text" | "message" => {
+            let is_delta = val.get("text_delta").is_some() || val.get("delta").is_some();
             let text = val
-                .get("delta")
+                .get("text_delta")
+                .or_else(|| val.get("delta"))
                 .or_else(|| val.get("text"))
                 .or_else(|| val.get("content"))
                 .or_else(|| val.get("message"))
                 .map(extract_text_content)
                 .unwrap_or_default();
             if !text.is_empty() {
+                if is_delta && let Some(st) = state {
+                    st.streamed_text_delta = true;
+                }
                 events.push(AgentEvent::TextDelta(text));
             }
         }
-        "thought" | "thinking" | "thought_delta" | "reasoning" => {
+        "thought" | "thinking" | "thought_delta" | "thinking_delta" | "reasoning" => {
+            let is_delta = val.get("thought_delta").is_some()
+                || val.get("thinking_delta").is_some()
+                || val.get("delta").is_some();
             let text = val
-                .get("delta")
+                .get("thought_delta")
+                .or_else(|| val.get("thinking_delta"))
+                .or_else(|| val.get("delta"))
                 .or_else(|| val.get("thinking"))
+                .or_else(|| val.get("thought"))
                 .or_else(|| val.get("text"))
                 .or_else(|| val.get("content"))
                 .map(extract_text_content)
                 .unwrap_or_default();
             if !text.is_empty() {
+                if is_delta && let Some(st) = state {
+                    st.streamed_thought_delta = true;
+                }
                 events.push(AgentEvent::ThoughtDelta(text));
             }
         }
         "tool_call" | "tool_use" => {
             let name = val
                 .get("name")
+                .or_else(|| val.get("tool_name"))
                 .or_else(|| val.get("tool"))
                 .or_else(|| val.get("toolName"))
                 .and_then(|v| v.as_str())
@@ -239,6 +683,8 @@ fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
                 .to_string();
             let args = val
                 .get("args")
+                .or_else(|| val.get("tool_args"))
+                .or_else(|| val.get("tool_input"))
                 .or_else(|| val.get("arguments"))
                 .or_else(|| val.get("input"))
                 .cloned()
@@ -248,6 +694,7 @@ fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
         "tool_result" => {
             let name = val
                 .get("name")
+                .or_else(|| val.get("tool_name"))
                 .or_else(|| val.get("tool"))
                 .or_else(|| val.get("toolName"))
                 .and_then(|v| v.as_str())
@@ -255,6 +702,8 @@ fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
                 .to_string();
             let output = val
                 .get("output")
+                .or_else(|| val.get("tool_output"))
+                .or_else(|| val.get("tool_result"))
                 .or_else(|| val.get("result"))
                 .or_else(|| val.get("content"))
                 .map(extract_text_content)
@@ -272,27 +721,69 @@ fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
         }
         "usage" | "telemetry" => {
             let usage_val = val.get("usage").unwrap_or(val);
+            let cost = extract_agy_cost_override(val, usage_val);
             events.push(AgentEvent::Usage(parse_usage_json(
-                usage_val, None, None, false,
+                usage_val, cost, None, false,
             )));
         }
         "result" | "done" | "completed" => {
-            if let Some(usage) = val.get("usage") {
-                events.push(AgentEvent::Usage(parse_usage_json(
-                    usage, None, None, false,
-                )));
+            let res = val.get("result").filter(|v| v.is_object()).unwrap_or(val);
+            if let Some(sid) = extract_agy_session_id(res).or_else(|| extract_agy_session_id(val)) {
+                events.push(AgentEvent::SessionToken(sid));
             }
-            if val
+            let cost = extract_agy_cost_override(res, val);
+            if let Some(usage) = res
+                .get("usage")
+                .or_else(|| val.get("usage"))
+                .filter(|v| v.is_object())
+            {
+                events.push(AgentEvent::Usage(parse_usage_json(
+                    usage, cost, None, false,
+                )));
+            } else if let Some(cost_usd) = cost {
+                events.push(AgentEvent::Usage(xqcode_proto::UsageTelemetry {
+                    estimated_cost_usd: cost_usd,
+                    ..Default::default()
+                }));
+            }
+
+            let is_error = res
                 .get("is_error")
+                .or_else(|| val.get("is_error"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
-                || val.get("error").is_some()
-            {
-                events.push(parse_agy_error(val));
+                || res
+                    .get("status")
+                    .or_else(|| val.get("status"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("error")
+                            || s.eq_ignore_ascii_case("failed")
+                            || s.eq_ignore_ascii_case("rate_limited")
+                            || s.eq_ignore_ascii_case("resource_exhausted")
+                    })
+                || res
+                    .get("error")
+                    .or_else(|| val.get("error"))
+                    .is_some_and(|v| !v.is_null());
+
+            if is_error {
+                let err_root = if res.get("error").is_some_and(|v| !v.is_null())
+                    || res.get("status").is_some()
+                    || res.get("is_error").is_some()
+                {
+                    res
+                } else {
+                    val
+                };
+                events.push(parse_agy_error(err_root));
             } else {
-                let summary = val
+                let summary = res
                     .get("summary")
-                    .or_else(|| val.get("result"))
+                    .or_else(|| res.get("response"))
+                    .or_else(|| res.get("text"))
+                    .or_else(|| val.get("summary"))
+                    .or_else(|| val.get("result").filter(|v| v.is_string()))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -304,7 +795,10 @@ fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
             events.push(parse_agy_error(val));
         }
         _ => {
-            if val.get("error").is_some()
+            if let Some(sid) = extract_agy_session_id(val) {
+                events.push(AgentEvent::SessionToken(sid));
+            }
+            if val.get("error").is_some_and(|v| !v.is_null())
                 || val
                     .get("status")
                     .and_then(|s| s.as_str())
@@ -313,22 +807,26 @@ fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
             {
                 events.push(parse_agy_error(val));
             } else if let Some(text) = val
-                .get("delta")
+                .get("text_delta")
+                .or_else(|| val.get("delta"))
                 .or_else(|| val.get("text"))
                 .and_then(|v| v.as_str())
                 && !text.is_empty()
             {
                 events.push(AgentEvent::TextDelta(text.to_string()));
             } else if let Some(thought) = val
-                .get("thinking")
+                .get("thought_delta")
+                .or_else(|| val.get("thinking_delta"))
+                .or_else(|| val.get("thinking"))
                 .or_else(|| val.get("thought"))
                 .and_then(|v| v.as_str())
                 && !thought.is_empty()
             {
                 events.push(AgentEvent::ThoughtDelta(thought.to_string()));
-            } else if let Some(usage) = val.get("usage") {
+            } else if let Some(usage) = val.get("usage").filter(|v| v.is_object()) {
+                let cost = extract_agy_cost_override(val, usage);
                 events.push(AgentEvent::Usage(parse_usage_json(
-                    usage, None, None, false,
+                    usage, cost, None, false,
                 )));
             }
         }
@@ -338,14 +836,17 @@ fn parse_agy_json_event(val: &Value) -> Vec<AgentEvent> {
 }
 
 fn parse_agy_error(val: &Value) -> AgentEvent {
-    let err_obj = val.get("error").unwrap_or(val);
+    let err_obj = val.get("error").filter(|v| !v.is_null()).unwrap_or(val);
     let message = if let Some(s) = err_obj.as_str() {
         s.to_string()
     } else {
         let base_msg = err_obj
             .get("message")
             .or_else(|| val.get("message"))
+            .or_else(|| err_obj.get("response"))
+            .or_else(|| val.get("response"))
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or("agy execution failed");
         let status = err_obj
             .get("status")
@@ -471,7 +972,124 @@ mod tests {
         };
         assert_eq!(
             AgyAdapter::build_args(&req),
-            vec!["-p", "explain architecture"]
+            vec![
+                "-p",
+                "explain architecture",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "auto",
+            ]
+        );
+
+        let resumed_req = AdapterRunRequest {
+            session_id: xqcode_proto::new_id(),
+            workspace_path: "/repo".into(),
+            prompt: "continue".into(),
+            model: Some("gemini-2.5-pro".into()),
+            resume_token: Some("conv-123".into()),
+            extra_env: vec![],
+        };
+        assert_eq!(
+            AgyAdapter::build_args(&resumed_req),
+            vec![
+                "-p",
+                "continue",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "auto",
+                "--model",
+                "gemini-2.5-pro",
+                "--conversation",
+                "conv-123",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_real_agy_stream_json_envelopes_and_deduplicates_step_text() {
+        let mut state = AgyStreamState::default();
+
+        let init = r#"{"event":"init","init":{"conversation_id":"conv_42","cwd":"/repo"}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(init, Some(&mut state)),
+            vec![AgentEvent::SessionToken("conv_42".into())]
+        );
+
+        // User input step must not echo as assistant text.
+        let user_step = r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input","text":"hi"}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(user_step, Some(&mut state)),
+            Vec::<AgentEvent>::new()
+        );
+
+        // Thinking + tool steps.
+        let thought_step = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"thinking","thought_delta":"Checking files..."}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(thought_step, Some(&mut state)),
+            vec![AgentEvent::ThoughtDelta("Checking files...".into())]
+        );
+
+        let tool_start = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_args":{"path":"Cargo.toml"}}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(tool_start, Some(&mut state)),
+            vec![AgentEvent::ToolCall {
+                name: "read_file".into(),
+                args: json!({"path": "Cargo.toml"}),
+            }]
+        );
+        // Repeated ACTIVE update on same step_index does not duplicate ToolCall.
+        assert_eq!(
+            parse_agy_output_line_with_state(tool_start, Some(&mut state)),
+            Vec::<AgentEvent>::new()
+        );
+
+        let tool_done = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_output":"[workspace]","is_error":false}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(tool_done, Some(&mut state)),
+            vec![AgentEvent::ToolResult {
+                name: "read_file".into(),
+                output: "[workspace]".into(),
+                is_error: false,
+            }]
+        );
+
+        // Streaming agent response deltas followed by DONE snapshot must not duplicate text.
+        let d1 = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}"#;
+        let d2 = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"world"}}"#;
+        let done_step = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text":"Hello world"}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(d1, Some(&mut state)),
+            vec![AgentEvent::TextDelta("Hello ".into())]
+        );
+        assert_eq!(
+            parse_agy_output_line_with_state(d2, Some(&mut state)),
+            vec![AgentEvent::TextDelta("world".into())]
+        );
+        assert_eq!(
+            parse_agy_output_line_with_state(done_step, Some(&mut state)),
+            Vec::<AgentEvent>::new()
+        );
+
+        // Final result envelope with conversation_id, usage, and response summary.
+        let result = r#"{"event":"result","result":{"conversation_id":"conv_42","status":"SUCCESS","response":"Hello world","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_tokens":400,"total_tokens":1450}}}"#;
+        let res_events = parse_agy_output_line_with_state(result, Some(&mut state));
+        assert_eq!(res_events.len(), 3);
+        assert_eq!(res_events[0], AgentEvent::SessionToken("conv_42".into()));
+        match &res_events[1] {
+            AgentEvent::Usage(u) => {
+                assert_eq!(u.input_tokens, 1000);
+                assert_eq!(u.output_tokens, 50);
+                assert_eq!(u.context_used, 1450);
+            }
+            other => panic!("expected Usage, got {other:?}"),
+        }
+        assert_eq!(
+            res_events[2],
+            AgentEvent::Completed {
+                summary: Some("Hello world".into())
+            }
         );
     }
 }
