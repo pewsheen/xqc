@@ -11,6 +11,8 @@ pub enum OscEvent {
     ProgramResume(Osc7577Resume),
     /// OSC 7 — Shell working directory change.
     CwdChanged(String),
+    /// OSC 0 / OSC 2 — Terminal window/tab title change (used by agy, claude, codex, zsh, etc.).
+    TitleChanged(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +169,14 @@ fn parse_osc_payload(bytes: &[u8]) -> Option<OscEvent> {
         "7501" => parse_osc_7501(rest).map(OscEvent::ProgramStatus),
         "7577" => parse_osc_7577(rest).map(OscEvent::ProgramResume),
         "7" => parse_osc_7(rest).map(OscEvent::CwdChanged),
+        "0" | "2" => {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(OscEvent::TitleChanged(trimmed.to_string()))
+            }
+        }
         _ => None,
     }
 }
@@ -392,6 +402,32 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn parses_osc_0_and_osc_2_window_titles() {
+        let stream = concat!(
+            "prefix output",
+            "\x1b]0;✳ agy: refactor\x07",
+            "middle text",
+            "\x1b]2;Claude Code\x1b\\",
+            "\x1b]0;   \x07",
+            "suffix",
+        );
+        let expected = vec![
+            OscEvent::TitleChanged("✳ agy: refactor".into()),
+            OscEvent::TitleChanged("Claude Code".into()),
+        ];
+
+        let mut whole = OscStreamParser::new();
+        assert_eq!(whole.feed(stream.as_bytes()), expected);
+
+        let mut byte_by_byte = OscStreamParser::new();
+        let mut chunked_events = Vec::new();
+        for b in stream.as_bytes() {
+            chunked_events.extend(byte_by_byte.feed(&[*b]));
+        }
+        assert_eq!(chunked_events, expected);
     }
 
     #[test]

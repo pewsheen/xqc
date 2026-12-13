@@ -1,6 +1,7 @@
 use crate::daemon_bridge::DaemonBridge;
 use crate::state::{RightTab, WorkspaceState, rollback_swarm_locally};
 use crate::terminal::TerminalPaneState;
+use crate::theme::CursorStyle;
 use crate::views;
 use chrono::Utc;
 use gpui::{
@@ -114,8 +115,22 @@ impl XqcodeApp {
         if notes.is_empty() {
             return false;
         }
+        let prev_selected = self.state.selected_session().map(|s| s.id);
+        let mut sessions_loaded = false;
         for note in notes {
+            if matches!(
+                note,
+                crate::daemon_bridge::BridgeNotification::SessionsLoaded(_)
+            ) {
+                sessions_loaded = true;
+            }
             self.state.apply_bridge_notification(note);
+        }
+        let next_selected = self.state.selected_session().map(|s| s.id);
+        if let Some(sid) = next_selected
+            && (sessions_loaded || next_selected != prev_selected)
+        {
+            self.sync_session_if_connected(sid);
         }
         true
     }
@@ -126,36 +141,106 @@ impl XqcodeApp {
         }
     }
 
+    fn sync_session_if_connected(&self, session_id: SessionId) {
+        if !self.bridge.is_connected() {
+            return;
+        }
+        if let Some(session) = self.state.sessions.iter().find(|s| s.id == session_id) {
+            match session.mode {
+                SessionMode::Gui => {
+                    self.bridge.get_messages(session_id);
+                }
+                SessionMode::Terminal => {
+                    if !self.state.hydrated_terminals.contains(&session_id) {
+                        self.bridge.capture_screen(session_id, Some(128 * 1024));
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_terminal_prefs(&self) {
+        #[cfg(not(test))]
+        {
+            #[allow(clippy::let_unit_value)]
+            let _ = self.state.terminal_prefs.save();
+        }
+    }
+
     pub fn select_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         self.state.select_session(session_id);
-        if self.bridge.is_connected()
-            && self
-                .state
-                .sessions
-                .iter()
-                .find(|s| s.id == session_id)
-                .is_some_and(|s| s.mode == SessionMode::Gui)
-        {
-            self.bridge.get_messages(session_id);
+        self.sync_session_if_connected(session_id);
+        cx.notify();
+    }
+
+    pub fn select_project(&mut self, project: Option<String>, cx: &mut Context<Self>) {
+        self.state.set_active_project(project);
+        if let Some(session_id) = self.state.selected_session().map(|s| s.id) {
+            self.sync_session_if_connected(session_id);
         }
         cx.notify();
     }
 
+    pub fn set_terminal_theme(&mut self, theme_id: &str, cx: &mut Context<Self>) {
+        self.state.terminal_prefs.theme_id = theme_id.to_string();
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn cycle_terminal_theme(&mut self, cx: &mut Context<Self>) {
+        #[allow(clippy::useless_conversion)]
+        let next_id: String = self.state.terminal_prefs.next_theme_id().into();
+        self.state.terminal_prefs.theme_id = next_id;
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn set_terminal_font(&mut self, font_family: &str, cx: &mut Context<Self>) {
+        self.state.terminal_prefs.font_family = font_family.to_string();
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.state.terminal_prefs.font_size_px =
+            (self.state.terminal_prefs.font_size_px + delta).clamp(10.0, 24.0);
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn set_line_height(&mut self, line_height: f32, cx: &mut Context<Self>) {
+        self.state.terminal_prefs.line_height = line_height.clamp(1.0, 2.0);
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn set_cursor_style(&mut self, style: CursorStyle, cx: &mut Context<Self>) {
+        self.state.terminal_prefs.cursor_style = style;
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn toggle_bold_as_bright(&mut self, cx: &mut Context<Self>) {
+        self.state.terminal_prefs.bold_as_bright = !self.state.terminal_prefs.bold_as_bright;
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn send_starter_prompt(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        self.state.composer_text = prompt.to_string();
+        self.submit_composer(cx);
+    }
+
     pub fn launch_session(&mut self, mode: SessionMode, agent: AgentKind, cx: &mut Context<Self>) {
+        let workspace = self.state.active_workspace_for_new_session();
         if self.bridge.is_connected() {
             let (cols, rows) = if mode == SessionMode::Terminal {
                 (Some(96), Some(26))
             } else {
                 (None, None)
             };
-            self.bridge.create_session(
-                None,
-                self.state.workspace_path.clone(),
-                mode,
-                agent,
-                cols,
-                rows,
-            );
+            self.bridge
+                .create_session(None, workspace, mode, agent, cols, rows);
             self.state.status_banner = Some(format!(
                 "Launching {} ({}) session via xqcd...",
                 agent.as_str(),
@@ -481,6 +566,10 @@ impl XqcodeApp {
             "tab_swarm" => self.select_right_tab(RightTab::Swarm, cx),
             "tab_telemetry" => self.select_right_tab(RightTab::Telemetry, cx),
             "tab_hub" => self.select_right_tab(RightTab::Hub, cx),
+            "tab_prefs" => self.select_right_tab(RightTab::Prefs, cx),
+            "cycle_theme" => self.cycle_terminal_theme(cx),
+            "zoom_in" => self.adjust_font_size(1.0, cx),
+            "zoom_out" => self.adjust_font_size(-1.0, cx),
             "handoff_session" => self.handoff_selected_session(cx),
             "cycle_provider" => {
                 self.state.cycle_provider();
@@ -494,9 +583,21 @@ impl XqcodeApp {
         let key_lower = ev.keystroke.key.to_ascii_lowercase();
         let mods = ev.keystroke.modifiers;
 
-        // Global Cmd+K / Ctrl+K Command Palette toggle.
+        // Global Cmd/Ctrl shortcuts.
         if (mods.platform || mods.control) && key_lower == "k" {
             self.toggle_command_palette(cx);
+            return;
+        }
+        if (mods.platform || mods.control) && key_lower == "," {
+            self.select_right_tab(RightTab::Prefs, cx);
+            return;
+        }
+        if (mods.platform || mods.control) && (key_lower == "=" || key_lower == "+") {
+            self.adjust_font_size(1.0, cx);
+            return;
+        }
+        if (mods.platform || mods.control) && key_lower == "-" {
+            self.adjust_font_size(-1.0, cx);
             return;
         }
 

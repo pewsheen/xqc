@@ -3,15 +3,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 use xqcode_core::Ledger;
-use xqcode_proto::{AgentState, DaemonEvent, OscEvent, OscStreamParser, SessionId};
+use xqcode_proto::{
+    AgentKind, AgentState, BlockedKind, DaemonEvent, OscEvent, OscStreamParser, SessionId,
+    SessionInfo,
+};
 
 /// Bounded per-session PTY scrollback buffer capacity (512 KB).
 pub const PTY_RING_BUFFER_BYTES: usize = 512 * 1024;
@@ -26,6 +31,9 @@ pub struct PtySessionHandle {
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     exited: Arc<AtomicBool>,
     closed_emitted: Arc<AtomicBool>,
+    input_line_buf: Mutex<String>,
+    detected_agent: Arc<Mutex<Option<AgentKind>>>,
+    ledger: Arc<Ledger>,
     events_tx: broadcast::Sender<DaemonEvent>,
 }
 
@@ -50,16 +58,56 @@ impl PtySessionHandle {
         if self.is_exited() {
             bail!("PTY session {} has already exited", self.session_id);
         }
-        let mut guard = self.writer.lock();
-        let Some(writer) = guard.as_mut() else {
-            bail!("PTY writer for session {} is closed", self.session_id);
-        };
-        writer
-            .write_all(bytes)
-            .with_context(|| format!("failed writing PTY input for {}", self.session_id))?;
-        writer
-            .flush()
-            .with_context(|| format!("failed flushing PTY input for {}", self.session_id))?;
+        {
+            let mut guard = self.writer.lock();
+            let Some(writer) = guard.as_mut() else {
+                bail!("PTY writer for session {} is closed", self.session_id);
+            };
+            writer
+                .write_all(bytes)
+                .with_context(|| format!("failed writing PTY input for {}", self.session_id))?;
+            writer
+                .flush()
+                .with_context(|| format!("failed flushing PTY input for {}", self.session_id))?;
+        }
+
+        // Track submitted shell command lines so invoking `agy`, `claude`, `codex`, `pi`, or
+        // `opencode` inside an interactive shell immediately updates the session agent, title,
+        // and working status.
+        let mut submitted_lines = Vec::new();
+        {
+            let mut line = self.input_line_buf.lock();
+            for &b in bytes {
+                match b {
+                    b'\r' | b'\n' => {
+                        let trimmed = line.trim().to_string();
+                        if !trimmed.is_empty() {
+                            submitted_lines.push(trimmed);
+                        }
+                        line.clear();
+                    }
+                    0x7f | 0x08 => {
+                        line.pop();
+                    }
+                    0x03 | 0x15 => {
+                        // Ctrl+C / Ctrl+U clears the pending input line.
+                        line.clear();
+                    }
+                    0x20..=0x7e if line.len() < 512 => {
+                        line.push(b as char);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for cmd_line in submitted_lines {
+            if let Some(agent) = detect_agent_from_command(&cmd_line) {
+                *self.detected_agent.lock() = Some(agent);
+                sync_launched_agent(&self.ledger, &self.events_tx, self.session_id, agent);
+            }
+        }
+
         Ok(())
     }
 
@@ -166,6 +214,8 @@ impl PtyManager {
         let osc7577_token = format!("xq7577_{}", Uuid::now_v7().simple());
         cmd.env("OSC7577_TOKEN", &osc7577_token);
         cmd.env("XQCODE_SESSION_ID", session_id.to_string());
+        cmd.env("TERM_PROGRAM", "xQcode");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         if cmd.get_env("TERM").is_none() {
             cmd.env("TERM", "xterm-256color");
         }
@@ -189,6 +239,9 @@ impl PtyManager {
         let child_arc = Arc::new(Mutex::new(Some(child)));
         let exited = Arc::new(AtomicBool::new(false));
         let closed_emitted = Arc::new(AtomicBool::new(false));
+        let initial_agent = detect_agent_from_command(&command.join(" "));
+        let detected_agent = Arc::new(Mutex::new(initial_agent));
+        let last_explicit_osc7501 = Arc::new(Mutex::new(None));
 
         let handle = Arc::new(PtySessionHandle {
             session_id,
@@ -200,6 +253,9 @@ impl PtyManager {
             child: child_arc.clone(),
             exited: exited.clone(),
             closed_emitted: closed_emitted.clone(),
+            input_line_buf: Mutex::new(String::new()),
+            detected_agent: detected_agent.clone(),
+            ledger: self.ledger.clone(),
             events_tx: self.events_tx.clone(),
         });
 
@@ -207,6 +263,8 @@ impl PtyManager {
 
         let ledger = self.ledger.clone();
         let events_tx = self.events_tx.clone();
+        let reader_detected = detected_agent.clone();
+        let reader_osc7501 = last_explicit_osc7501.clone();
         std::thread::Builder::new()
             .name(format!("xqcd-pty-{session_id}"))
             .spawn(move || {
@@ -218,11 +276,34 @@ impl PtyManager {
                     child_arc,
                     exited,
                     closed_emitted,
+                    reader_detected,
+                    reader_osc7501,
                     ledger,
                     events_tx,
                 );
             })
             .context("failed to spawn PTY reader thread")?;
+
+        if let Some(root_pid) = pid {
+            let watch_exited = handle.exited.clone();
+            let watch_detected = detected_agent;
+            let watch_osc7501 = last_explicit_osc7501;
+            let watch_ledger = self.ledger.clone();
+            let watch_events = self.events_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("xqcd-pty-proc-{session_id}"))
+                .spawn(move || {
+                    run_process_tree_watcher(
+                        session_id,
+                        root_pid,
+                        watch_exited,
+                        watch_detected,
+                        watch_osc7501,
+                        watch_ledger,
+                        watch_events,
+                    );
+                });
+        }
 
         Ok(handle)
     }
@@ -291,6 +372,8 @@ fn run_pty_reader_loop(
     child_arc: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     exited: Arc<AtomicBool>,
     closed_emitted: Arc<AtomicBool>,
+    detected_agent: Arc<Mutex<Option<AgentKind>>>,
+    last_explicit_osc7501: Arc<Mutex<Option<Instant>>>,
     ledger: Arc<Ledger>,
     events_tx: broadcast::Sender<DaemonEvent>,
 ) {
@@ -311,8 +394,39 @@ fn run_pty_reader_loop(
                 });
 
                 let osc_events = osc_parser.feed(chunk);
+                let mut had_explicit_osc7501 = false;
                 if !osc_events.is_empty() {
-                    apply_osc_events(&ledger, &events_tx, session_id, &expected_token, osc_events);
+                    had_explicit_osc7501 = osc_events
+                        .iter()
+                        .any(|ev| matches!(ev, OscEvent::ProgramStatus(_)));
+                    if had_explicit_osc7501 {
+                        *last_explicit_osc7501.lock() = Some(Instant::now());
+                    }
+                    apply_osc_events(
+                        &ledger,
+                        &events_tx,
+                        session_id,
+                        &expected_token,
+                        &detected_agent,
+                        &last_explicit_osc7501,
+                        osc_events,
+                    );
+                }
+
+                // When no explicit OSC 7501 arrived recently and a coding agent is active in this
+                // PTY, infer status transitions (working/blocked/quota) from stripped output.
+                if !had_explicit_osc7501 {
+                    let explicit_recent = last_explicit_osc7501
+                        .lock()
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                    if !explicit_recent {
+                        let active_agent = *detected_agent.lock();
+                        if active_agent.is_some()
+                            && let Some(inferred) = infer_heuristic_state(chunk)
+                        {
+                            apply_inferred_state(&ledger, &events_tx, session_id, inferred);
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -361,6 +475,106 @@ fn run_pty_reader_loop(
     }
 }
 
+/// Polls the OS child process tree of a live PTY shell so running `agy`, `claude`, `codex`,
+/// `pi`, or `opencode` (or exiting back to the shell) automatically syncs session agent,
+/// label, and status even when the CLI does not emit OSC 7501.
+fn run_process_tree_watcher(
+    session_id: SessionId,
+    root_pid: u32,
+    exited: Arc<AtomicBool>,
+    detected_agent: Arc<Mutex<Option<AgentKind>>>,
+    last_explicit_osc7501: Arc<Mutex<Option<Instant>>>,
+    ledger: Arc<Ledger>,
+    events_tx: broadcast::Sender<DaemonEvent>,
+) {
+    let mut sys = System::new();
+    let root = Pid::from_u32(root_pid);
+    let mut prev_proc_agent: Option<AgentKind> = None;
+
+    while !exited.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(650));
+        if exited.load(Ordering::SeqCst) {
+            break;
+        }
+
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
+
+        let found = find_descendant_agent(&sys, root);
+        if found != prev_proc_agent {
+            prev_proc_agent = found;
+            let explicit_recent = last_explicit_osc7501
+                .lock()
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+
+            if let Some(agent) = found {
+                *detected_agent.lock() = Some(agent);
+                sync_launched_agent(&ledger, &events_tx, session_id, agent);
+            } else {
+                let had_agent = detected_agent.lock().take();
+                if let Some(finished_agent) = had_agent
+                    && !explicit_recent
+                    && let Ok(Some(mut session)) = ledger.get_session(session_id)
+                    && matches!(
+                        session.state,
+                        AgentState::Working { .. } | AgentState::Blocked { .. }
+                    )
+                {
+                    session.state = AgentState::Done {
+                        summary: Some(format!("{} exited back to shell", finished_agent.as_str())),
+                    };
+                    session.updated_at = Utc::now();
+                    let _ = ledger.upsert_session(&session);
+                    let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
+                }
+            }
+        }
+    }
+}
+
+fn find_descendant_agent(sys: &System, root: Pid) -> Option<AgentKind> {
+    // Collect root + all descendant PIDs via BFS.
+    let mut descendants = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root);
+    visited.insert(root);
+
+    while let Some(pid) = queue.pop_front() {
+        descendants.push(pid);
+        for (&child_pid, proc_info) in sys.processes() {
+            if proc_info.parent() == Some(pid) && visited.insert(child_pid) {
+                queue.push_back(child_pid);
+            }
+        }
+    }
+
+    // Prefer deeper descendants (foreground child inside shell) over root shell itself.
+    for pid in descendants.into_iter().rev() {
+        let Some(proc_info) = sys.process(pid) else {
+            continue;
+        };
+        let name = proc_info.name().to_string_lossy();
+        if let Some(agent) = match_agent_token(&name) {
+            return Some(agent);
+        }
+        let cmdline: String = proc_info
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(agent) = detect_agent_from_command(&cmdline) {
+            return Some(agent);
+        }
+    }
+
+    None
+}
+
 fn append_ring_buffer(ring_buf: &Mutex<VecDeque<u8>>, chunk: &[u8]) {
     let mut ring = ring_buf.lock();
     if chunk.len() >= PTY_RING_BUFFER_BYTES {
@@ -375,11 +589,75 @@ fn append_ring_buffer(ring_buf: &Mutex<VecDeque<u8>>, chunk: &[u8]) {
     ring.extend(chunk);
 }
 
+fn sync_launched_agent(
+    ledger: &Ledger,
+    events_tx: &broadcast::Sender<DaemonEvent>,
+    session_id: SessionId,
+    agent: AgentKind,
+) {
+    let Ok(Some(mut session)) = ledger.get_session(session_id) else {
+        return;
+    };
+
+    let mut changed = false;
+    if session.agent != agent {
+        session.agent = agent;
+        changed = true;
+    }
+
+    let dir_name = session
+        .cwd
+        .as_deref()
+        .or(Some(session.workspace_path.as_str()))
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let suggested_label = format!("{} · {dir_name}", agent.as_str());
+    if is_auto_generated_label(&session.label) && session.label != suggested_label {
+        session.label = suggested_label;
+        changed = true;
+    }
+
+    if matches!(session.state, AgentState::Idle | AgentState::Done { .. }) {
+        session.state = AgentState::Working {
+            progress: None,
+            message: Some(format!("Running {}", agent.display_name())),
+        };
+        changed = true;
+    }
+
+    if changed {
+        session.updated_at = Utc::now();
+        let _ = ledger.upsert_session(&session);
+        let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
+    }
+}
+
+fn apply_inferred_state(
+    ledger: &Ledger,
+    events_tx: &broadcast::Sender<DaemonEvent>,
+    session_id: SessionId,
+    inferred: AgentState,
+) {
+    let Ok(Some(mut session)) = ledger.get_session(session_id) else {
+        return;
+    };
+    if session.state == inferred {
+        return;
+    }
+    session.state = inferred;
+    session.updated_at = Utc::now();
+    let _ = ledger.upsert_session(&session);
+    let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
+}
+
 fn apply_osc_events(
     ledger: &Ledger,
     events_tx: &broadcast::Sender<DaemonEvent>,
     session_id: SessionId,
     expected_token: &str,
+    detected_agent: &Arc<Mutex<Option<AgentKind>>>,
+    last_explicit_osc7501: &Arc<Mutex<Option<Instant>>>,
     osc_events: Vec<OscEvent>,
 ) {
     let Ok(Some(mut session)) = ledger.get_session(session_id) else {
@@ -394,8 +672,10 @@ fn apply_osc_events(
                 changed = true;
             }
             OscEvent::CwdChanged(cwd) => {
-                session.cwd = Some(cwd);
-                changed = true;
+                if session.cwd.as_deref() != Some(cwd.as_str()) {
+                    session.cwd = Some(cwd);
+                    changed = true;
+                }
             }
             OscEvent::ProgramResume(resume) => {
                 if let Some(ref tok) = resume.token
@@ -406,11 +686,25 @@ fn apply_osc_events(
                         "OSC 7577 token differed from injected OSC7577_TOKEN"
                     );
                 }
+                if let Some(agent) = detect_agent_from_command(&resume.command) {
+                    *detected_agent.lock() = Some(agent);
+                    session.agent = agent;
+                }
                 session.resume_command = Some(resume.command);
                 if let Some(cwd) = resume.cwd {
                     session.cwd = Some(cwd);
                 }
                 changed = true;
+            }
+            OscEvent::TitleChanged(raw_title) => {
+                if apply_osc_title(
+                    &mut session,
+                    &raw_title,
+                    detected_agent,
+                    last_explicit_osc7501,
+                ) {
+                    changed = true;
+                }
             }
         }
     }
@@ -421,5 +715,312 @@ fn apply_osc_events(
             tracing::warn!(%session_id, "failed persisting OSC session update: {err}");
         }
         let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
+    }
+}
+
+fn apply_osc_title(
+    session: &mut SessionInfo,
+    raw_title: &str,
+    detected_agent: &Arc<Mutex<Option<AgentKind>>>,
+    last_explicit_osc7501: &Arc<Mutex<Option<Instant>>>,
+) -> bool {
+    let (inferred_agent, clean_title, looks_working) = clean_osc_title_and_infer_agent(raw_title);
+    let mut changed = false;
+
+    if let Some(agent) = inferred_agent {
+        *detected_agent.lock() = Some(agent);
+        if session.agent != agent {
+            session.agent = agent;
+            changed = true;
+        }
+    }
+
+    if !clean_title.is_empty() && session.label != clean_title {
+        session.label = clean_title.clone();
+        changed = true;
+    }
+
+    let explicit_recent = last_explicit_osc7501
+        .lock()
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+    if looks_working && !explicit_recent && !matches!(session.state, AgentState::Working { .. }) {
+        session.state = AgentState::Working {
+            progress: None,
+            message: Some(clean_title),
+        };
+        changed = true;
+    }
+
+    changed
+}
+
+/// Returns true if a session label is auto-generated (e.g. `shell-01a26e`, `agy · xqc`,
+/// `claude-term`) and safe to refresh when a coding agent starts inside the PTY.
+pub(crate) fn is_auto_generated_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains(" · ") {
+        return true;
+    }
+    for prefix in [
+        "shell-",
+        "agy-",
+        "claude-",
+        "codex-",
+        "pi-",
+        "opencode-",
+        "mock-",
+        "zsh",
+        "bash",
+        "sh",
+    ] {
+        if lower == prefix || lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects a coding agent CLI invocation from a shell command line or process argv.
+pub(crate) fn detect_agent_from_command(cmd_line: &str) -> Option<AgentKind> {
+    let wrappers = [
+        "env", "sudo", "npx", "pnpx", "bunx", "uvx", "node", "python", "python3", "time",
+    ];
+    for token in cmd_line.split_whitespace() {
+        if token.contains('=') && !token.starts_with('-') {
+            continue;
+        }
+        let cleaned = token.trim_matches(|c| c == '"' || c == '\'');
+        if cleaned.is_empty() || cleaned.starts_with('-') {
+            continue;
+        }
+        let base = Path::new(cleaned)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cleaned);
+        if wrappers.iter().any(|w| base.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        return match_agent_token(base);
+    }
+    None
+}
+
+pub(crate) fn match_agent_token(token: &str) -> Option<AgentKind> {
+    let lower = token
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".mjs")
+        .trim_end_matches(".js")
+        .to_ascii_lowercase();
+    match lower.as_str() {
+        "agy" | "antigravity" => Some(AgentKind::Agy),
+        "claude" | "claude-code" => Some(AgentKind::Claude),
+        "codex" => Some(AgentKind::Codex),
+        "opencode" => Some(AgentKind::OpenCode),
+        "pi" => Some(AgentKind::Pi),
+        _ => None,
+    }
+}
+
+pub(crate) fn clean_osc_title_and_infer_agent(
+    raw_title: &str,
+) -> (Option<AgentKind>, String, bool) {
+    let trimmed = raw_title.trim();
+    let spinner_chars = [
+        '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '✳', '●', '◐', '◓', '◑', '◒', '⣾', '⣽',
+        '⣻', '⢿', '⡿', '⣟', '⣯', '⣷', '⠂', '⠐',
+    ];
+    let has_spinner = trimmed.chars().any(|c| spinner_chars.contains(&c));
+    let cleaned = trimmed
+        .trim_start_matches(|c: char| spinner_chars.contains(&c) || c.is_whitespace())
+        .trim()
+        .to_string();
+
+    let lower = cleaned.to_ascii_lowercase();
+    let agent = if lower.contains("antigravity")
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == "agy")
+    {
+        Some(AgentKind::Agy)
+    } else if lower.contains("claude") {
+        Some(AgentKind::Claude)
+    } else if lower.contains("codex") {
+        Some(AgentKind::Codex)
+    } else if lower.contains("opencode") {
+        Some(AgentKind::OpenCode)
+    } else if lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "pi")
+    {
+        Some(AgentKind::Pi)
+    } else {
+        None
+    };
+
+    let looks_working = has_spinner
+        || lower.contains("working")
+        || lower.contains("thinking")
+        || lower.contains("generating");
+    (agent, cleaned, looks_working)
+}
+
+pub(crate) fn infer_heuristic_state(raw_chunk: &[u8]) -> Option<AgentState> {
+    let plain = strip_ansi_sequences(raw_chunk);
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower.contains("resource_exhausted")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("usage limit")
+        || lower.contains("http 429")
+    {
+        return Some(AgentState::Blocked {
+            kind: BlockedKind::QuotaLimit,
+            message: Some(truncate_snippet(trimmed, 140)),
+            resume_at: None,
+        });
+    }
+
+    if lower.contains("[y/n]")
+        || lower.contains("(y/n)")
+        || lower.contains("do you want to proceed")
+        || lower.contains("allow once")
+        || lower.contains("approve tool")
+        || lower.contains("press enter to confirm")
+    {
+        return Some(AgentState::Blocked {
+            kind: BlockedKind::Permission,
+            message: Some(truncate_snippet(trimmed, 140)),
+            resume_at: None,
+        });
+    }
+
+    let braille_spinner = [
+        '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷',
+    ];
+    if trimmed.chars().any(|c| braille_spinner.contains(&c))
+        || lower.contains("thinking...")
+        || lower.contains("working...")
+    {
+        return Some(AgentState::Working {
+            progress: None,
+            message: Some(truncate_snippet(trimmed, 100)),
+        });
+    }
+
+    None
+}
+
+fn strip_ansi_sequences(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !c.is_control() || c == ' ' || c == '\n' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (i, (idx, _)) in collapsed.char_indices().enumerate() {
+        if i == max_chars {
+            return format!("{}...", &collapsed[..idx]);
+        }
+    }
+    collapsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_coding_agent_from_shell_command_lines() {
+        assert_eq!(detect_agent_from_command("agy"), Some(AgentKind::Agy));
+        assert_eq!(
+            detect_agent_from_command("FOO=bar /usr/local/bin/agy --model pro"),
+            Some(AgentKind::Agy)
+        );
+        assert_eq!(
+            detect_agent_from_command("claude -p 'fix tests'"),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(
+            detect_agent_from_command("npx codex"),
+            Some(AgentKind::Codex)
+        );
+        assert_eq!(
+            detect_agent_from_command("opencode"),
+            Some(AgentKind::OpenCode)
+        );
+        assert_eq!(detect_agent_from_command("pi"), Some(AgentKind::Pi));
+        assert_eq!(detect_agent_from_command("ls -la"), None);
+    }
+
+    #[test]
+    fn cleans_osc_titles_and_infers_agent_and_working_state() {
+        let (agent, title, working) = clean_osc_title_and_infer_agent("⠋ agy: refactor auth");
+        assert_eq!(agent, Some(AgentKind::Agy));
+        assert_eq!(title, "agy: refactor auth");
+        assert!(working);
+
+        let (agent2, title2, working2) = clean_osc_title_and_infer_agent("✳ Claude Code — xqc");
+        assert_eq!(agent2, Some(AgentKind::Claude));
+        assert_eq!(title2, "Claude Code — xqc");
+        assert!(working2);
+    }
+
+    #[test]
+    fn infers_permission_quota_and_spinner_states_from_pty_output() {
+        assert!(matches!(
+            infer_heuristic_state(b"\x1b[33mAllow once? [y/N]\x1b[0m"),
+            Some(AgentState::Blocked {
+                kind: BlockedKind::Permission,
+                ..
+            })
+        ));
+        assert!(matches!(
+            infer_heuristic_state(b"Error: HTTP 429 Too Many Requests"),
+            Some(AgentState::Blocked {
+                kind: BlockedKind::QuotaLimit,
+                ..
+            })
+        ));
+        assert!(matches!(
+            infer_heuristic_state("⠋ Thinking about architecture".as_bytes()),
+            Some(AgentState::Working { .. })
+        ));
     }
 }

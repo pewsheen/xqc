@@ -1,8 +1,9 @@
 use crate::daemon_bridge::BridgeNotification;
 use crate::terminal::TerminalPaneState;
+use crate::theme::TerminalPreferences;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, TimeDelta, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 use xqcode_core::{
     HubSyncReport, SkillEntry, discover_skills, normalize_prompt, sync_workspace_hub,
@@ -20,6 +21,7 @@ pub enum RightTab {
     Swarm,
     Telemetry,
     Hub,
+    Prefs,
 }
 
 impl RightTab {
@@ -29,6 +31,7 @@ impl RightTab {
             RightTab::Swarm,
             RightTab::Telemetry,
             RightTab::Hub,
+            RightTab::Prefs,
         ]
     }
 
@@ -38,7 +41,23 @@ impl RightTab {
             Self::Swarm => "Swarm",
             Self::Telemetry => "Telemetry",
             Self::Hub => "Hub",
+            Self::Prefs => "Prefs",
         }
+    }
+}
+
+pub fn workspace_project_name(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return "workspace".to_string();
+    }
+    if let Some(last) = trimmed.split(['/', '\\']).rfind(|part| !part.is_empty()) {
+        return last.to_string();
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        "/".to_string()
+    } else {
+        "workspace".to_string()
     }
 }
 
@@ -88,6 +107,8 @@ pub fn launch_providers() -> &'static [AgentKind] {
 
 pub struct WorkspaceState {
     pub workspace_path: String,
+    pub active_project: Option<String>,
+    pub projects: Vec<String>,
     pub daemon_connected: bool,
     pub active_transport: RemoteTransport,
     pub remotes: Vec<RemoteHostConfig>,
@@ -96,6 +117,9 @@ pub struct WorkspaceState {
     pub selected_provider: AgentKind,
     pub messages: HashMap<SessionId, Vec<ChatMessage>>,
     pub terminals: HashMap<SessionId, TerminalPaneState>,
+    pub composer_drafts: HashMap<SessionId, String>,
+    pub hydrated_terminals: HashSet<SessionId>,
+    pub terminal_prefs: TerminalPreferences,
     pub swarms: Vec<SwarmRun>,
     pub artifacts: Vec<ArtifactRef>,
     pub selected_artifact_id: Option<Uuid>,
@@ -115,8 +139,16 @@ pub struct WorkspaceState {
 
 impl WorkspaceState {
     pub fn empty(workspace_path: impl Into<String>) -> Self {
+        let workspace_path = workspace_path.into();
+        let projects = if workspace_path.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![workspace_path.clone()]
+        };
         Self {
-            workspace_path: workspace_path.into(),
+            workspace_path,
+            active_project: None,
+            projects,
             daemon_connected: false,
             active_transport: RemoteTransport::Local,
             remotes: default_remotes(),
@@ -125,6 +157,9 @@ impl WorkspaceState {
             selected_provider: AgentKind::Agy,
             messages: HashMap::new(),
             terminals: HashMap::new(),
+            composer_drafts: HashMap::new(),
+            hydrated_terminals: HashSet::new(),
+            terminal_prefs: TerminalPreferences::load_or_default(),
             swarms: Vec::new(),
             artifacts: Vec::new(),
             selected_artifact_id: None,
@@ -254,11 +289,18 @@ impl WorkspaceState {
             updated_at: now - TimeDelta::seconds(30),
         };
 
+        let secondary_project = if workspace_path.trim().is_empty() {
+            "skills-hub".to_string()
+        } else {
+            let base = workspace_path.trim_end_matches(['/', '\\']);
+            format!("{base}/skills-hub")
+        };
+
         let s_done = SessionInfo {
             id: s_done_id,
             label: "skill-hub-sync".to_string(),
-            workspace_path: workspace_path.clone(),
-            host: "ssh://devbox-eu".to_string(),
+            workspace_path: secondary_project.clone(),
+            host: "local".to_string(),
             mode: SessionMode::Gui,
             agent: AgentKind::OpenCode,
             model: None,
@@ -279,7 +321,7 @@ impl WorkspaceState {
                 quota_remaining_pct: Some(95.0),
                 rate_limit_resets_at: None,
             },
-            cwd: Some(workspace_path.clone()),
+            cwd: Some(secondary_project.clone()),
             resume_command: None,
             created_at: now - TimeDelta::minutes(40),
             updated_at: now - TimeDelta::minutes(4),
@@ -466,8 +508,22 @@ impl WorkspaceState {
             });
         }
 
+        let mut projects = Vec::new();
+        if !workspace_path.trim().is_empty() {
+            projects.push(workspace_path.clone());
+        }
+        if !secondary_project.trim().is_empty() && !projects.iter().any(|p| p == &secondary_project)
+        {
+            projects.push(secondary_project);
+        }
+
+        let mut hydrated_terminals = HashSet::new();
+        hydrated_terminals.insert(s_term_id);
+
         let mut state = Self {
             workspace_path,
+            active_project: None,
+            projects,
             daemon_connected: false,
             active_transport: RemoteTransport::Local,
             remotes: default_remotes(),
@@ -476,6 +532,9 @@ impl WorkspaceState {
             selected_provider: AgentKind::Agy,
             messages,
             terminals,
+            composer_drafts: HashMap::new(),
+            hydrated_terminals,
+            terminal_prefs: TerminalPreferences::load_or_default(),
             swarms: vec![swarm],
             artifacts: vec![art_md.clone(), art_html],
             selected_artifact_id: Some(art_md.id),
@@ -508,36 +567,27 @@ impl WorkspaceState {
         });
     }
 
-    pub fn visible_sessions(&self) -> Vec<&SessionInfo> {
-        self.sessions
-            .iter()
-            .filter(|s| match self.active_transport {
-                RemoteTransport::Local => {
-                    !s.host.starts_with("ssh://") && !s.host.starts_with("ts://")
-                }
-                RemoteTransport::Ssh => s.host.starts_with("ssh://") || s.host.contains("ssh"),
-                RemoteTransport::Tailscale => {
-                    s.host.starts_with("ts://") || s.host.contains("tailscale")
-                }
-            })
-            .collect()
+    fn register_project(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && !self.projects.iter().any(|p| p == trimmed) {
+            self.projects.push(trimmed.to_string());
+        }
     }
 
-    pub fn selected_session(&self) -> Option<&SessionInfo> {
-        self.selected_session_id
-            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            .or_else(|| self.sessions.first())
+    fn save_current_composer_draft(&mut self) {
+        if let Some(prev_id) = self.selected_session_id {
+            let draft = std::mem::take(&mut self.composer_text);
+            if draft.is_empty() {
+                self.composer_drafts.remove(&prev_id);
+            } else {
+                self.composer_drafts.insert(prev_id, draft);
+            }
+        } else {
+            self.composer_text.clear();
+        }
     }
 
-    pub fn selected_session_mut(&mut self) -> Option<&mut SessionInfo> {
-        let id = self
-            .selected_session_id
-            .or_else(|| self.sessions.first().map(|s| s.id))?;
-        self.sessions.iter_mut().find(|s| s.id == id)
-    }
-
-    pub fn select_session(&mut self, id: SessionId) {
-        self.selected_session_id = Some(id);
+    fn ensure_terminal_for_session(&mut self, id: SessionId) {
         if let Some(session) = self.sessions.iter().find(|s| s.id == id)
             && session.mode == SessionMode::Terminal
         {
@@ -547,7 +597,100 @@ impl WorkspaceState {
         }
     }
 
+    pub fn available_projects(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.projects {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        for s in &self.sessions {
+            let trimmed = s.workspace_path.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn active_workspace_for_new_session(&self) -> String {
+        self.active_project
+            .clone()
+            .unwrap_or_else(|| self.workspace_path.clone())
+    }
+
+    pub fn set_active_project(&mut self, project: Option<String>) {
+        self.save_current_composer_draft();
+        self.active_project = project.clone();
+        if let Some(p) = project {
+            self.register_project(&p);
+            self.workspace_path = p;
+        }
+        let next_id = self.visible_sessions().first().map(|s| s.id);
+        self.selected_session_id = next_id;
+        self.composer_text = next_id
+            .and_then(|id| self.composer_drafts.get(&id).cloned())
+            .unwrap_or_default();
+        if let Some(id) = next_id {
+            self.ensure_terminal_for_session(id);
+        }
+        self.status_banner = None;
+    }
+
+    pub fn visible_sessions(&self) -> Vec<&SessionInfo> {
+        self.sessions
+            .iter()
+            .filter(|s| {
+                let transport_ok = match self.active_transport {
+                    RemoteTransport::Local => {
+                        !s.host.starts_with("ssh://") && !s.host.starts_with("ts://")
+                    }
+                    RemoteTransport::Ssh => s.host.starts_with("ssh://") || s.host.contains("ssh"),
+                    RemoteTransport::Tailscale => {
+                        s.host.starts_with("ts://") || s.host.contains("tailscale")
+                    }
+                };
+                if !transport_ok {
+                    return false;
+                }
+                if let Some(ref proj) = self.active_project
+                    && s.workspace_path != *proj
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    pub fn selected_session(&self) -> Option<&SessionInfo> {
+        let visible = self.visible_sessions();
+        if let Some(id) = self.selected_session_id
+            && let Some(&session) = visible.iter().find(|s| s.id == id)
+        {
+            return Some(session);
+        }
+        visible.first().copied()
+    }
+
+    pub fn selected_session_mut(&mut self) -> Option<&mut SessionInfo> {
+        let id = self.selected_session().map(|s| s.id)?;
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn select_session(&mut self, id: SessionId) {
+        if self.selected_session_id != Some(id) {
+            self.save_current_composer_draft();
+            self.composer_text = self.composer_drafts.get(&id).cloned().unwrap_or_default();
+            self.status_banner = None;
+        }
+        self.selected_session_id = Some(id);
+        self.ensure_terminal_for_session(id);
+    }
+
     pub fn upsert_session(&mut self, session: SessionInfo) {
+        self.register_project(&session.workspace_path);
         if session.mode == SessionMode::Terminal {
             self.terminals
                 .entry(session.id)
@@ -565,8 +708,14 @@ impl WorkspaceState {
         self.sessions.retain(|s| s.id != session_id);
         self.messages.remove(&session_id);
         self.terminals.remove(&session_id);
+        self.composer_drafts.remove(&session_id);
+        self.hydrated_terminals.remove(&session_id);
         if self.selected_session_id == Some(session_id) {
-            self.selected_session_id = self.sessions.first().map(|s| s.id);
+            let next_id = self.visible_sessions().first().map(|s| s.id);
+            self.selected_session_id = next_id;
+            self.composer_text = next_id
+                .and_then(|id| self.composer_drafts.get(&id).cloned())
+                .unwrap_or_default();
         }
     }
 
@@ -602,6 +751,12 @@ impl WorkspaceState {
                     OscEvent::ProgramResume(resume) => {
                         session.resume_command = Some(resume.command);
                     }
+                    OscEvent::TitleChanged(title) => {
+                        let trimmed = title.trim();
+                        if !trimmed.is_empty() {
+                            session.label = trimmed.to_string();
+                        }
+                    }
                 }
             }
             if priority_changed {
@@ -624,11 +779,17 @@ impl WorkspaceState {
     }
 
     pub fn set_transport(&mut self, transport: RemoteTransport) {
+        self.save_current_composer_draft();
         self.active_transport = transport;
-        if let Some(first) = self.visible_sessions().first() {
-            let id = first.id;
-            self.select_session(id);
+        let next_id = self.visible_sessions().first().map(|s| s.id);
+        self.selected_session_id = next_id;
+        self.composer_text = next_id
+            .and_then(|id| self.composer_drafts.get(&id).cloned())
+            .unwrap_or_default();
+        if let Some(id) = next_id {
+            self.ensure_terminal_for_session(id);
         }
+        self.status_banner = None;
     }
 
     pub fn create_local_preview_session(
@@ -638,6 +799,8 @@ impl WorkspaceState {
     ) -> SessionInfo {
         let id = new_id();
         let now = Utc::now();
+        let workspace = self.active_workspace_for_new_session();
+        self.register_project(&workspace);
         let mode_tag = match mode {
             SessionMode::Gui => "gui",
             SessionMode::Terminal => "term",
@@ -650,7 +813,7 @@ impl WorkspaceState {
         let session = SessionInfo {
             id,
             label: format!("{}-{mode_tag}", agent.as_str()),
-            workspace_path: self.workspace_path.clone(),
+            workspace_path: workspace.clone(),
             host,
             mode,
             agent,
@@ -665,7 +828,7 @@ impl WorkspaceState {
                 context_limit: 200_000,
                 ..UsageTelemetry::default()
             },
-            cwd: Some(self.workspace_path.clone()),
+            cwd: Some(workspace),
             resume_command: None,
             created_at: now,
             updated_at: now,
@@ -679,26 +842,14 @@ impl WorkspaceState {
             );
             term.feed_bytes(banner.as_bytes());
             self.terminals.insert(id, term);
+            self.hydrated_terminals.insert(id);
         } else {
-            self.messages.insert(
-                id,
-                vec![ChatMessage {
-                    id: new_id(),
-                    session_id: id,
-                    role: ChatRole::System,
-                    content: format!(
-                        "Started {} ({mode_tag}) session in local preview mode.",
-                        agent.display_name()
-                    ),
-                    tool_name: None,
-                    metadata: None,
-                    created_at: now,
-                }],
-            );
+            self.messages.insert(id, Vec::new());
         }
 
         self.upsert_session(session.clone());
         self.select_session(id);
+        self.composer_text.clear();
         session
     }
 
@@ -832,6 +983,30 @@ impl WorkspaceState {
                 subtitle: "Rotate between agy, claude, codex, pi, opencode, shell",
                 shortcut: "TAB",
             },
+            CommandAction {
+                id: "tab_prefs",
+                title: "Open Terminal Preferences & Themes",
+                subtitle: "Customize terminal color scheme, font size, cursor style, and rendering",
+                shortcut: "5",
+            },
+            CommandAction {
+                id: "cycle_theme",
+                title: "Cycle Terminal Theme",
+                subtitle: "Switch to the next built-in terminal color palette",
+                shortcut: "THEME",
+            },
+            CommandAction {
+                id: "zoom_in",
+                title: "Increase Terminal Font Size",
+                subtitle: "Scale terminal font size up for readability",
+                shortcut: "Cmd++",
+            },
+            CommandAction {
+                id: "zoom_out",
+                title: "Decrease Terminal Font Size",
+                subtitle: "Scale terminal font size down to fit more rows",
+                shortcut: "Cmd+-",
+            },
         ]
     }
 
@@ -902,6 +1077,27 @@ impl WorkspaceState {
         }
     }
 
+    fn clear_demo_seed(&mut self) {
+        if !self.demo_seeded {
+            return;
+        }
+        self.sessions.clear();
+        self.messages.clear();
+        self.terminals.clear();
+        self.swarms.clear();
+        self.artifacts.clear();
+        self.composer_drafts.clear();
+        self.hydrated_terminals.clear();
+        self.selected_session_id = None;
+        self.selected_artifact_id = None;
+        self.artifact_preview_text = None;
+        self.composer_text.clear();
+        self.projects.clear();
+        let wp = self.workspace_path.clone();
+        self.register_project(&wp);
+        self.demo_seeded = false;
+    }
+
     pub fn apply_bridge_notification(&mut self, note: BridgeNotification) {
         match note {
             BridgeNotification::ConnectionChanged(connected) => {
@@ -913,12 +1109,16 @@ impl WorkspaceState {
                 });
             }
             BridgeNotification::SessionsLoaded(sessions) => {
-                if self.demo_seeded {
-                    self.messages.clear();
-                    self.terminals.clear();
-                    self.demo_seeded = false;
-                }
+                self.clear_demo_seed();
                 self.sessions = sessions;
+                let paths: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .map(|s| s.workspace_path.clone())
+                    .collect();
+                for path in paths {
+                    self.register_project(&path);
+                }
                 for s in &self.sessions {
                     if s.mode == SessionMode::Terminal {
                         self.terminals
@@ -927,22 +1127,37 @@ impl WorkspaceState {
                     }
                 }
                 self.sort_sessions();
+                let visible_ids: Vec<SessionId> =
+                    self.visible_sessions().iter().map(|s| s.id).collect();
                 if self
                     .selected_session_id
-                    .is_none_or(|id| !self.sessions.iter().any(|s| s.id == id))
+                    .is_none_or(|id| !visible_ids.contains(&id))
                 {
-                    self.selected_session_id = self.sessions.first().map(|s| s.id);
+                    let next_id = visible_ids.first().copied();
+                    self.selected_session_id = next_id;
+                    self.composer_text = next_id
+                        .and_then(|id| self.composer_drafts.get(&id).cloned())
+                        .unwrap_or_default();
                 }
             }
             BridgeNotification::SessionLoaded(session) => {
-                if self.demo_seeded {
-                    self.sessions.clear();
-                    self.messages.clear();
-                    self.terminals.clear();
-                    self.demo_seeded = false;
-                }
+                self.clear_demo_seed();
                 let id = session.id;
+                let mode = session.mode;
+                let session_ws = session.workspace_path.clone();
+                self.register_project(&session_ws);
+                if self
+                    .active_project
+                    .as_deref()
+                    .is_some_and(|active| active != session_ws)
+                {
+                    self.active_project = Some(session_ws.clone());
+                    self.workspace_path = session_ws;
+                }
                 self.upsert_session(session);
+                if mode == SessionMode::Gui {
+                    self.messages.entry(id).or_default();
+                }
                 self.select_session(id);
             }
             BridgeNotification::MessagesLoaded {
@@ -950,6 +1165,14 @@ impl WorkspaceState {
                 messages,
             } => {
                 self.messages.insert(session_id, messages);
+            }
+            BridgeNotification::ScreenCaptured { session_id, bytes } => {
+                self.hydrated_terminals.insert(session_id);
+                if !bytes.is_empty() {
+                    self.terminals
+                        .insert(session_id, TerminalPaneState::new(96, 26));
+                    self.feed_terminal_bytes(session_id, &bytes);
+                }
             }
             BridgeNotification::SwarmsLoaded(swarms) => {
                 self.swarms = swarms;
@@ -1023,15 +1246,16 @@ impl WorkspaceState {
     pub fn apply_daemon_event(&mut self, event: DaemonEvent) {
         match event {
             DaemonEvent::SessionCreated { session } => {
-                if self.demo_seeded {
-                    self.sessions.clear();
-                    self.messages.clear();
-                    self.terminals.clear();
-                    self.demo_seeded = false;
-                }
+                self.clear_demo_seed();
                 let id = session.id;
+                let mode = session.mode;
                 self.upsert_session(session);
-                if self.selected_session_id.is_none() {
+                if mode == SessionMode::Gui {
+                    self.messages.entry(id).or_default();
+                }
+                if self.selected_session_id.is_none()
+                    && self.visible_sessions().iter().any(|s| s.id == id)
+                {
                     self.select_session(id);
                 }
             }
@@ -1057,6 +1281,7 @@ impl WorkspaceState {
                 session_id,
                 data_b64,
             } => {
+                self.hydrated_terminals.insert(session_id);
                 if let Ok(bytes) = BASE64.decode(&data_b64) {
                     self.feed_terminal_bytes(session_id, &bytes);
                 }
@@ -1253,5 +1478,133 @@ mod tests {
         assert!(state.composer_text.contains("Astra'd"));
         state.toggle_voice();
         assert_eq!(state.voice_state, VoiceState::Idle);
+    }
+
+    #[test]
+    fn project_switching_isolates_visible_and_selected_sessions() {
+        assert_eq!(workspace_project_name("/Users/dev/xqc"), "xqc");
+        assert_eq!(workspace_project_name("/Users/dev/xqc/"), "xqc");
+        assert_eq!(workspace_project_name("/"), "/");
+        assert_eq!(workspace_project_name(""), "workspace");
+
+        let mut state = WorkspaceState::empty("/projects/alpha");
+        let s_alpha = state.create_local_preview_session(SessionMode::Gui, AgentKind::Claude);
+
+        state.set_active_project(Some("/projects/beta".to_string()));
+        assert!(state.visible_sessions().is_empty());
+        assert!(state.selected_session().is_none());
+        assert!(state.selected_session_mut().is_none());
+        assert_eq!(state.active_workspace_for_new_session(), "/projects/beta");
+
+        let s_beta = state.create_local_preview_session(SessionMode::Gui, AgentKind::Agy);
+        assert_eq!(s_beta.workspace_path, "/projects/beta");
+        assert_eq!(state.visible_sessions().len(), 1);
+        assert_eq!(state.selected_session().map(|s| s.id), Some(s_beta.id));
+
+        state.set_active_project(Some("/projects/alpha".to_string()));
+        assert_eq!(state.visible_sessions().len(), 1);
+        assert_eq!(state.selected_session().map(|s| s.id), Some(s_alpha.id));
+
+        // Empty project must never leak a session from alpha or beta.
+        state.set_active_project(Some("/projects/empty".to_string()));
+        assert!(state.visible_sessions().is_empty());
+        assert!(state.selected_session().is_none());
+
+        // Switching back to All Projects exposes both alpha and beta sessions.
+        state.set_active_project(None);
+        assert_eq!(state.visible_sessions().len(), 2);
+        assert_eq!(
+            state.available_projects(),
+            vec![
+                "/projects/alpha".to_string(),
+                "/projects/beta".to_string(),
+                "/projects/empty".to_string(),
+            ]
+        );
+
+        // Switching to a transport with no sessions yields None instead of leaking Local.
+        state.set_transport(RemoteTransport::Ssh);
+        assert!(state.visible_sessions().is_empty());
+        assert!(state.selected_session().is_none());
+    }
+
+    #[test]
+    fn switching_sessions_preserves_composer_drafts_and_isolates_messages() {
+        let mut state = WorkspaceState::empty("/projects/xqc");
+        let s1 = state.create_local_preview_session(SessionMode::Gui, AgentKind::Claude);
+        state.add_message(ChatMessage {
+            id: new_id(),
+            session_id: s1.id,
+            role: ChatRole::User,
+            content: "msg only in s1".to_string(),
+            tool_name: None,
+            metadata: None,
+            created_at: Utc::now(),
+        });
+        state.composer_text = "draft for session one".to_string();
+
+        let s2 = state.create_local_preview_session(SessionMode::Gui, AgentKind::Codex);
+        assert_eq!(state.composer_text, "");
+        assert_eq!(
+            state.messages.get(&s2.id).map(Vec::len),
+            Some(0),
+            "new GUI session must start with 0 messages for a fresh New Chat view"
+        );
+        state.composer_text = "draft for session two".to_string();
+
+        state.select_session(s1.id);
+        assert_eq!(state.composer_text, "draft for session one");
+        assert_eq!(state.messages.get(&s1.id).map(Vec::len), Some(1));
+        assert_eq!(state.messages.get(&s2.id).map(Vec::len), Some(0));
+
+        state.select_session(s2.id);
+        assert_eq!(state.composer_text, "draft for session two");
+        assert_eq!(state.messages.get(&s2.id).map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn screen_captured_hydrates_terminal_and_clears_demo_seed_on_live_load() {
+        let mut state = WorkspaceState::new_demo("/tmp/xqc");
+        assert!(state.demo_seeded);
+        assert!(!state.swarms.is_empty());
+
+        let live_id = new_id();
+        let live_session = SessionInfo {
+            id: live_id,
+            label: "shell-term".to_string(),
+            workspace_path: "/tmp/live-repo".to_string(),
+            host: "local".to_string(),
+            mode: SessionMode::Terminal,
+            agent: AgentKind::Shell,
+            model: None,
+            state: AgentState::Idle,
+            parent_id: None,
+            children: Vec::new(),
+            die_with_parent: false,
+            worktree_branch: None,
+            quota_policy: QuotaPolicy::default(),
+            telemetry: UsageTelemetry::default(),
+            cwd: Some("/tmp/live-repo".to_string()),
+            resume_command: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        state.apply_bridge_notification(BridgeNotification::SessionsLoaded(vec![live_session]));
+        assert!(!state.demo_seeded);
+        assert!(state.swarms.is_empty());
+        assert!(state.artifacts.is_empty());
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.selected_session_id, Some(live_id));
+        assert!(!state.hydrated_terminals.contains(&live_id));
+
+        state.apply_bridge_notification(BridgeNotification::ScreenCaptured {
+            session_id: live_id,
+            bytes: b"\x1b]2;codex: live-repo\x07hello captured pty\r\n".to_vec(),
+        });
+        assert!(state.hydrated_terminals.contains(&live_id));
+        let lines = state.terminals.get(&live_id).unwrap().visible_lines();
+        assert!(lines.iter().any(|l| l.contains("hello captured pty")));
+        assert_eq!(state.selected_session().unwrap().label, "codex: live-repo");
     }
 }

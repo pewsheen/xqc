@@ -1,10 +1,13 @@
 use crate::app::XqcodeApp;
 use crate::state::{
-    RightTab, SPELLCASTER_CHIPS, VoiceState, WorkspaceState, launch_providers, quota_countdown_secs,
+    RightTab, SPELLCASTER_CHIPS, VoiceState, WorkspaceState, launch_providers,
+    quota_countdown_secs, workspace_project_name,
 };
-use crate::theme;
+use crate::theme::{self, CursorStyle};
 use chrono::Utc;
-use gpui::{AnyElement, FontWeight, SharedString, div, prelude::*, px, relative, rgb, rgba};
+use gpui::{
+    AnyElement, FontWeight, SharedString, StyledText, div, prelude::*, px, relative, rgb, rgba,
+};
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, BlockedKind, ChatRole, QuotaPolicy, RemoteTransport,
     SessionInfo, SessionMode,
@@ -142,7 +145,8 @@ pub(crate) fn render_left_sidebar(
                                 .child("Cmd+K"),
                         ),
                 )
-                .child(render_host_switcher(state.active_transport, cx)),
+                .child(render_host_switcher(state.active_transport, cx))
+                .child(render_project_switcher(state, cx)),
         )
         .child(
             // Dual-Mode Session Launcher + Provider Selector
@@ -284,12 +288,12 @@ pub(crate) fn render_left_sidebar(
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .children(
-                    visible_sessions
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, s)| render_inbox_row(s, selected_id == Some(s.id), idx, cx)),
-                ),
+                .children({
+                    let show_project_tag = state.active_project.is_none();
+                    visible_sessions.into_iter().map(move |s| {
+                        render_inbox_row(s, selected_id == Some(s.id), show_project_tag, cx)
+                    })
+                }),
         )
 }
 
@@ -348,10 +352,98 @@ fn render_host_switcher(active: RemoteTransport, cx: &mut Context<XqcodeApp>) ->
         )
 }
 
+fn render_project_switcher(
+    state: &WorkspaceState,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let projects = state.available_projects();
+    let active_project = state.active_project.as_deref();
+    let all_active = active_project.is_none();
+
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_1()
+        .child(
+            div()
+                .id("proj-tab-all")
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .text_xs()
+                .font_weight(if all_active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .bg(rgb(if all_active {
+                    theme::BG_SELECTED
+                } else {
+                    theme::BG_BASE
+                }))
+                .border_1()
+                .border_color(rgb(if all_active {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::BORDER
+                }))
+                .text_color(rgb(if all_active {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::TEXT_MUTED
+                }))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_project(None, cx);
+                }))
+                .child("All"),
+        )
+        .children(projects.into_iter().enumerate().map(|(idx, proj_path)| {
+            let is_active = active_project == Some(proj_path.as_str());
+            let label = workspace_project_name(&proj_path);
+            let click_path = proj_path;
+            div()
+                .id(SharedString::from(format!("proj-tab-{idx}")))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .text_xs()
+                .font_weight(if is_active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .bg(rgb(if is_active {
+                    theme::BG_SELECTED
+                } else {
+                    theme::BG_BASE
+                }))
+                .border_1()
+                .border_color(rgb(if is_active {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::BORDER
+                }))
+                .text_color(rgb(if is_active {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::TEXT_MUTED
+                }))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_project(Some(click_path.clone()), cx);
+                }))
+                .child(label)
+        }))
+}
+
 fn render_inbox_row(
     session: &SessionInfo,
     is_selected: bool,
-    idx: usize,
+    show_project_tag: bool,
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement + use<> {
     let sid = session.id;
@@ -365,10 +457,15 @@ fn render_inbox_row(
         SessionMode::Gui => theme::ACCENT_CYAN,
         SessionMode::Terminal => theme::ACCENT_PURPLE,
     };
+    let project_tag = if show_project_tag {
+        Some(workspace_project_name(&session.workspace_path))
+    } else {
+        None
+    };
     let cost = format!("${:.2}", session.telemetry.estimated_cost_usd);
 
     div()
-        .id(("inbox-session", idx))
+        .id(SharedString::from(format!("inbox-session-{sid}")))
         .w_full()
         .p_2()
         .rounded_md()
@@ -425,6 +522,7 @@ fn render_inbox_row(
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(scolor))
+                        .flex_shrink_0()
                         .child(slabel),
                 ),
         )
@@ -434,6 +532,7 @@ fn render_inbox_row(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_1()
                 .text_xs()
                 .child(
                     div()
@@ -441,6 +540,8 @@ fn render_inbox_row(
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .min_w(px(0.))
+                        .flex_1()
                         .child(
                             div()
                                 .px_1()
@@ -448,6 +549,7 @@ fn render_inbox_row(
                                 .bg(rgb(theme::BG_BASE))
                                 .text_color(rgb(mode_color))
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .flex_shrink_0()
                                 .child(mode_badge),
                         )
                         .child(
@@ -456,10 +558,29 @@ fn render_inbox_row(
                                 .rounded_xs()
                                 .bg(rgb(theme::BG_BASE))
                                 .text_color(rgb(theme::provider_color(session.agent)))
+                                .flex_shrink_0()
                                 .child(session.agent.as_str()),
-                        ),
+                        )
+                        .when_some(project_tag, |el, tag| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .rounded_xs()
+                                    .bg(rgb(theme::BG_BASE))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .text_color(rgb(theme::ACCENT_CYAN))
+                                    .truncate()
+                                    .child(tag),
+                            )
+                        }),
                 )
-                .child(div().text_color(rgb(theme::TEXT_MUTED)).child(cost)),
+                .child(
+                    div()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .flex_shrink_0()
+                        .child(cost),
+                ),
         )
 }
 
@@ -468,6 +589,20 @@ pub(crate) fn render_center_stage(
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
     let Some(session) = app.state.selected_session().cloned() else {
+        let active_workspace = app.state.active_workspace_for_new_session();
+        let active_project_label = app
+            .state
+            .active_project
+            .as_deref()
+            .map(workspace_project_name)
+            .unwrap_or_else(|| workspace_project_name(&active_workspace));
+        let host_label = match app.state.active_transport {
+            RemoteTransport::Local => "Local",
+            RemoteTransport::Ssh => "SSH",
+            RemoteTransport::Tailscale => "Tailscale",
+        };
+        let provider = app.state.selected_provider;
+
         return div()
             .id("center-stage-empty")
             .flex_1()
@@ -477,17 +612,103 @@ pub(crate) fn render_center_stage(
             .flex_col()
             .items_center()
             .justify_center()
+            .p_6()
             .bg(rgb(theme::BG_BASE))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("No active session selected. Launch + GUI or + TERM from the sidebar."),
+                    .w(px(460.))
+                    .p_6()
+                    .rounded_lg()
+                    .bg(rgb(theme::BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(theme::BG_SELECTED))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT_CYAN))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::ACCENT_CYAN))
+                            .child(format!("{host_label} · {active_project_label}")),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(format!("Start in {active_project_label}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .truncate()
+                            .child(active_workspace),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("empty-launch-gui-btn")
+                                    .flex_1()
+                                    .py_2()
+                                    .px_3()
+                                    .rounded_md()
+                                    .bg(rgb(theme::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(theme::ACCENT_CYAN))
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_center()
+                                    .text_color(rgb(theme::ACCENT_CYAN))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.launch_session(SessionMode::Gui, provider, cx);
+                                    }))
+                                    .child("+ New GUI Chat"),
+                            )
+                            .child(
+                                div()
+                                    .id("empty-launch-term-btn")
+                                    .flex_1()
+                                    .py_2()
+                                    .px_3()
+                                    .rounded_md()
+                                    .bg(rgb(theme::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(theme::ACCENT_PURPLE))
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_center()
+                                    .text_color(rgb(theme::ACCENT_PURPLE))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.launch_session(SessionMode::Terminal, provider, cx);
+                                    }))
+                                    .child("+ New Terminal"),
+                            ),
+                    ),
             )
             .into_any_element();
     };
 
     let next_target = WorkspaceState::next_handoff_target(session.agent);
+    let project_name = workspace_project_name(&session.workspace_path);
     let mode_text = match session.mode {
         SessionMode::Gui => "GUI MODE",
         SessionMode::Terminal => "REX PTY",
@@ -503,7 +724,7 @@ pub(crate) fn render_center_stage(
     let scolor = theme::state_color(&session.state);
 
     let mut stage = div()
-        .id("center-stage")
+        .id(SharedString::from(format!("center-stage-{}", session.id)))
         .flex_1()
         .min_w(px(0.))
         .h_full()
@@ -512,7 +733,7 @@ pub(crate) fn render_center_stage(
         .bg(rgb(theme::BG_BASE))
         .overflow_hidden()
         .child(
-            // Top bar
+            // Top bar with dynamic project breadcrumb
             div()
                 .px_3()
                 .py_2()
@@ -529,9 +750,30 @@ pub(crate) fn render_center_stage(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .min_w(px(0.))
                         .flex_1()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(theme::BG_SELECTED))
+                                .border_1()
+                                .border_color(rgb(theme::ACCENT_CYAN))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::ACCENT_CYAN))
+                                .flex_shrink_0()
+                                .child(project_name),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(theme::TEXT_SUBTLE))
+                                .flex_shrink_0()
+                                .child("›"),
+                        )
                         .child(
                             div()
                                 .text_base()
@@ -550,6 +792,7 @@ pub(crate) fn render_center_stage(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(mode_color))
+                                .flex_shrink_0()
                                 .child(mode_text),
                         )
                         .child(
@@ -560,6 +803,7 @@ pub(crate) fn render_center_stage(
                                 .bg(rgb(theme::BG_ELEVATED))
                                 .text_xs()
                                 .text_color(rgb(theme::provider_color(session.agent)))
+                                .flex_shrink_0()
                                 .child(session.agent.as_str()),
                         )
                         .child(
@@ -571,6 +815,7 @@ pub(crate) fn render_center_stage(
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(scolor))
+                                .flex_shrink_0()
                                 .child(theme::state_label(&session.state)),
                         )
                         .child(
@@ -648,7 +893,7 @@ pub(crate) fn render_center_stage(
             stage = stage.child(render_gui_mode_body(app, &session, cx));
         }
         SessionMode::Terminal => {
-            stage = stage.child(render_terminal_mode_body(app, &session));
+            stage = stage.child(render_terminal_mode_body(app, &session, cx));
         }
     }
 
@@ -838,87 +1083,182 @@ fn render_gui_mode_body(
         );
     }
 
-    // Structured Chat Feed
-    body = body.child(
-        div()
-            .id("chat-feed")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(messages.into_iter().enumerate().map(|(idx, msg)| {
-                let (role_label, accent) = match msg.role {
-                    ChatRole::User => ("USER", theme::ACCENT_CYAN),
-                    ChatRole::Assistant => ("ASSISTANT", theme::STATUS_DONE),
-                    ChatRole::Thought => ("THOUGHT", theme::ACCENT_PURPLE),
-                    ChatRole::ToolCall => ("TOOL CALL", theme::STATUS_WORKING),
-                    ChatRole::ToolResult => ("TOOL RESULT", theme::TEXT_MUTED),
-                    ChatRole::System => ("SYSTEM", theme::TEXT_SUBTLE),
-                    ChatRole::ApprovalRequest => ("APPROVAL", theme::STATUS_BLOCKED),
-                };
-                let tool_tag = msg.tool_name.unwrap_or_default();
-                div()
-                    .id(("chat-msg", idx))
-                    .w_full()
-                    .p_2p5()
-                    .rounded_md()
-                    .bg(rgb(theme::BG_SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .border_l_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
+    // Structured Chat Feed (or fresh New Chat canvas when empty)
+    let feed = div()
+        .id(SharedString::from(format!("chat-feed-{}", session.id)))
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2();
+
+    let feed = if messages.is_empty() {
+        let project_name = workspace_project_name(&session.workspace_path);
+        let starter_prompts: [(&str, &str); 3] = [
+            ("Repo Risk Audit", "Analyze this repo & list key risks"),
+            (
+                "Empirical Invariants",
+                "effort max: audit invariants & write property tests",
+            ),
+            (
+                "Parallel Mega-Swarm",
+                "swarm: cook 2 approaches in parallel",
+            ),
+        ];
+        feed.items_center().justify_center().child(
+            div()
+                .w(px(540.))
+                .max_w_full()
+                .p_6()
+                .rounded_lg()
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(format!("New Chat — {}", session.agent.display_name())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .truncate()
+                                .child(format!(
+                                    "Project: {} ({})",
+                                    project_name, session.workspace_path
+                                )),
+                        ),
+                )
+                .child(
+                    div().flex().flex_col().gap_2().children(
+                        starter_prompts
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (title, prompt))| {
                                 div()
+                                    .id(SharedString::from(format!(
+                                        "starter-prompt-{}-{}",
+                                        session.id, idx
+                                    )))
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(rgb(theme::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(rgb(theme::BG_HOVER))
+                                            .border_color(rgb(theme::ACCENT_CYAN))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.send_starter_prompt(prompt, cx);
+                                    }))
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
+                                    .flex_col()
+                                    .gap_0p5()
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(accent))
-                                            .child(role_label),
+                                            .text_color(rgb(theme::ACCENT_CYAN))
+                                            .child(title),
                                     )
-                                    .when(!tool_tag.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_xs()
-                                                .bg(rgb(theme::BG_ELEVATED))
-                                                .text_xs()
-                                                .text_color(rgb(theme::TEXT_MUTED))
-                                                .child(tool_tag),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_SUBTLE))
-                                    .child(msg.created_at.format("%H:%M:%S").to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(msg.content),
-                    )
-            })),
-    );
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(prompt),
+                                    )
+                            }),
+                    ),
+                ),
+        )
+    } else {
+        feed.children(messages.into_iter().map(|msg| {
+            let (role_label, accent) = match msg.role {
+                ChatRole::User => ("USER", theme::ACCENT_CYAN),
+                ChatRole::Assistant => ("ASSISTANT", theme::STATUS_DONE),
+                ChatRole::Thought => ("THOUGHT", theme::ACCENT_PURPLE),
+                ChatRole::ToolCall => ("TOOL CALL", theme::STATUS_WORKING),
+                ChatRole::ToolResult => ("TOOL RESULT", theme::TEXT_MUTED),
+                ChatRole::System => ("SYSTEM", theme::TEXT_SUBTLE),
+                ChatRole::ApprovalRequest => ("APPROVAL", theme::STATUS_BLOCKED),
+            };
+            let tool_tag = msg.tool_name.unwrap_or_default();
+            div()
+                .id(SharedString::from(format!("chat-msg-{}", msg.id)))
+                .w_full()
+                .p_2p5()
+                .rounded_md()
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .border_l_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(accent))
+                                        .child(role_label),
+                                )
+                                .when(!tool_tag.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_xs()
+                                            .bg(rgb(theme::BG_ELEVATED))
+                                            .text_xs()
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(tool_tag),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_SUBTLE))
+                                .child(msg.created_at.format("%H:%M:%S").to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child(msg.content),
+                )
+        }))
+    };
+
+    body = body.child(feed);
 
     // Spellcaster Shorthand Bar + Voice PTT + Composer Bar
     let voice_color = match app.state.voice_state {
@@ -1048,27 +1388,71 @@ fn render_gui_mode_body(
     body.into_any_element()
 }
 
-fn render_terminal_mode_body(app: &XqcodeApp, session: &SessionInfo) -> AnyElement {
+fn render_terminal_mode_body(
+    app: &XqcodeApp,
+    session: &SessionInfo,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let prefs = &app.state.terminal_prefs;
+    let term_theme = prefs.theme();
     let term = app.state.terminals.get(&session.id);
-    let (osc_status, osc_cwd, cols, rows, cursor_row, lines) = match term {
+    let (active_cwd, osc_title, cols, rows, styled_rows) = match term {
         Some(t) => (
-            t.osc_status().clone(),
-            t.osc_cwd().map(ToString::to_string),
+            session
+                .cwd
+                .clone()
+                .or_else(|| t.osc_cwd().map(ToString::to_string)),
+            t.osc_title()
+                .filter(|title| !title.trim().is_empty())
+                .map(ToString::to_string),
             t.cols(),
             t.rows(),
-            t.cursor_position().0,
-            t.visible_lines(),
+            t.visible_styled_rows(term_theme, prefs),
         ),
-        None => (
-            session.state.clone(),
-            session.cwd.clone(),
-            96,
-            26,
-            0,
-            vec!["(initializing VT100 terminal buffer...)".to_string()],
-        ),
+        None => (session.cwd.clone(), None, 96, 26, Vec::new()),
     };
-    let osc_color = theme::state_color(&osc_status);
+    let status_color = theme::state_color(&session.state);
+    let status_badge = format!(
+        "{} · {}",
+        session.agent.as_str().to_uppercase(),
+        theme::state_label(&session.state)
+    );
+    let theme_label: SharedString = term_theme.name.into();
+
+    let mut grid = div()
+        .id(SharedString::from(format!("terminal-grid-{}", session.id)))
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .p_3()
+        .bg(rgb(term_theme.bg))
+        .text_color(rgb(term_theme.fg))
+        .font(theme::terminal_font(prefs))
+        .text_size(px(prefs.font_size_px))
+        .line_height(relative(prefs.line_height))
+        .flex()
+        .flex_col();
+
+    if styled_rows.is_empty() {
+        grid = grid.child(
+            div()
+                .w_full()
+                .text_color(rgb(theme::TEXT_SUBTLE))
+                .whitespace_nowrap()
+                .child("(initializing VT100 terminal buffer...)"),
+        );
+    } else {
+        grid = grid.children(styled_rows.into_iter().map(|row| {
+            let styled_text = if row.text.is_empty() && row.highlights.is_empty() {
+                StyledText::new(" ")
+            } else if row.highlights.is_empty() {
+                StyledText::new(row.text)
+            } else {
+                StyledText::new(row.text).with_highlights(row.highlights)
+            };
+            div().w_full().whitespace_nowrap().child(styled_text)
+        }));
+    }
 
     div()
         .flex_1()
@@ -1078,7 +1462,7 @@ fn render_terminal_mode_body(app: &XqcodeApp, session: &SessionInfo) -> AnyEleme
         .flex_col()
         .overflow_hidden()
         .child(
-            // OSC 7501 Status Strip
+            // Live unified terminal status strip
             div()
                 .px_3()
                 .py_1p5()
@@ -1089,6 +1473,7 @@ fn render_terminal_mode_body(app: &XqcodeApp, session: &SessionInfo) -> AnyEleme
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .text_xs()
                 .child(
                     div()
@@ -1096,6 +1481,8 @@ fn render_terminal_mode_body(app: &XqcodeApp, session: &SessionInfo) -> AnyEleme
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .min_w(px(0.))
+                        .flex_1()
                         .child(
                             div()
                                 .px_1p5()
@@ -1103,57 +1490,75 @@ fn render_terminal_mode_body(app: &XqcodeApp, session: &SessionInfo) -> AnyEleme
                                 .rounded_xs()
                                 .bg(rgb(theme::BG_BASE))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(osc_color))
-                                .child(format!("OSC 7501: {}", theme::state_label(&osc_status))),
+                                .text_color(rgb(status_color))
+                                .flex_shrink_0()
+                                .child(status_badge),
                         )
-                        .when_some(osc_cwd, |el, cwd| {
+                        .when_some(osc_title, |el, title| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_xs()
+                                    .bg(rgb(theme::BG_BASE))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .truncate()
+                                    .child(title),
+                            )
+                        })
+                        .when_some(active_cwd, |el, cwd| {
                             el.child(
                                 div()
                                     .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!("OSC 7: {cwd}")),
+                                    .truncate()
+                                    .child(cwd),
                             )
                         }),
                 )
                 .child(
                     div()
-                        .text_color(rgb(theme::TEXT_SUBTLE))
-                        .child(format!("{cols}x{rows} · keys forwarded live to PTY")),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_color(rgb(theme::TEXT_SUBTLE))
+                                .child(format!("{cols}x{rows}")),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_xs()
+                                .bg(rgb(theme::BG_BASE))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(theme_label),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("term-prefs-btn-{}", session.id)))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_xs()
+                                .bg(rgb(theme::BG_BASE))
+                                .border_1()
+                                .border_color(rgb(theme::ACCENT_CYAN))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ACCENT_CYAN))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.select_right_tab(RightTab::Prefs, cx);
+                                }))
+                                .child("Prefs"),
+                        ),
                 ),
         )
-        .child(
-            // GPU-rendered monospace terminal grid
-            div()
-                .id("terminal-grid")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .p_3()
-                .bg(rgb(0x070a0f))
-                .font_family("monospace")
-                .text_sm()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .children(lines.into_iter().enumerate().map(|(row_idx, line)| {
-                    let is_cursor_row = row_idx == cursor_row;
-                    let display = if line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line
-                    };
-                    div()
-                        .w_full()
-                        .px_1()
-                        .bg(rgb(if is_cursor_row {
-                            theme::BG_ELEVATED
-                        } else {
-                            0x070a0f
-                        }))
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .whitespace_nowrap()
-                        .child(display)
-                })),
-        )
+        .child(grid)
         .into_any_element()
 }
 
@@ -1171,7 +1576,7 @@ pub(crate) fn render_right_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
         .border_l_1()
         .border_color(rgb(theme::BORDER))
         .child(
-            // 4-tab bar
+            // 5-tab bar
             div()
                 .p_2()
                 .border_b_1()
@@ -1239,6 +1644,7 @@ pub(crate) fn render_right_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                     RightTab::Swarm => render_swarm_tab(app, cx),
                     RightTab::Telemetry => render_telemetry_tab(app),
                     RightTab::Hub => render_hub_tab(app, cx),
+                    RightTab::Prefs => render_prefs_tab(app, cx),
                 }),
         )
 }
@@ -1817,6 +2223,563 @@ fn render_hub_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> AnyElement {
     }));
 
     col.into_any_element()
+}
+
+fn render_prefs_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> AnyElement {
+    let prefs = &app.state.terminal_prefs;
+    let active_theme = prefs.theme();
+    let line_heights: [f32; 3] = [1.15, 1.30, 1.45];
+    let bold_cyan = if prefs.bold_as_bright {
+        active_theme.ansi[14]
+    } else {
+        active_theme.ansi[6]
+    };
+    let bold_green = if prefs.bold_as_bright {
+        active_theme.ansi[10]
+    } else {
+        active_theme.ansi[2]
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            // 1. TERMINAL THEME
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("TERMINAL THEME"),
+                        )
+                        .child(
+                            div()
+                                .id("pref-cycle-theme-btn")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_xs()
+                                .bg(rgb(theme::BG_ELEVATED))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .text_xs()
+                                .text_color(rgb(theme::ACCENT_CYAN))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cycle_terminal_theme(cx);
+                                }))
+                                .child("Cycle"),
+                        ),
+                )
+                .children(
+                    theme::all_terminal_themes()
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, t)| {
+                            let is_active = t.id == active_theme.id;
+                            let theme_id: SharedString = t.id.into();
+                            let theme_name: SharedString = t.name.into();
+                            let mode_tag = if t.is_light { "Light" } else { "Dark" };
+                            div()
+                                .id(SharedString::from(format!("pref-theme-{idx}")))
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(if is_active {
+                                    theme::BG_SELECTED
+                                } else {
+                                    theme::BG_ELEVATED
+                                }))
+                                .border_1()
+                                .border_color(rgb(if is_active {
+                                    theme::ACCENT_CYAN
+                                } else {
+                                    theme::BORDER
+                                }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_terminal_theme(&theme_id, cx);
+                                }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .w(px(12.))
+                                                .h(px(12.))
+                                                .rounded_xs()
+                                                .bg(rgb(t.bg))
+                                                .border_1()
+                                                .border_color(rgb(t.fg))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if is_active {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::SEMIBOLD
+                                                })
+                                                .text_color(rgb(if is_active {
+                                                    theme::TEXT_PRIMARY
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                }))
+                                                .truncate()
+                                                .child(theme_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::TEXT_SUBTLE))
+                                                .flex_shrink_0()
+                                                .child(mode_tag),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .children(t.ansi[1..=6].iter().copied().map(|color| {
+                                            div().w(px(9.)).h(px(9.)).rounded_full().bg(rgb(color))
+                                        })),
+                                )
+                        }),
+                ),
+        )
+        .child(
+            // 2. TYPOGRAPHY (NERD FONT & MONO)
+            div()
+                .p_2p5()
+                .rounded_md()
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("TYPOGRAPHY (NERD FONT & MONO)"),
+                )
+                .child(
+                    div().flex().flex_row().flex_wrap().gap_1().children(
+                        theme::FONT_PRESETS
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .map(|(idx, font_name)| {
+                                let is_active = prefs.font_family == font_name;
+                                div()
+                                    .id(SharedString::from(format!("pref-font-{idx}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(if is_active {
+                                        theme::BG_SELECTED
+                                    } else {
+                                        theme::BG_BASE
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if is_active {
+                                        theme::ACCENT_CYAN
+                                    } else {
+                                        theme::BORDER
+                                    }))
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_active {
+                                        theme::ACCENT_CYAN
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_terminal_font(font_name, cx);
+                                    }))
+                                    .child(font_name)
+                            }),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Font Size"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("pref-font-dec")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(theme::BG_BASE))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(-1.0, cx);
+                                        }))
+                                        .child("-"),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(format!("{:.0}px", prefs.font_size_px)),
+                                )
+                                .child(
+                                    div()
+                                        .id("pref-font-inc")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(theme::BG_BASE))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(1.0, cx);
+                                        }))
+                                        .child("+"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Line Height"),
+                        )
+                        .child(div().flex().flex_row().gap_1().children(
+                            line_heights.into_iter().enumerate().map(|(idx, lh)| {
+                                let is_active = (prefs.line_height - lh).abs() < 0.01;
+                                div()
+                                    .id(SharedString::from(format!("pref-lh-{idx}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(if is_active {
+                                        theme::BG_SELECTED
+                                    } else {
+                                        theme::BG_BASE
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if is_active {
+                                        theme::ACCENT_CYAN
+                                    } else {
+                                        theme::BORDER
+                                    }))
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_active {
+                                        theme::ACCENT_CYAN
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_line_height(lh, cx);
+                                    }))
+                                    .child(format!("{lh:.2}"))
+                            }),
+                        )),
+                ),
+        )
+        .child(
+            // 3. CURSOR & RENDERING
+            div()
+                .p_2p5()
+                .rounded_md()
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("CURSOR & RENDERING"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Cursor Style"),
+                        )
+                        .child(
+                            div().flex().flex_row().gap_1().children(
+                                CursorStyle::all().iter().copied().enumerate().map(
+                                    |(idx, style)| {
+                                        let is_active = prefs.cursor_style == style;
+                                        div()
+                                            .id(SharedString::from(format!("pref-cursor-{idx}")))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(if is_active {
+                                                theme::BG_SELECTED
+                                            } else {
+                                                theme::BG_BASE
+                                            }))
+                                            .border_1()
+                                            .border_color(rgb(if is_active {
+                                                theme::ACCENT_CYAN
+                                            } else {
+                                                theme::BORDER
+                                            }))
+                                            .text_xs()
+                                            .font_weight(if is_active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if is_active {
+                                                theme::ACCENT_CYAN
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_cursor_style(style, cx);
+                                            }))
+                                            .child(style.label())
+                                    },
+                                ),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Bold as Bright"),
+                        )
+                        .child(
+                            div()
+                                .id("pref-bold-bright-toggle")
+                                .px_2p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(if prefs.bold_as_bright {
+                                    theme::BG_SELECTED
+                                } else {
+                                    theme::BG_BASE
+                                }))
+                                .border_1()
+                                .border_color(rgb(if prefs.bold_as_bright {
+                                    theme::STATUS_DONE
+                                } else {
+                                    theme::BORDER
+                                }))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(if prefs.bold_as_bright {
+                                    theme::STATUS_DONE
+                                } else {
+                                    theme::TEXT_MUTED
+                                }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_bold_as_bright(cx);
+                                }))
+                                .child(if prefs.bold_as_bright { "ON" } else { "OFF" }),
+                        ),
+                ),
+        )
+        .child(
+            // 4. LIVE PREVIEW
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("LIVE PREVIEW"),
+                )
+                .child(
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(rgb(active_theme.bg))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .font(theme::terminal_font(prefs))
+                        .text_size(px(prefs.font_size_px))
+                        .line_height(relative(prefs.line_height))
+                        .text_color(rgb(active_theme.fg))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_cyan))
+                                        .child("λ"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(active_theme.ansi[5]))
+                                        .child("git:(main)"),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_green))
+                                        .child("✓"),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(active_theme.ansi[4]))
+                                        .child("agy"),
+                                )
+                                .child(div().text_color(rgb(active_theme.fg)).child("·"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .child(
+                                            div().text_color(rgb(active_theme.ansi[1])).child("16"),
+                                        )
+                                        .child(div().text_color(rgb(active_theme.fg)).child("/"))
+                                        .child(
+                                            div()
+                                                .text_color(rgb(active_theme.ansi[3]))
+                                                .child("256"),
+                                        )
+                                        .child(div().text_color(rgb(active_theme.fg)).child("/"))
+                                        .child(
+                                            div()
+                                                .text_color(rgb(active_theme.ansi[14]))
+                                                .child("RGB"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_xs()
+                                        .bg(rgb(active_theme.selection_bg))
+                                        .text_color(rgb(active_theme.fg))
+                                        .child(prefs.font_family.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_xs()
+                                        .bg(rgb(active_theme.cursor))
+                                        .text_color(rgb(active_theme.bg))
+                                        .child(prefs.cursor_style.label()),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 pub(crate) fn render_command_palette(

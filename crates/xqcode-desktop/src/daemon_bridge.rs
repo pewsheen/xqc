@@ -27,6 +27,10 @@ pub enum BridgeNotification {
         session_id: SessionId,
         messages: Vec<ChatMessage>,
     },
+    ScreenCaptured {
+        session_id: SessionId,
+        bytes: Vec<u8>,
+    },
     SwarmsLoaded(Vec<SwarmRun>),
     SwarmLoaded(SwarmRun),
     SkillsLoaded(Vec<SkillEntry>),
@@ -52,6 +56,7 @@ enum PendingRpcKind {
     ListSessions,
     GetSession,
     GetMessages(SessionId),
+    CaptureScreen(SessionId),
     SendPrompt,
     ApproveAction,
     KillSession,
@@ -77,6 +82,7 @@ impl PendingRpcKind {
             DaemonRequest::ListSessions => Self::ListSessions,
             DaemonRequest::GetSession { .. } => Self::GetSession,
             DaemonRequest::GetMessages { session_id } => Self::GetMessages(*session_id),
+            DaemonRequest::CaptureScreen { session_id, .. } => Self::CaptureScreen(*session_id),
             DaemonRequest::SendPrompt { .. } => Self::SendPrompt,
             DaemonRequest::ApproveAction { .. } => Self::ApproveAction,
             DaemonRequest::KillSession { .. } => Self::KillSession,
@@ -298,6 +304,13 @@ impl DaemonBridge {
             session_id,
             cols,
             rows,
+        });
+    }
+
+    pub fn capture_screen(&self, session_id: SessionId, max_bytes: Option<usize>) {
+        self.send_request(DaemonRequest::CaptureScreen {
+            session_id,
+            max_bytes,
         });
     }
 
@@ -591,6 +604,22 @@ fn dispatch_ok_payload(
                 );
             }
         }
+        PendingRpcKind::CaptureScreen(session_id) => {
+            let bytes = data
+                .get("data_b64")
+                .and_then(|v| v.as_str())
+                .and_then(|s| BASE64.decode(s).ok())
+                .or_else(|| {
+                    data.get("text")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.as_bytes().to_vec())
+                })
+                .unwrap_or_default();
+            push_note(
+                inbound,
+                BridgeNotification::ScreenCaptured { session_id, bytes },
+            );
+        }
         PendingRpcKind::ListSwarms | PendingRpcKind::StartSwarm => {
             if matches!(kind, PendingRpcKind::StartSwarm) {
                 if let Some(swarm) = decode_direct_or_field::<SwarmRun>(&data, "swarm") {
@@ -808,5 +837,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(saw_sessions);
         assert!(saw_pty);
+    }
+
+    #[test]
+    fn capture_screen_records_request_and_decodes_base64_or_text() {
+        let bridge = DaemonBridge::disconnected_mock();
+        let sid = new_id();
+        bridge.capture_screen(sid, Some(65_536));
+        let sent = bridge.take_recorded_requests();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            sent[0],
+            DaemonRequest::CaptureScreen {
+                session_id,
+                max_bytes: Some(65_536)
+            } if session_id == sid
+        ));
+
+        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let mut pending = HashMap::new();
+        pending.insert(1, PendingRpcKind::from_request(&sent[0]));
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 1,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({
+                        "data_b64": BASE64.encode(b"\x1b[32mhello\x1b[0m"),
+                    }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+
+        pending.insert(2, PendingRpcKind::CaptureScreen(sid));
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 2,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({
+                        "text": "plain fallback screen",
+                    }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+
+        let notes: Vec<_> = inbound.lock().drain(..).collect();
+        assert_eq!(notes.len(), 2);
+        assert!(matches!(
+            &notes[0],
+            BridgeNotification::ScreenCaptured { session_id, bytes }
+                if *session_id == sid && bytes == b"\x1b[32mhello\x1b[0m"
+        ));
+        assert!(matches!(
+            &notes[1],
+            BridgeNotification::ScreenCaptured { session_id, bytes }
+                if *session_id == sid && bytes == b"plain fallback screen"
+        ));
     }
 }

@@ -1,13 +1,23 @@
+use std::ops::Range;
+
 use alacritty_terminal::{
     Term,
     event::VoidListener,
     grid::{Dimensions, Scroll},
     index::{Column, Line},
-    term::{Config, cell::Flags},
-    vte::ansi::Processor,
+    term::{
+        Config,
+        cell::{Cell, Flags},
+    },
+    vte::ansi::{Color, NamedColor, Processor},
 };
-use gpui::KeyDownEvent;
+use gpui::{
+    FontStyle, FontWeight, HighlightStyle, KeyDownEvent, StrikethroughStyle, UnderlineStyle, px,
+    rgb,
+};
 use xqcode_proto::{AgentState, Osc7577Resume, OscEvent, OscStreamParser};
+
+use crate::theme::{CursorStyle, TerminalPreferences, TerminalTheme, xterm_256_color};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
@@ -29,6 +39,14 @@ impl Dimensions for TerminalSize {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct StyledTerminalRow {
+    pub text: String,
+    pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub has_cursor: bool,
+    pub cursor_col: usize,
+}
+
 pub struct TerminalPaneState {
     term: Term<VoidListener>,
     processor: Processor,
@@ -38,6 +56,7 @@ pub struct TerminalPaneState {
     osc_status: AgentState,
     osc_cwd: Option<String>,
     osc_resume: Option<Osc7577Resume>,
+    osc_title: Option<String>,
     raw_bytes_fed: usize,
 }
 
@@ -59,6 +78,7 @@ impl TerminalPaneState {
             osc_status: AgentState::Idle,
             osc_cwd: None,
             osc_resume: None,
+            osc_title: None,
             raw_bytes_fed: 0,
         }
     }
@@ -85,6 +105,10 @@ impl TerminalPaneState {
 
     pub fn osc_resume(&self) -> Option<&Osc7577Resume> {
         self.osc_resume.as_ref()
+    }
+
+    pub fn osc_title(&self) -> Option<&str> {
+        self.osc_title.as_deref()
     }
 
     pub fn raw_bytes_fed(&self) -> usize {
@@ -128,6 +152,9 @@ impl TerminalPaneState {
                 OscEvent::ProgramResume(resume) => {
                     self.osc_resume = Some(resume.clone());
                 }
+                OscEvent::TitleChanged(title) => {
+                    self.osc_title = Some(title.clone());
+                }
             }
         }
         self.processor.advance(&mut self.term, bytes);
@@ -166,6 +193,96 @@ impl TerminalPaneState {
         }
 
         lines
+    }
+
+    pub fn visible_styled_rows(
+        &self,
+        theme: &TerminalTheme,
+        prefs: &TerminalPreferences,
+    ) -> Vec<StyledTerminalRow> {
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset();
+        let display_offset_i32 = display_offset as i32;
+        let screen_lines = grid.screen_lines();
+        let columns = grid.columns();
+        let cursor_point = grid.cursor.point;
+        let cursor_row = cursor_point.line.0.max(0) as usize;
+        let cursor_col = cursor_point.column.0.min(columns.saturating_sub(1));
+        let default_style = HighlightStyle::default();
+
+        let mut rows = Vec::with_capacity(screen_lines);
+        let mut row_cells: Vec<(usize, HighlightStyle)> = Vec::with_capacity(columns);
+
+        for row_idx in 0..screen_lines {
+            let line = Line((row_idx as i32) - display_offset_i32);
+            let grid_row = &grid[line];
+            let has_cursor = display_offset == 0 && row_idx == cursor_row;
+
+            row_cells.clear();
+            let mut last_kept: Option<usize> = None;
+
+            for col_idx in 0..columns {
+                let cell = &grid_row[Column(col_idx)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let is_cursor = has_cursor && col_idx == cursor_col;
+                let style = cell_highlight_style(cell, theme, prefs, is_cursor);
+                let is_default_empty_space = cell.c == ' '
+                    && cell.zerowidth().is_none_or(<[char]>::is_empty)
+                    && !is_cursor
+                    && style == default_style;
+                let keep = !is_default_empty_space || (has_cursor && col_idx <= cursor_col);
+                let idx = row_cells.len();
+                if keep {
+                    last_kept = Some(idx);
+                }
+                row_cells.push((col_idx, style));
+            }
+
+            let keep_count = last_kept.map_or(0, |idx| idx + 1);
+            let mut text = String::with_capacity(keep_count.max(1));
+            let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+
+            for &(col_idx, style) in &row_cells[..keep_count] {
+                let start = text.len();
+                let cell = &grid_row[Column(col_idx)];
+                text.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    for &ch in extra {
+                        text.push(ch);
+                    }
+                }
+                let end = text.len();
+
+                if style != default_style && start < end {
+                    if let Some((last_range, last_style)) = highlights.last_mut()
+                        && last_range.end == start
+                        && *last_style == style
+                    {
+                        last_range.end = end;
+                    } else {
+                        highlights.push((start..end, style));
+                    }
+                }
+            }
+
+            if text.is_empty() {
+                text.push(' ');
+            }
+
+            rows.push(StyledTerminalRow {
+                text,
+                highlights,
+                has_cursor,
+                cursor_col: if has_cursor { cursor_col } else { 0 },
+            });
+        }
+
+        rows
     }
 
     pub fn encode_key_event(ev: &KeyDownEvent) -> Option<Vec<u8>> {
@@ -268,11 +385,137 @@ impl TerminalPaneState {
     }
 }
 
+fn resolve_cell_color(
+    color: Color,
+    theme: &TerminalTheme,
+    bold_as_bright: bool,
+    is_fg: bool,
+    is_bold: bool,
+) -> (u32, bool) {
+    let promote = is_fg && is_bold && bold_as_bright;
+    match color {
+        Color::Named(named) => match named {
+            NamedColor::Black => (theme.ansi[if promote { 8 } else { 0 }], false),
+            NamedColor::Red => (theme.ansi[if promote { 9 } else { 1 }], false),
+            NamedColor::Green => (theme.ansi[if promote { 10 } else { 2 }], false),
+            NamedColor::Yellow => (theme.ansi[if promote { 11 } else { 3 }], false),
+            NamedColor::Blue => (theme.ansi[if promote { 12 } else { 4 }], false),
+            NamedColor::Magenta => (theme.ansi[if promote { 13 } else { 5 }], false),
+            NamedColor::Cyan => (theme.ansi[if promote { 14 } else { 6 }], false),
+            NamedColor::White => (theme.ansi[if promote { 15 } else { 7 }], false),
+            NamedColor::BrightBlack => (theme.ansi[8], false),
+            NamedColor::BrightRed => (theme.ansi[9], false),
+            NamedColor::BrightGreen => (theme.ansi[10], false),
+            NamedColor::BrightYellow => (theme.ansi[11], false),
+            NamedColor::BrightBlue => (theme.ansi[12], false),
+            NamedColor::BrightMagenta => (theme.ansi[13], false),
+            NamedColor::BrightCyan => (theme.ansi[14], false),
+            NamedColor::BrightWhite => (theme.ansi[15], false),
+            NamedColor::DimBlack => (theme.ansi[0], true),
+            NamedColor::DimRed => (theme.ansi[1], true),
+            NamedColor::DimGreen => (theme.ansi[2], true),
+            NamedColor::DimYellow => (theme.ansi[3], true),
+            NamedColor::DimBlue => (theme.ansi[4], true),
+            NamedColor::DimMagenta => (theme.ansi[5], true),
+            NamedColor::DimCyan => (theme.ansi[6], true),
+            NamedColor::DimWhite => (theme.ansi[7], true),
+            NamedColor::Foreground | NamedColor::BrightForeground => (theme.fg, false),
+            NamedColor::DimForeground => (theme.fg, true),
+            NamedColor::Background => (theme.bg, false),
+            NamedColor::Cursor => (theme.cursor, false),
+        },
+        Color::Indexed(idx) => {
+            let resolved_idx = if promote && idx < 8 { idx + 8 } else { idx };
+            (xterm_256_color(resolved_idx, theme), false)
+        }
+        Color::Spec(rgb_val) => (
+            (u32::from(rgb_val.r) << 16) | (u32::from(rgb_val.g) << 8) | u32::from(rgb_val.b),
+            false,
+        ),
+    }
+}
+
+fn cell_highlight_style(
+    cell: &Cell,
+    theme: &TerminalTheme,
+    prefs: &TerminalPreferences,
+    is_cursor: bool,
+) -> HighlightStyle {
+    let flags = cell.flags;
+    let is_bold = flags.contains(Flags::BOLD);
+    let is_inverse = flags.contains(Flags::INVERSE);
+    let is_hidden = flags.contains(Flags::HIDDEN);
+
+    let (mut fg_rgb, fg_named_dim) =
+        resolve_cell_color(cell.fg, theme, prefs.bold_as_bright, true, is_bold);
+    let (mut bg_rgb, _) = resolve_cell_color(cell.bg, theme, false, false, false);
+
+    let mut fg_is_default = matches!(cell.fg, Color::Named(NamedColor::Foreground));
+    let mut bg_is_default = matches!(cell.bg, Color::Named(NamedColor::Background));
+
+    if is_inverse {
+        std::mem::swap(&mut fg_rgb, &mut bg_rgb);
+        fg_is_default = false;
+        bg_is_default = false;
+    }
+
+    if is_hidden {
+        fg_rgb = bg_rgb;
+        fg_is_default = false;
+    }
+
+    let mut style = HighlightStyle {
+        color: (!fg_is_default).then(|| rgb(fg_rgb).into()),
+        background_color: (!bg_is_default).then(|| rgb(bg_rgb).into()),
+        font_weight: is_bold.then_some(FontWeight::BOLD),
+        font_style: flags.contains(Flags::ITALIC).then_some(FontStyle::Italic),
+        underline: flags
+            .intersects(Flags::ALL_UNDERLINES)
+            .then(|| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(rgb(fg_rgb).into()),
+                wavy: flags.contains(Flags::UNDERCURL),
+            }),
+        strikethrough: flags
+            .contains(Flags::STRIKEOUT)
+            .then(|| StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(rgb(fg_rgb).into()),
+            }),
+        fade_out: (flags.contains(Flags::DIM) || fg_named_dim).then_some(0.45),
+    };
+
+    if is_cursor {
+        match prefs.cursor_style {
+            CursorStyle::Block => {
+                style.background_color = Some(rgb(theme.cursor).into());
+                style.color = Some(rgb(theme.bg).into());
+            }
+            CursorStyle::Underline => {
+                style.underline = Some(UnderlineStyle {
+                    thickness: px(2.0),
+                    color: Some(rgb(theme.cursor).into()),
+                    wavy: false,
+                });
+            }
+            CursorStyle::Bar => {
+                style.background_color = Some(rgb(theme.cursor).into());
+                style.color = Some(rgb(theme.bg).into());
+                style.fade_out = None;
+            }
+        }
+    }
+
+    style
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Keystroke, Modifiers};
+    use gpui::{Hsla, Keystroke, Modifiers};
     use xqcode_proto::BlockedKind;
+
+    use crate::theme::find_terminal_theme;
 
     fn make_key_event(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> KeyDownEvent {
         KeyDownEvent {
@@ -283,6 +526,35 @@ mod tests {
             },
             is_held: false,
             prefer_character_input: false,
+        }
+    }
+
+    fn assert_valid_highlight_ranges(row: &StyledTerminalRow) {
+        let mut prev_end = 0;
+        for (range, _) in &row.highlights {
+            assert!(range.start < range.end, "empty highlight range: {range:?}");
+            assert!(
+                range.start >= prev_end,
+                "overlapping or unsorted highlight range: prev_end={prev_end}, range={range:?}"
+            );
+            assert!(
+                range.end <= row.text.len(),
+                "highlight range out of bounds: {range:?} for len {}",
+                row.text.len()
+            );
+            assert!(
+                row.text.is_char_boundary(range.start),
+                "range.start {} is not a UTF-8 char boundary in {:?}",
+                range.start,
+                row.text
+            );
+            assert!(
+                row.text.is_char_boundary(range.end),
+                "range.end {} is not a UTF-8 char boundary in {:?}",
+                range.end,
+                row.text
+            );
+            prev_end = range.end;
         }
     }
 
@@ -316,6 +588,157 @@ mod tests {
                 resume_at: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_osc_0_and_osc_2_title_events() {
+        let mut term = TerminalPaneState::new(80, 24);
+        assert_eq!(term.osc_title(), None);
+
+        let ev0 = term.feed_bytes(b"\x1b]0;claude: building desktop\x07");
+        assert_eq!(
+            ev0,
+            vec![OscEvent::TitleChanged(
+                "claude: building desktop".to_string()
+            )]
+        );
+        assert_eq!(term.osc_title(), Some("claude: building desktop"));
+
+        let ev2 = term.feed_bytes(b"\x1b]2;codex: tests green\x1b\\");
+        assert_eq!(
+            ev2,
+            vec![OscEvent::TitleChanged("codex: tests green".to_string())]
+        );
+        assert_eq!(term.osc_title(), Some("codex: tests green"));
+    }
+
+    #[test]
+    fn styled_rows_render_ansi_256_truecolor_bg_inverse_italic_underline_and_cursor() {
+        let mut term = TerminalPaneState::new(80, 6);
+        let theme = find_terminal_theme("tokyo-night");
+        let prefs = TerminalPreferences::default();
+
+        // Line 0: ANSI 16 bold+cyan, 256-color (208), 24-bit TrueColor (12, 200, 99)
+        // Line 1: background blue (\x1b[44m), inverse (\x1b[7m), italic+underline (\x1b[3;4m)
+        // Line 2: multi-byte UTF-8 (Nerd Font / CJK) + cursor at end
+        let payload = concat!(
+            "\x1b[1;36mCYAN\x1b[0m ",
+            "\x1b[38;5;208mORANGE\x1b[0m ",
+            "\x1b[38;2;12;200;99mTRUE\x1b[0m\r\n",
+            "\x1b[44mBG  \x1b[0m",
+            "\x1b[7mINV\x1b[0m",
+            "\x1b[3;4mITUL\x1b[0m\r\n",
+            "\x1b[32m\u{e0b0}日本語\x1b[0m ok",
+        );
+        term.feed_bytes(payload.as_bytes());
+
+        let rows = term.visible_styled_rows(theme, &prefs);
+        assert_eq!(rows.len(), 6);
+        for row in &rows {
+            assert!(!row.text.is_empty());
+            assert_valid_highlight_ranges(row);
+        }
+
+        // Line 0 checks
+        let row0 = &rows[0];
+        let cyan_hl = row0
+            .highlights
+            .iter()
+            .find(|(r, _)| &row0.text[r.clone()] == "CYAN")
+            .expect("ANSI 16 bold+cyan highlight missing");
+        let expected_bright_cyan: Hsla = rgb(theme.ansi[14]).into();
+        assert_eq!(cyan_hl.1.color, Some(expected_bright_cyan));
+        assert_eq!(cyan_hl.1.font_weight, Some(FontWeight::BOLD));
+
+        let orange_hl = row0
+            .highlights
+            .iter()
+            .find(|(r, _)| &row0.text[r.clone()] == "ORANGE")
+            .expect("256-color highlight missing");
+        let expected_orange: Hsla = rgb(0xff8700).into();
+        assert_eq!(orange_hl.1.color, Some(expected_orange));
+
+        let true_hl = row0
+            .highlights
+            .iter()
+            .find(|(r, _)| &row0.text[r.clone()] == "TRUE")
+            .expect("24-bit TrueColor highlight missing");
+        let expected_true: Hsla = rgb(0x0cc863).into();
+        assert_eq!(true_hl.1.color, Some(expected_true));
+
+        // All three foreground colors are distinct
+        assert_ne!(cyan_hl.1.color, orange_hl.1.color);
+        assert_ne!(orange_hl.1.color, true_hl.1.color);
+        assert_ne!(cyan_hl.1.color, true_hl.1.color);
+
+        // Line 1 checks: background color, inverse video, italic+underline
+        let row1 = &rows[1];
+        let bg_hl = row1
+            .highlights
+            .iter()
+            .find(|(r, _)| &row1.text[r.clone()] == "BG  ")
+            .expect("background color highlight missing");
+        let expected_blue: Hsla = rgb(theme.ansi[4]).into();
+        assert_eq!(bg_hl.1.background_color, Some(expected_blue));
+
+        let inv_hl = row1
+            .highlights
+            .iter()
+            .find(|(r, _)| &row1.text[r.clone()] == "INV")
+            .expect("inverse video highlight missing");
+        let expected_inv_fg: Hsla = rgb(theme.bg).into();
+        let expected_inv_bg: Hsla = rgb(theme.fg).into();
+        assert_eq!(inv_hl.1.color, Some(expected_inv_fg));
+        assert_eq!(inv_hl.1.background_color, Some(expected_inv_bg));
+
+        let itul_hl = row1
+            .highlights
+            .iter()
+            .find(|(r, _)| &row1.text[r.clone()] == "ITUL")
+            .expect("italic+underline highlight missing");
+        assert_eq!(itul_hl.1.font_style, Some(FontStyle::Italic));
+        assert!(itul_hl.1.underline.is_some());
+
+        // Line 2 checks: multi-byte UTF-8 and Block cursor
+        let row2 = &rows[2];
+        assert!(row2.has_cursor);
+        let expected_cursor_bg: Hsla = rgb(theme.cursor).into();
+        let expected_cursor_fg: Hsla = rgb(theme.bg).into();
+        let cursor_hl = row2
+            .highlights
+            .last()
+            .expect("cursor cell highlight missing");
+        assert_eq!(cursor_hl.1.background_color, Some(expected_cursor_bg));
+        assert_eq!(cursor_hl.1.color, Some(expected_cursor_fg));
+
+        // Verify Underline and Bar cursor styles too
+        let mut underline_prefs = prefs.clone();
+        underline_prefs.cursor_style = CursorStyle::Underline;
+        let underline_rows = term.visible_styled_rows(theme, &underline_prefs);
+        let ul_cursor = underline_rows[2]
+            .highlights
+            .last()
+            .expect("underline cursor missing");
+        assert_eq!(
+            ul_cursor.1.underline,
+            Some(UnderlineStyle {
+                thickness: px(2.0),
+                color: Some(expected_cursor_bg),
+                wavy: false,
+            })
+        );
+
+        let mut bar_prefs = prefs;
+        bar_prefs.cursor_style = CursorStyle::Bar;
+        let bar_rows = term.visible_styled_rows(theme, &bar_prefs);
+        let bar_cursor = bar_rows[2].highlights.last().expect("bar cursor missing");
+        assert_eq!(bar_cursor.1.background_color, Some(expected_cursor_bg));
+        assert_eq!(bar_cursor.1.color, Some(expected_cursor_fg));
+        assert_eq!(bar_cursor.1.fade_out, None);
+
+        // Empty lines preserve row height with a single space
+        assert_eq!(rows[4].text, " ");
+        assert!(rows[4].highlights.is_empty());
     }
 
     #[test]

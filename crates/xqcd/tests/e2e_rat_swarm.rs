@@ -10,9 +10,9 @@ use tokio::task::JoinHandle;
 use xqcd::{DaemonConfig, DaemonState, run_unix_server};
 use xqcode_core::QuotaConfig;
 use xqcode_proto::{
-    AgentKind, AgentState, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, DaemonEvent,
-    DaemonRequest, DaemonResponse, QuotaPolicy, RpcEnvelope, SessionId, SessionInfo, SessionMode,
-    SwarmPattern, SwarmRun, WireMessage, WorkerState,
+    AgentKind, AgentState, ArtifactKind, ArtifactRef, BlockedKind, ChatMessage, ChatRole,
+    DaemonEvent, DaemonRequest, DaemonResponse, QuotaPolicy, RpcEnvelope, SessionId, SessionInfo,
+    SessionMode, SwarmPattern, SwarmRun, WireMessage, WorkerState,
 };
 
 struct TestDaemon {
@@ -882,5 +882,155 @@ async fn e2e_12_client_concurrent_rat_stress_with_malformed_json() {
     assert!(status["pid"].as_u64().is_some());
     assert!(status["artifact_server_url"].as_str().is_some());
 
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_pty_shell_invoking_agy_and_osc_title_syncs_name_and_status() {
+    let daemon = TestDaemon::start().await;
+    let project_dir = daemon.workspace_path.join("my_project");
+    std::fs::create_dir_all(&project_dir).expect("create my_project workspace dir");
+
+    let mut client = daemon.connect().await;
+    let created = client
+        .call_ok(DaemonRequest::CreateSession {
+            label: None,
+            workspace_path: project_dir.display().to_string(),
+            mode: SessionMode::Terminal,
+            agent: AgentKind::Shell,
+            model: None,
+            command: Some(vec!["/bin/sh".into()]),
+            parent_id: None,
+            die_with_parent: false,
+            quota_policy: QuotaPolicy::WaitAndRetry,
+            cols: Some(100),
+            rows: Some(30),
+        })
+        .await;
+    let session: SessionInfo = serde_json::from_value(created).expect("parse created session");
+    let initial_label = session.label.clone();
+    assert!(
+        initial_label.starts_with("shell-"),
+        "expected default shell-... label, got: {initial_label}"
+    );
+
+    // 1) Typing `agy --help\n` inside the shell PTY should immediately sync agent, label, and Working state.
+    client
+        .call_ok(DaemonRequest::PtyInput {
+            session_id: session.id,
+            data_b64: STANDARD.encode(b"agy --help\n"),
+        })
+        .await;
+
+    let mut after_agy: Option<SessionInfo> = None;
+    for _ in 0..40 {
+        let val = client
+            .call_ok(DaemonRequest::GetSession {
+                session_id: session.id,
+            })
+            .await;
+        let s: SessionInfo = serde_json::from_value(val).expect("parse session");
+        if s.agent == AgentKind::Agy
+            && s.label.contains("agy")
+            && s.label != initial_label
+            && matches!(s.state, AgentState::Working { .. })
+        {
+            after_agy = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_agy = after_agy.expect(
+        "expected invoking `agy --help` in PTY to sync agent=Agy, label containing 'agy', and state=Working",
+    );
+    assert_eq!(after_agy.agent, AgentKind::Agy);
+    assert!(
+        after_agy.label.contains("agy"),
+        "expected label to contain 'agy', got: {}",
+        after_agy.label
+    );
+    assert_ne!(after_agy.label, initial_label);
+    assert!(
+        matches!(after_agy.state, AgentState::Working { .. }),
+        "expected Working state after launching agy, got: {:?}",
+        after_agy.state
+    );
+
+    // 2) Emitting an OSC 0 title with a spinner prefix should strip the spinner and update session.label.
+    let title_cmd = "printf '\\033]0;⠋ agy: fixing auth\\007'\n";
+    client
+        .call_ok(DaemonRequest::PtyInput {
+            session_id: session.id,
+            data_b64: STANDARD.encode(title_cmd.as_bytes()),
+        })
+        .await;
+
+    let mut after_title: Option<SessionInfo> = None;
+    for _ in 0..40 {
+        let val = client
+            .call_ok(DaemonRequest::GetSession {
+                session_id: session.id,
+            })
+            .await;
+        let s: SessionInfo = serde_json::from_value(val).expect("parse session");
+        if s.label == "agy: fixing auth" {
+            after_title = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_title =
+        after_title.expect("expected OSC 0 title to update session.label to 'agy: fixing auth'");
+    assert_eq!(after_title.label, "agy: fixing auth");
+
+    // 3) Emitting a permission prompt in PTY output should transition state to Blocked(Permission).
+    let perm_cmd = "printf 'Allow tool execution? [y/N]\\n'\n";
+    client
+        .call_ok(DaemonRequest::PtyInput {
+            session_id: session.id,
+            data_b64: STANDARD.encode(perm_cmd.as_bytes()),
+        })
+        .await;
+
+    let mut after_perm: Option<SessionInfo> = None;
+    for _ in 0..40 {
+        let val = client
+            .call_ok(DaemonRequest::GetSession {
+                session_id: session.id,
+            })
+            .await;
+        let s: SessionInfo = serde_json::from_value(val).expect("parse session");
+        if matches!(
+            s.state,
+            AgentState::Blocked {
+                kind: BlockedKind::Permission,
+                ..
+            }
+        ) {
+            after_perm = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_perm = after_perm.expect(
+        "expected permission prompt output to transition session.state to Blocked(Permission)",
+    );
+    assert!(
+        matches!(
+            after_perm.state,
+            AgentState::Blocked {
+                kind: BlockedKind::Permission,
+                ..
+            }
+        ),
+        "expected Blocked(Permission), got: {:?}",
+        after_perm.state
+    );
+
+    client
+        .call_ok(DaemonRequest::KillSession {
+            session_id: session.id,
+        })
+        .await;
     daemon.shutdown().await;
 }

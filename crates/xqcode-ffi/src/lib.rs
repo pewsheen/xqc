@@ -237,6 +237,11 @@ fn osc_event_to_mobile_update(event: OscEvent) -> MobileOscUpdate {
             badge: "cwd".to_string(),
             detail: cwd,
         },
+        OscEvent::TitleChanged(title) => MobileOscUpdate {
+            kind: "title".to_string(),
+            badge: "title".to_string(),
+            detail: title,
+        },
     }
 }
 
