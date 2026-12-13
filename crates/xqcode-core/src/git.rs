@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 use xqcode_proto::{GitDiffResult, GitFileChange, GitStatusSnapshot};
 
@@ -98,10 +98,10 @@ pub async fn inspect_git_status(dir: &Path) -> GitStatusSnapshot {
                 if !path.is_empty() {
                     entries.push((path, "U".to_string(), false));
                 }
-            } else if let Some(rest) = text.strip_prefix("? ") {
-                if !rest.is_empty() {
-                    entries.push((rest.to_string(), "?".to_string(), false));
-                }
+            } else if let Some(rest) = text.strip_prefix("? ")
+                && !rest.is_empty()
+            {
+                entries.push((rest.to_string(), "?".to_string(), false));
             }
         }
     }
@@ -201,11 +201,30 @@ async fn collect_numstat(root: &Path, staged: bool) -> HashMap<String, (u32, u32
     map
 }
 
+fn is_safe_repo_rel_path(fp: &str) -> bool {
+    if fp.is_empty() || fp.contains('\0') {
+        return false;
+    }
+    let path = Path::new(fp);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+        }
+    }
+    has_normal
+}
+
 fn count_untracked_lines(path: &Path) -> u32 {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
-    if !meta.is_file() || meta.len() > 256 * 1024 {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 256 * 1024 {
         return 0;
     }
     let Ok(bytes) = std::fs::read(path) else {
@@ -225,6 +244,12 @@ pub async fn get_git_diff(dir: &Path, file_path: Option<&str>, staged: bool) -> 
         diff,
         truncated: false,
     };
+
+    if let Some(fp) = file_path
+        && !is_safe_repo_rel_path(fp)
+    {
+        return empty(String::new());
+    }
 
     if !dir.exists() {
         return empty(String::new());
@@ -258,7 +283,17 @@ pub async fn get_git_diff(dir: &Path, file_path: Option<&str>, staged: bool) -> 
         && let Some(fp) = file_path
     {
         let full = root.join(fp);
-        if full.is_file() {
+        let is_regular_non_symlink = std::fs::symlink_metadata(&full)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .unwrap_or(false);
+        let inside_repo = is_regular_non_symlink
+            && match (std::fs::canonicalize(&root), std::fs::canonicalize(&full)) {
+                (Ok(canonical_root), Ok(canonical_full)) => {
+                    canonical_full.starts_with(&canonical_root)
+                }
+                _ => false,
+            };
+        if inside_repo {
             // `git diff --no-index` returns exit code 1 when files differ, which is expected.
             if let Some(out) = run_git(
                 &root,
@@ -351,5 +386,70 @@ mod tests {
         let snap = inspect_git_status(tmp.path()).await;
         assert!(!snap.is_git_repo);
         assert!(snap.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_and_symlink_escape_in_git_diff() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        git_sync(root, &["init", "-b", "main"]);
+        git_sync(root, &["config", "user.email", "test@xqcode.dev"]);
+        git_sync(root, &["config", "user.name", "xQcode Test"]);
+        git_sync(root, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(root.join("hello.txt"), "hello\n").unwrap();
+        git_sync(root, &["add", "hello.txt"]);
+        git_sync(root, &["commit", "-m", "init"]);
+
+        let outside = TempDir::new().unwrap();
+        let secret_file = outside.path().join("secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_DATA\n").unwrap();
+
+        // Direct traversal & absolute path attempts must return empty diff.
+        for bad in [
+            "../../../etc/passwd",
+            "/etc/passwd",
+            "",
+            "hello.txt\0evil",
+            "sub/../../secret.txt",
+        ] {
+            let res = get_git_diff(root, Some(bad), false).await;
+            assert!(
+                res.diff.is_empty(),
+                "expected empty diff for `{bad:?}`, got: {}",
+                res.diff
+            );
+        }
+
+        // Relative path to external secret via parent traversal must return empty diff.
+        let rel_escape = format!(
+            "../{}/secret.txt",
+            outside.path().file_name().unwrap().to_string_lossy()
+        );
+        let escape_res = get_git_diff(root, Some(&rel_escape), false).await;
+        assert!(escape_res.diff.is_empty());
+
+        #[cfg(unix)]
+        {
+            // Untracked symlink pointing outside the repo must return empty diff.
+            let link_path = root.join("leak.txt");
+            std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+            let sym_res = get_git_diff(root, Some("leak.txt"), false).await;
+            assert!(
+                sym_res.diff.is_empty(),
+                "expected empty diff for external symlink, got: {}",
+                sym_res.diff
+            );
+
+            // File accessed through a symlinked directory pointing outside must return empty diff.
+            let dir_link = root.join("linked_dir");
+            std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
+            let dir_sym_res = get_git_diff(root, Some("linked_dir/secret.txt"), false).await;
+            assert!(
+                dir_sym_res.diff.is_empty(),
+                "expected empty diff through symlinked dir, got: {}",
+                dir_sym_res.diff
+            );
+        }
     }
 }

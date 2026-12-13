@@ -17,10 +17,10 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-xqcode-proto = { path = "crates/xqcode-proto" }
-xqcode-core = { path = "crates/xqcode-core" }
-xqcode-adapters = { path = "crates/xqcode-adapters" }
-xqcode-plugins = { path = "crates/xqcode-plugins" }
+xqcode-proto = { path = "crates/xqcode-proto", version = "0.1.0" }
+xqcode-core = { path = "crates/xqcode-core", version = "0.1.0" }
+xqcode-adapters = { path = "crates/xqcode-adapters", version = "0.1.0" }
+xqcode-plugins = { path = "crates/xqcode-plugins", version = "0.1.0" }
 
 anyhow = "1.0.105"
 async-trait = "0.1"

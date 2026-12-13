@@ -5,9 +5,10 @@ use uuid::Uuid;
 
 pub type SwarmId = Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "pattern", rename_all = "snake_case")]
 pub enum SwarmPattern {
+    #[default]
     ParallelFanOut,
     TournamentBestOfN { versions: usize },
     AdversarialRatFuzz { seeds: usize },

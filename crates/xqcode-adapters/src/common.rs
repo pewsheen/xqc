@@ -355,14 +355,60 @@ pub(crate) fn spawn_adapter_process(
     })
 }
 
+/// Maximum bytes read for a single line from an adapter child process (4 MiB).
+pub(crate) const MAX_ADAPTER_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) async fn read_line_lossy<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
+    read_line_lossy_bounded(reader, buf, MAX_ADAPTER_LINE_BYTES).await
+}
+
+pub(crate) async fn read_line_lossy_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
     buf.clear();
-    let n = reader.read_until(b'\n', buf).await?;
-    if n == 0 {
-        return Ok(None);
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let line_part = &avail[..pos];
+            if buf.len().saturating_add(line_part.len()) > max_bytes {
+                reader.consume(pos + 1);
+                buf.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "adapter output line exceeded maximum allowed size of {max_bytes} bytes"
+                    ),
+                ));
+            }
+            buf.extend_from_slice(line_part);
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let avail_len = avail.len();
+            if buf.len().saturating_add(avail_len) > max_bytes {
+                reader.consume(avail_len);
+                buf.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "adapter output line exceeded maximum allowed size of {max_bytes} bytes"
+                    ),
+                ));
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(avail_len);
+        }
     }
     while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
         buf.pop();
@@ -469,5 +515,39 @@ mod tests {
 
         let expected = crate::discovery::resolve_enriched_path();
         assert_eq!(out, expected.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn read_line_lossy_caps_oversized_lines_without_unbounded_growth() {
+        let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(b"hello\r\nworld".to_vec()));
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_lossy_bounded(&mut cursor, &mut buf, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            read_line_lossy_bounded(&mut cursor, &mut buf, 16)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("world")
+        );
+        assert_eq!(
+            read_line_lossy_bounded(&mut cursor, &mut buf, 16)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let oversized = vec![b'x'; MAX_ADAPTER_LINE_BYTES + 64];
+        let mut big_reader = tokio::io::BufReader::new(std::io::Cursor::new(oversized));
+        let err = read_line_lossy(&mut big_reader, &mut buf)
+            .await
+            .expect_err("expected oversized line to return InvalidData error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(buf.len() <= MAX_ADAPTER_LINE_BYTES);
     }
 }

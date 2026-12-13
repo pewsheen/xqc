@@ -3,6 +3,7 @@ pub mod daemon_bridge;
 pub mod state;
 pub mod terminal;
 pub mod theme;
+pub mod tray;
 pub mod views;
 
 pub use app::XqcodeApp;

@@ -1,6 +1,6 @@
 use crate::daemon_bridge::BridgeNotification;
 use crate::terminal::TerminalPaneState;
-use crate::theme::TerminalPreferences;
+use crate::theme::{AppPreferences, GeneralPreferences, TerminalPreferences};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use xqcode_core::{HubSyncReport, SkillEntry, discover_skills, sync_workspace_hub
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, BlockedKind, ChatMessage, ChatRole,
     DaemonEvent, GitDiffResult, GitStatusSnapshot, OscEvent, ProviderStatus, RemoteHostConfig,
-    RemoteTransport, SessionId, SessionInfo, SessionMode, SwarmRun, new_id,
+    RemoteTransport, SessionId, SessionInfo, SessionMode, SessionRole, SwarmRun, new_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +88,195 @@ pub fn save_recent_projects_to(path: &Path, projects: &[ProjectEntry]) -> std::i
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterView {
+    NewAgent,
+    Session,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Terminal,
+}
+
+impl SettingsTab {
+    pub fn all() -> &'static [Self] {
+        &[Self::General, Self::Terminal]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Terminal => "Terminal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl EffortLevel {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Low,
+            Self::Medium,
+            Self::High,
+            Self::XHigh,
+            Self::Max,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "Extra High",
+            Self::Max => "Max",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    pub provider: AgentKind,
+    pub supports_effort: bool,
+}
+
+pub fn default_model_catalog() -> Vec<ModelOption> {
+    vec![
+        ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            provider: AgentKind::Agy,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "gemini-4-carbon".into(),
+            label: "Gemini 4 Carbon".into(),
+            provider: AgentKind::Agy,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "gemini-4-hydrogen".into(),
+            label: "Gemini 4 Hydrogen".into(),
+            provider: AgentKind::Agy,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "gemini-pro-orchestrator-neon".into(),
+            label: "Orchestrator (Neon)".into(),
+            provider: AgentKind::Agy,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "claude-opus-5-5".into(),
+            label: "Claude Opus 5.5".into(),
+            provider: AgentKind::Agy,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "claude-sonnet-5-5".into(),
+            label: "Claude Sonnet 5.5".into(),
+            provider: AgentKind::Agy,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "claude-opus-5-5".into(),
+            label: "Claude Opus 5.5".into(),
+            provider: AgentKind::Claude,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "claude-sonnet-5-5".into(),
+            label: "Claude Sonnet 5.5".into(),
+            provider: AgentKind::Claude,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "claude-opus-4-6".into(),
+            label: "Claude Opus 4.6".into(),
+            provider: AgentKind::Claude,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "claude-sonnet-4-6".into(),
+            label: "Claude Sonnet 4.6".into(),
+            provider: AgentKind::Claude,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "gpt-6.3".into(),
+            label: "GPT-6.3".into(),
+            provider: AgentKind::Codex,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "gpt-5.4".into(),
+            label: "GPT-5.4".into(),
+            provider: AgentKind::Codex,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "gpt-5.3-codex".into(),
+            label: "GPT-5.3-Codex".into(),
+            provider: AgentKind::Codex,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "o3".into(),
+            label: "o3".into(),
+            provider: AgentKind::Codex,
+            supports_effort: true,
+        },
+        ModelOption {
+            id: "default".into(),
+            label: "Pi Default".into(),
+            provider: AgentKind::Pi,
+            supports_effort: false,
+        },
+        ModelOption {
+            id: "default".into(),
+            label: "OpenCode Default".into(),
+            provider: AgentKind::OpenCode,
+            supports_effort: false,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    Thread(SessionId),
+    Project(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarContextMenu {
+    pub x: f32,
+    pub y: f32,
+    pub target: ContextMenuTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
     Changes, // Real git status + unified diff viewer
     Swarm,   // Real multi-agent git-worktree swarms
@@ -137,6 +326,8 @@ pub struct WorkspaceState {
     pub selected_session_id: Option<SessionId>,
     pub selected_provider: AgentKind,
     pub new_session_mode: SessionMode,
+    pub launch_as_orchestrator: bool,
+    pub collapsed_parents: HashSet<SessionId>,
     pub messages: HashMap<SessionId, Vec<ChatMessage>>,
     pub streaming_thought: HashMap<SessionId, String>,
     pub streaming_reply: HashMap<SessionId, String>,
@@ -145,6 +336,16 @@ pub struct WorkspaceState {
     pub composer_drafts: HashMap<SessionId, String>,
     pub hydrated_terminals: HashSet<SessionId>,
     pub terminal_prefs: TerminalPreferences,
+    pub general_prefs: GeneralPreferences,
+    pub center_view: CenterView,
+    pub settings_tab: SettingsTab,
+    pub models: Vec<ModelOption>,
+    pub selected_model_id: String,
+    pub selected_effort: EffortLevel,
+    pub model_menu_open: bool,
+    pub project_menu_open: bool,
+    pub new_agent_project: Option<String>,
+    pub context_menu: Option<SidebarContextMenu>,
     pub swarms: Vec<SwarmRun>,
     pub artifacts: Vec<ArtifactRef>,
     pub selected_artifact_id: Option<Uuid>,
@@ -174,7 +375,9 @@ impl WorkspaceState {
     pub fn new(workspace_path: impl Into<String>) -> Self {
         let recent = load_recent_projects();
         let mut state = Self::new_with_projects(workspace_path, recent, true);
-        state.terminal_prefs = TerminalPreferences::load_or_default();
+        let prefs = AppPreferences::load_or_default();
+        state.terminal_prefs = prefs.terminal;
+        state.general_prefs = prefs.general;
         state
     }
 
@@ -194,6 +397,7 @@ impl WorkspaceState {
         }
 
         let skills = discover_skills(&resolved_workspace);
+        let initial_new_agent_project = Some(resolved_workspace.clone());
 
         Self {
             workspace_path: resolved_workspace,
@@ -205,6 +409,8 @@ impl WorkspaceState {
             selected_session_id: None,
             selected_provider: AgentKind::Agy,
             new_session_mode: SessionMode::Gui,
+            launch_as_orchestrator: false,
+            collapsed_parents: HashSet::new(),
             messages: HashMap::new(),
             streaming_thought: HashMap::new(),
             streaming_reply: HashMap::new(),
@@ -213,6 +419,16 @@ impl WorkspaceState {
             composer_drafts: HashMap::new(),
             hydrated_terminals: HashSet::new(),
             terminal_prefs: TerminalPreferences::default(),
+            general_prefs: GeneralPreferences::default(),
+            center_view: CenterView::NewAgent,
+            settings_tab: SettingsTab::General,
+            models: default_model_catalog(),
+            selected_model_id: "gemini-4-neon".to_string(),
+            selected_effort: EffortLevel::High,
+            model_menu_open: false,
+            project_menu_open: false,
+            new_agent_project: initial_new_agent_project,
+            context_menu: None,
             swarms: Vec::new(),
             artifacts: Vec::new(),
             selected_artifact_id: None,
@@ -290,6 +506,16 @@ impl WorkspaceState {
             self.skills = discover_skills(&self.workspace_path);
         }
 
+        if self
+            .new_agent_project
+            .as_deref()
+            .map(normalize_project_path)
+            .as_deref()
+            == Some(normalized.as_str())
+        {
+            self.new_agent_project = self.projects.first().map(|p| p.path.clone());
+        }
+
         self.maybe_persist_projects();
     }
 
@@ -313,6 +539,51 @@ impl WorkspaceState {
             .collect()
     }
 
+    /// Root-level sessions under a project (including Orchestrator roots, Standard threads,
+    /// and sibling Meeting rooms whose `parent_id` is `None`, plus any orphaned children whose
+    /// parent is no longer in `self.sessions`).
+    pub fn root_sessions_for_project(&self, path: &str) -> Vec<&SessionInfo> {
+        let normalized = normalize_project_path(path);
+        let existing_ids: HashSet<SessionId> = self.sessions.iter().map(|s| s.id).collect();
+        self.sessions
+            .iter()
+            .filter(|s| normalize_project_path(&s.workspace_path) == normalized)
+            .filter(|s| s.parent_id.is_none_or(|pid| !existing_ids.contains(&pid)))
+            .collect()
+    }
+
+    /// Child worker sessions belonging directly to `parent_id`, ordered by creation time.
+    pub fn child_sessions_of(&self, parent_id: SessionId) -> Vec<&SessionInfo> {
+        let mut children: Vec<&SessionInfo> = self
+            .sessions
+            .iter()
+            .filter(|s| s.parent_id == Some(parent_id))
+            .collect();
+        children.sort_by_key(|s| s.created_at);
+        children
+    }
+
+    pub fn meetings_for_orchestrator(&self, orchestrator_id: SessionId) -> Vec<&SessionInfo> {
+        self.sessions
+            .iter()
+            .filter(|s| s.meeting_orchestrator_id == Some(orchestrator_id))
+            .collect()
+    }
+
+    pub fn session_by_id(&self, id: SessionId) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    pub fn toggle_parent_collapsed(&mut self, parent_id: SessionId) {
+        if !self.collapsed_parents.remove(&parent_id) {
+            self.collapsed_parents.insert(parent_id);
+        }
+    }
+
+    pub fn is_parent_collapsed(&self, parent_id: SessionId) -> bool {
+        self.collapsed_parents.contains(&parent_id)
+    }
+
     fn ensure_project_registered(&mut self, path: &str) {
         let normalized = normalize_project_path(path);
         if !is_usable_workspace_path(&normalized) {
@@ -331,6 +602,140 @@ impl WorkspaceState {
     fn maybe_persist_projects(&self) {
         if self.persist_projects {
             let _ = save_recent_projects(&self.projects);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Center View, Settings, Model Catalog & Context Menu
+    // -------------------------------------------------------------------------
+
+    pub fn open_new_agent(&mut self, project: Option<String>, mode: SessionMode) {
+        self.save_current_composer_draft();
+        self.selected_session_id = None;
+        self.new_session_mode = mode;
+        self.new_agent_project = project
+            .map(|p| normalize_project_path(&p))
+            .filter(|p| is_usable_workspace_path(p));
+        if let Some(ref p) = self.new_agent_project {
+            self.add_or_select_project(p.clone());
+        }
+        self.center_view = CenterView::NewAgent;
+        self.status_banner = None;
+        self.close_popovers();
+    }
+
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.center_view = CenterView::Settings;
+        self.close_popovers();
+    }
+
+    pub fn close_settings(&mut self) {
+        if self.center_view == CenterView::Settings {
+            self.center_view = if self.selected_session_id.is_some() {
+                CenterView::Session
+            } else {
+                CenterView::NewAgent
+            };
+        }
+        self.close_popovers();
+    }
+
+    pub fn selected_model_option(&self) -> Option<&ModelOption> {
+        self.models
+            .iter()
+            .find(|m| m.provider == self.selected_provider && m.id == self.selected_model_id)
+            .or_else(|| self.models.iter().find(|m| m.provider == self.selected_provider))
+    }
+
+    pub fn models_for_provider(&self, provider: AgentKind) -> Vec<&ModelOption> {
+        self.models
+            .iter()
+            .filter(|m| m.provider == provider)
+            .collect()
+    }
+
+    pub fn resolve_model_arg(&self) -> Option<String> {
+        let model = self.selected_model_option()?;
+        if model.id.is_empty() || model.id == "default" {
+            return None;
+        }
+        if model.provider == AgentKind::Agy && model.supports_effort {
+            let slug = self.selected_effort.slug();
+            return match self.selected_effort {
+                EffortLevel::Low
+                | EffortLevel::Medium
+                | EffortLevel::High
+                | EffortLevel::XHigh => Some(format!("{}-{slug}", model.id)),
+                EffortLevel::Max => Some(format!("{}::{slug}", model.id)),
+            };
+        }
+        Some(model.id.clone())
+    }
+
+    pub fn select_model(&mut self, provider: AgentKind, model_id: String) {
+        self.selected_provider = provider;
+        self.selected_model_id = model_id;
+        self.provider_user_selected = true;
+        self.model_menu_open = false;
+    }
+
+    pub fn set_effort(&mut self, effort: EffortLevel) {
+        self.selected_effort = effort;
+    }
+
+    pub fn set_new_agent_project(&mut self, project: Option<String>) {
+        self.new_agent_project = project
+            .map(|p| normalize_project_path(&p))
+            .filter(|p| is_usable_workspace_path(p));
+        if let Some(ref p) = self.new_agent_project {
+            self.add_or_select_project(p.clone());
+        }
+        self.project_menu_open = false;
+    }
+
+    pub fn resolved_new_agent_workspace(&self) -> String {
+        self.new_agent_project
+            .clone()
+            .unwrap_or_else(default_home_workspace)
+    }
+
+    pub fn open_context_menu(&mut self, x: f32, y: f32, target: ContextMenuTarget) {
+        self.model_menu_open = false;
+        self.project_menu_open = false;
+        self.context_menu = Some(SidebarContextMenu { x, y, target });
+    }
+
+    pub fn close_popovers(&mut self) {
+        self.model_menu_open = false;
+        self.project_menu_open = false;
+        self.context_menu = None;
+    }
+
+    pub fn toggle_mega_mode(&mut self) -> bool {
+        self.general_prefs.mega_mode = !self.general_prefs.mega_mode;
+        self.save_preferences();
+        self.general_prefs.mega_mode
+    }
+
+    pub fn save_preferences(&self) {
+        if self.persist_projects {
+            AppPreferences::new(self.terminal_prefs.clone(), self.general_prefs.clone()).save();
+        }
+    }
+
+    fn sync_model_for_provider(&mut self) {
+        let already_matches = self
+            .models
+            .iter()
+            .any(|m| m.provider == self.selected_provider && m.id == self.selected_model_id);
+        if !already_matches
+            && let Some(first) = self
+                .models
+                .iter()
+                .find(|m| m.provider == self.selected_provider)
+        {
+            self.selected_model_id = first.id.clone();
         }
     }
 
@@ -589,6 +994,8 @@ impl WorkspaceState {
             self.status_banner = None;
         }
         self.selected_session_id = Some(id);
+        self.center_view = CenterView::Session;
+        self.close_popovers();
         self.ensure_terminal_for_session(id);
     }
 
@@ -619,6 +1026,9 @@ impl WorkspaceState {
             let next_id = self.visible_sessions().first().map(|s| s.id);
             self.selected_session_id = next_id;
             self.restore_composer_draft(next_id);
+            if next_id.is_none() && self.center_view == CenterView::Session {
+                self.center_view = CenterView::NewAgent;
+            }
         }
     }
 
@@ -649,7 +1059,9 @@ impl WorkspaceState {
                         priority_changed = true;
                     }
                     OscEvent::CwdChanged(cwd) => {
-                        session.cwd = Some(cwd);
+                        if !cwd.is_empty() && Path::new(&cwd).is_dir() {
+                            session.cwd = Some(cwd);
+                        }
                     }
                     OscEvent::ProgramResume(resume) => {
                         session.resume_command = Some(resume.command);
@@ -680,11 +1092,13 @@ impl WorkspaceState {
             .unwrap_or(0);
         self.selected_provider = list[(idx + 1) % list.len()];
         self.provider_user_selected = true;
+        self.sync_model_for_provider();
     }
 
     pub fn set_provider(&mut self, agent: AgentKind) {
         self.selected_provider = agent;
         self.provider_user_selected = true;
+        self.sync_model_for_provider();
     }
 
     pub fn set_transport(&mut self, transport: RemoteTransport) {
@@ -695,6 +1109,8 @@ impl WorkspaceState {
         self.restore_composer_draft(next_id);
         if let Some(id) = next_id {
             self.ensure_terminal_for_session(id);
+        } else if self.center_view == CenterView::Session {
+            self.center_view = CenterView::NewAgent;
         }
         self.status_banner = None;
     }
@@ -709,6 +1125,7 @@ impl WorkspaceState {
         }
         if let Some(best) = pick_preferred_installed_provider(&self.providers) {
             self.selected_provider = best;
+            self.sync_model_for_provider();
         }
     }
 
@@ -789,6 +1206,18 @@ impl WorkspaceState {
                 shortcut: "KILL",
             },
             CommandAction {
+                id: "open_settings",
+                title: "Settings",
+                subtitle: "Open General & Terminal settings (Mega Mode, themes, fonts)",
+                shortcut: "⌘,",
+            },
+            CommandAction {
+                id: "toggle_mega_mode",
+                title: "Toggle Mega Mode",
+                subtitle: "Enable or disable aggressive parallel agent swarming by default",
+                shortcut: "MEGA",
+            },
+            CommandAction {
                 id: "tab_prefs",
                 title: "Open Terminal Preferences & Themes",
                 subtitle: "Customize terminal color scheme, font size, cursor style, and rendering",
@@ -837,6 +1266,8 @@ impl WorkspaceState {
     }
 
     pub fn select_artifact(&mut self, id: Uuid) {
+        const MAX_ARTIFACT_PREVIEW_BYTES: u64 = 64 * 1024;
+
         self.selected_artifact_id = Some(id);
         let Some(artifact) = self.artifacts.iter().find(|a| a.id == id) else {
             self.artifact_preview_text = None;
@@ -845,9 +1276,9 @@ impl WorkspaceState {
         if matches!(
             artifact.kind,
             ArtifactKind::Markdown | ArtifactKind::Diff | ArtifactKind::ReplaySeed
-        ) && let Ok(content) = std::fs::read_to_string(&artifact.path)
+        ) && let Some(truncated) =
+            read_bounded_preview_text(Path::new(&artifact.path), MAX_ARTIFACT_PREVIEW_BYTES, 2400)
         {
-            let truncated: String = content.chars().take(2400).collect();
             self.artifact_preview_text = Some(truncated);
             return;
         }
@@ -923,6 +1354,9 @@ impl WorkspaceState {
                     let next_id = visible_ids.first().copied();
                     self.selected_session_id = next_id;
                     self.restore_composer_draft(next_id);
+                    if next_id.is_none() && self.center_view == CenterView::Session {
+                        self.center_view = CenterView::NewAgent;
+                    }
                 }
             }
             BridgeNotification::SessionLoaded(session) => {
@@ -1058,11 +1492,21 @@ impl WorkspaceState {
             DaemonEvent::SessionCreated { session } => {
                 let id = session.id;
                 let mode = session.mode;
+                let role = session.role;
+                let parent_id = session.parent_id;
+                let meeting_orch = session.meeting_orchestrator_id;
                 self.upsert_session(session);
                 if mode == SessionMode::Gui {
                     self.messages.entry(id).or_default();
                 }
-                if self.selected_session_id.is_none()
+                // Auto-open an Emergency Meeting room when spawned from the currently viewed orchestrator.
+                if role == SessionRole::Meeting
+                    && meeting_orch.is_some()
+                    && self.selected_session_id == meeting_orch
+                {
+                    self.select_session(id);
+                } else if self.selected_session_id.is_none()
+                    && parent_id.is_none()
                     && self.visible_sessions().iter().any(|s| s.id == id)
                 {
                     self.select_session(id);
@@ -1294,6 +1738,19 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+fn read_bounded_preview_text(path: &Path, max_bytes: u64, max_chars: usize) -> Option<String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let content = String::from_utf8_lossy(&buf);
+    Some(content.chars().take(max_chars).collect())
+}
+
 fn upsert_swarm(swarms: &mut Vec<SwarmRun>, swarm: SwarmRun) {
     if let Some(existing) = swarms.iter_mut().find(|s| s.id == swarm.id) {
         *existing = swarm;
@@ -1326,6 +1783,9 @@ mod tests {
             parent_id: None,
             children: Vec::new(),
             die_with_parent: false,
+            role: SessionRole::Standard,
+            task_summary: None,
+            meeting_orchestrator_id: None,
             worktree_branch: None,
             quota_policy: QuotaPolicy::default(),
             telemetry: UsageTelemetry::default(),
@@ -1673,5 +2133,252 @@ mod tests {
         let lines = state.terminals.get(&live_id).unwrap().visible_lines();
         assert!(lines.iter().any(|l| l.contains("hello captured pty")));
         assert_eq!(state.selected_session().unwrap().label, "codex: live-repo");
+    }
+
+    #[test]
+    fn osc_cwd_changed_only_accepts_existing_directories() {
+        let dir = std::env::temp_dir().join(format!("xqcode-osc-cwd-test-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let regular_file = dir.join("not_a_dir.txt");
+        std::fs::write(&regular_file, "hi").unwrap();
+
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let sess = make_session("term", "/tmp/xqc", SessionMode::Terminal, AgentState::Idle);
+        let sid = sess.id;
+        state.upsert_session(sess);
+
+        // Non-existent path via OSC 7 must be ignored.
+        let bogus_osc = b"\x1b]7;file://localhost/nonexistent/xqcode-bogus-dir-999\x07";
+        state.feed_terminal_bytes(sid, bogus_osc);
+        assert_eq!(
+            state.sessions[0].cwd.as_deref(),
+            Some("/tmp/xqc"),
+            "non-existent OSC 7 cwd must be rejected"
+        );
+
+        // Regular file via OSC 7 must be ignored.
+        let file_osc = format!("\x1b]7;file://localhost{}\x07", regular_file.display());
+        state.feed_terminal_bytes(sid, file_osc.as_bytes());
+        assert_eq!(
+            state.sessions[0].cwd.as_deref(),
+            Some("/tmp/xqc"),
+            "regular file OSC 7 cwd must be rejected"
+        );
+
+        // Existing directory via OSC 7 is accepted.
+        let dir_osc = format!("\x1b]7;file://localhost{}\x07", dir.display());
+        state.feed_terminal_bytes(sid, dir_osc.as_bytes());
+        assert_eq!(
+            state.sessions[0].cwd.as_deref(),
+            Some(dir.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_artifact_caps_preview_reads() {
+        let dir = std::env::temp_dir().join(format!("xqcode-artifact-cap-test-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let large_md = dir.join("large.md");
+        // Write 128 KiB (> 64 KiB cap).
+        let payload = "A".repeat(128 * 1024);
+        std::fs::write(&large_md, &payload).unwrap();
+
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let art_id = new_id();
+        state.artifacts.push(ArtifactRef {
+            id: art_id,
+            session_id: None,
+            kind: ArtifactKind::Markdown,
+            title: "Large Report".into(),
+            path: large_md.to_string_lossy().into_owned(),
+            preview_url: None,
+            created_at: Utc::now(),
+        });
+
+        state.select_artifact(art_id);
+        let preview = state
+            .artifact_preview_text
+            .as_deref()
+            .expect("expected bounded preview");
+        assert_eq!(preview.len(), 2400);
+        assert!(preview.chars().all(|c| c == 'A'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn general_prefs_default_mega_mode_is_true_and_toggles() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        assert!(state.general_prefs.mega_mode);
+        assert!(!state.toggle_mega_mode());
+        assert!(!state.general_prefs.mega_mode);
+        assert!(state.toggle_mega_mode());
+        assert!(state.general_prefs.mega_mode);
+    }
+
+    #[test]
+    fn model_catalog_and_resolve_model_arg_handle_providers_and_effort() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        assert_eq!(state.selected_provider, AgentKind::Agy);
+        assert_eq!(state.selected_model_id, "gemini-4-neon");
+        assert_eq!(state.selected_effort, EffortLevel::High);
+        assert_eq!(
+            state.selected_model_option().map(|m| m.label.as_str()),
+            Some("Gemini 4 Neon")
+        );
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
+        state.set_effort(EffortLevel::Low);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-4-neon-low")
+        );
+
+        state.set_effort(EffortLevel::Medium);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-4-neon-medium")
+        );
+
+        state.set_effort(EffortLevel::XHigh);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+
+        state.set_effort(EffortLevel::Max);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-4-neon::max")
+        );
+
+        // Selecting a model updates provider, model id, and closes the menu.
+        state.model_menu_open = true;
+        state.select_model(AgentKind::Claude, "claude-opus-5-5".into());
+        assert!(!state.model_menu_open);
+        assert_eq!(state.selected_provider, AgentKind::Claude);
+        assert_eq!(state.resolve_model_arg().as_deref(), Some("claude-opus-5-5"));
+
+        state.select_model(AgentKind::Codex, "gpt-6.3".into());
+        assert_eq!(state.resolve_model_arg().as_deref(), Some("gpt-6.3"));
+
+        // Pi & OpenCode default models return None (no explicit --model default flag).
+        state.select_model(AgentKind::Pi, "default".into());
+        assert_eq!(state.resolve_model_arg(), None);
+        state.select_model(AgentKind::OpenCode, "default".into());
+        assert_eq!(state.resolve_model_arg(), None);
+
+        // Shell has no model catalog entry.
+        state.set_provider(AgentKind::Shell);
+        assert_eq!(state.selected_model_option(), None);
+        assert_eq!(state.resolve_model_arg(), None);
+
+        assert_eq!(EffortLevel::all().len(), 5);
+        assert_eq!(EffortLevel::XHigh.slug(), "xhigh");
+        assert_eq!(EffortLevel::Max.label(), "Max");
+    }
+
+    #[test]
+    fn center_view_transitions_between_new_agent_session_and_settings() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        assert_eq!(state.center_view, CenterView::NewAgent);
+        assert_eq!(state.settings_tab, SettingsTab::General);
+        assert_eq!(state.new_agent_project.as_deref(), Some("/tmp/xqc"));
+
+        // Opening and closing settings without a session returns to NewAgent.
+        state.open_settings(SettingsTab::Terminal);
+        assert_eq!(state.center_view, CenterView::Settings);
+        assert_eq!(state.settings_tab, SettingsTab::Terminal);
+        state.close_settings();
+        assert_eq!(state.center_view, CenterView::NewAgent);
+
+        // Selecting a session switches to CenterView::Session.
+        let s1 = make_session("s1", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let s1_id = s1.id;
+        state.upsert_session(s1);
+        state.select_session(s1_id);
+        assert_eq!(state.center_view, CenterView::Session);
+        assert_eq!(state.selected_session_id, Some(s1_id));
+
+        // Closing settings with an active session returns to CenterView::Session.
+        state.open_settings(SettingsTab::General);
+        assert_eq!(state.center_view, CenterView::Settings);
+        state.close_settings();
+        assert_eq!(state.center_view, CenterView::Session);
+
+        // Opening New Agent clears selected session and allows "No project" (None).
+        state.open_new_agent(None, SessionMode::Terminal);
+        assert_eq!(state.center_view, CenterView::NewAgent);
+        assert_eq!(state.selected_session_id, None);
+        assert_eq!(state.new_session_mode, SessionMode::Terminal);
+        assert_eq!(state.new_agent_project, None);
+        assert!(!state.resolved_new_agent_workspace().is_empty());
+
+        // Removing the last selected session returns to NewAgent.
+        state.select_session(s1_id);
+        assert_eq!(state.center_view, CenterView::Session);
+        state.remove_session(s1_id);
+        assert_eq!(state.selected_session_id, None);
+        assert_eq!(state.center_view, CenterView::NewAgent);
+    }
+
+    #[test]
+    fn sidebar_context_menu_and_popovers_open_and_close_cleanly() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let sid = new_id();
+        state.model_menu_open = true;
+        state.project_menu_open = true;
+
+        state.open_context_menu(120.5, 240.0, ContextMenuTarget::Thread(sid));
+        assert!(!state.model_menu_open);
+        assert!(!state.project_menu_open);
+        assert_eq!(
+            state.context_menu,
+            Some(SidebarContextMenu {
+                x: 120.5,
+                y: 240.0,
+                target: ContextMenuTarget::Thread(sid),
+            })
+        );
+
+        state.open_context_menu(10.0, 20.0, ContextMenuTarget::Project("/tmp/xqc".into()));
+        assert_eq!(
+            state.context_menu,
+            Some(SidebarContextMenu {
+                x: 10.0,
+                y: 20.0,
+                target: ContextMenuTarget::Project("/tmp/xqc".into()),
+            })
+        );
+
+        state.model_menu_open = true;
+        state.project_menu_open = true;
+        state.close_popovers();
+        assert!(!state.model_menu_open);
+        assert!(!state.project_menu_open);
+        assert!(state.context_menu.is_none());
+    }
+
+    #[test]
+    fn command_palette_includes_settings_and_mega_mode_commands() {
+        let commands = WorkspaceState::all_commands();
+        let settings = commands
+            .iter()
+            .find(|c| c.id == "open_settings")
+            .expect("open_settings command present");
+        assert_eq!(settings.title, "Settings");
+        assert_eq!(settings.shortcut, "⌘,");
+
+        let mega = commands
+            .iter()
+            .find(|c| c.id == "toggle_mega_mode")
+            .expect("toggle_mega_mode command present");
+        assert_eq!(mega.title, "Toggle Mega Mode");
+        assert_eq!(mega.shortcut, "MEGA");
     }
 }

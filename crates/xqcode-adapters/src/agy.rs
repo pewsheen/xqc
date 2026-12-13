@@ -44,15 +44,33 @@ impl AgyAdapter {
             "--mode".to_string(),
             "auto".to_string(),
         ];
-        if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
-            args.push("--model".to_string());
-            args.push(model.to_string());
-        }
+        push_model_args(&mut args, req.model.as_deref());
         if let Some(resume) = req.resume_token.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push("--conversation".to_string());
             args.push(resume.to_string());
         }
         args
+    }
+}
+
+fn push_model_args(args: &mut Vec<String>, model: Option<&str>) {
+    let Some(raw) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some((base, effort)) = raw.split_once("::") {
+        let base = base.trim();
+        let effort = effort.trim();
+        if !base.is_empty() {
+            args.push("--model".to_string());
+            args.push(base.to_string());
+        }
+        if !effort.is_empty() {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
+        }
+    } else {
+        args.push("--model".to_string());
+        args.push(raw.to_string());
     }
 }
 
@@ -68,10 +86,7 @@ impl AgentAdapter for AgyAdapter {
 
     fn interactive_command(&self, _workspace: &str, model: Option<&str>) -> Vec<String> {
         let mut cmd = vec![self.binary_name().to_string()];
-        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-            cmd.push("--model".to_string());
-            cmd.push(m.to_string());
-        }
+        push_model_args(&mut cmd, model);
         cmd
     }
 
@@ -1090,6 +1105,67 @@ mod tests {
             AgentEvent::Completed {
                 summary: Some("Hello world".into())
             }
+        );
+    }
+
+    #[test]
+    fn build_args_and_interactive_command_split_model_and_effort() {
+        let adapter = AgyAdapter::new();
+        assert_eq!(
+            adapter.interactive_command("/repo", Some("gemini-4-neon-high")),
+            vec!["agy", "--model", "gemini-4-neon-high"]
+        );
+        assert_eq!(
+            adapter.interactive_command("/repo", Some("gemini-4-neon::max")),
+            vec!["agy", "--model", "gemini-4-neon", "--effort", "max"]
+        );
+
+        let direct_req = AdapterRunRequest {
+            session_id: xqcode_proto::new_id(),
+            workspace_path: "/repo".into(),
+            prompt: "ship it".into(),
+            model: Some("claude-opus-5-5-high".into()),
+            resume_token: None,
+            extra_env: vec![],
+        };
+        assert_eq!(
+            AgyAdapter::build_args(&direct_req),
+            vec![
+                "-p",
+                "ship it",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "auto",
+                "--model",
+                "claude-opus-5-5-high",
+            ]
+        );
+
+        let split_req = AdapterRunRequest {
+            session_id: xqcode_proto::new_id(),
+            workspace_path: "/repo".into(),
+            prompt: "deep review".into(),
+            model: Some("gemini-4-neon::max".into()),
+            resume_token: Some("conv-99".into()),
+            extra_env: vec![],
+        };
+        assert_eq!(
+            AgyAdapter::build_args(&split_req),
+            vec![
+                "-p",
+                "deep review",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "auto",
+                "--model",
+                "gemini-4-neon",
+                "--effort",
+                "max",
+                "--conversation",
+                "conv-99",
+            ]
         );
     }
 }

@@ -26,34 +26,62 @@ pub fn resolve_enriched_path() -> OsString {
     })
 }
 
+const PATH_PROBE_START_SENTINEL: &str = "__XQC_PATH_START__";
+const PATH_PROBE_END_SENTINEL: &str = "__XQC_PATH_END__";
+
+#[cfg(unix)]
+const ALLOWED_LOGIN_SHELLS: &[&str] = &[
+    "/bin/zsh",
+    "/bin/bash",
+    "/bin/sh",
+    "/usr/bin/zsh",
+    "/usr/bin/bash",
+    "/opt/homebrew/bin/zsh",
+    "/opt/homebrew/bin/bash",
+    "/usr/local/bin/zsh",
+    "/usr/local/bin/bash",
+];
+
+fn push_absolute_path_entries(
+    raw: &std::ffi::OsStr,
+    seen: &mut HashSet<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) {
+    for p in std::env::split_paths(raw) {
+        if !p.as_os_str().is_empty() && p.is_absolute() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    }
+}
+
 fn compute_enriched_path_dirs() -> Vec<PathBuf> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-            dirs.push(p);
-        }
-    };
 
-    // 1. Current process PATH first (preserves explicit user/test overrides).
+    // 1. Current process PATH first (preserves explicit user/test overrides, excluding relative paths).
     if let Some(raw) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&raw) {
-            push(p);
-        }
+        push_absolute_path_entries(&raw, &mut seen, &mut dirs);
     }
 
     // 2. Best-effort login-shell PATH probe (only when PATH looks stripped, e.g. macOS .app).
     #[cfg(unix)]
     {
         if let Some(shell_path) = probe_login_shell_path() {
-            for p in std::env::split_paths(&shell_path) {
-                push(p);
-            }
+            push_absolute_path_entries(&shell_path, &mut seen, &mut dirs);
         }
     }
 
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && p.is_absolute() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+
     // 3. Common user & package-manager binary locations.
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+    {
         push(home.join(".local/bin"));
         push(home.join(".cargo/bin"));
         push(home.join(".bun/bin"));
@@ -93,13 +121,47 @@ fn compute_enriched_path_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
+fn is_allowed_login_shell(shell: &str) -> bool {
+    let trimmed = shell.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+        return false;
+    }
+    if ALLOWED_LOGIN_SHELLS.contains(&trimmed) {
+        return true;
+    }
+    if let Ok(etc_shells) = std::fs::read_to_string("/etc/shells") {
+        for line in etc_shells.lines() {
+            let entry = line.trim();
+            if entry.is_empty() || entry.starts_with('#') {
+                continue;
+            }
+            if entry == trimmed && Path::new(entry).is_absolute() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_sentinel_path(stdout: &str) -> Option<OsString> {
+    let start = stdout.rfind(PATH_PROBE_START_SENTINEL)?;
+    let after_start = &stdout[start + PATH_PROBE_START_SENTINEL.len()..];
+    let end = after_start.find(PATH_PROBE_END_SENTINEL)?;
+    let extracted = after_start[..end].trim();
+    (!extracted.is_empty()).then(|| OsString::from(extracted))
+}
+
+#[cfg(unix)]
 fn probe_login_shell_path() -> Option<OsString> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    if !Path::new(&shell).is_file() {
+    if !is_allowed_login_shell(&shell) || !Path::new(&shell).is_file() {
         return None;
     }
     let mut child = std::process::Command::new(&shell)
-        .args(["-lc", "printf %s \"$PATH\""])
+        .args([
+            "-lc",
+            "printf '__XQC_PATH_START__%s__XQC_PATH_END__' \"$PATH\"",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -112,8 +174,8 @@ fn probe_login_shell_path() -> Option<OsString> {
                 return None;
             }
             let out = child.wait_with_output().ok()?;
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (!text.is_empty()).then(|| OsString::from(text));
+            let text = String::from_utf8_lossy(&out.stdout);
+            return extract_sentinel_path(&text);
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
@@ -343,5 +405,45 @@ mod tests {
         let bin = make_fake_bin(dir.path(), "agy", true);
         let version = probe_binary_version(bin.to_str().unwrap()).await;
         assert_eq!(version.as_deref(), Some("agy 1.2.3"));
+    }
+
+    #[test]
+    fn enriched_path_excludes_relative_and_dot_directories() {
+        let mut seen = HashSet::new();
+        let mut dirs = Vec::new();
+        push_absolute_path_entries(
+            std::ffi::OsStr::new(".:./bin:relative/dir:/usr/local/bin::/usr/bin"),
+            &mut seen,
+            &mut dirs,
+        );
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")]
+        );
+        assert!(
+            enriched_path_dirs().iter().all(|p| p.is_absolute()),
+            "all enriched PATH directories must be absolute"
+        );
+    }
+
+    #[test]
+    fn sentinel_path_extraction_ignores_shell_banner_noise() {
+        let noisy = "Welcome to zsh!\nMOTD: update available\n__XQC_PATH_START__/opt/homebrew/bin:/usr/bin__XQC_PATH_END__\nbye\n";
+        assert_eq!(
+            extract_sentinel_path(noisy),
+            Some(OsString::from("/opt/homebrew/bin:/usr/bin"))
+        );
+        assert_eq!(extract_sentinel_path("no sentinels here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_allowlist_rejects_untrusted_shell_paths() {
+        assert!(is_allowed_login_shell("/bin/zsh"));
+        assert!(is_allowed_login_shell("/bin/sh"));
+        assert!(!is_allowed_login_shell(""));
+        assert!(!is_allowed_login_shell("zsh"));
+        assert!(!is_allowed_login_shell("./evil-shell"));
+        assert!(!is_allowed_login_shell("/tmp/evil-shell"));
     }
 }

@@ -1,0 +1,57 @@
+# cargo-deny supply-chain security policy for xQcode
+# Run locally via: cargo deny check  (or ./scripts/security-scan.sh)
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = [
+    # Transitive unmaintained warnings (no CVE / vulnerability) from gpui / uniffi / workspace crates:
+    "RUSTSEC-2024-0436", # paste (transitive via gpui / wasmtime)
+    "RUSTSEC-2026-0192", # ttf-parser (transitive via gpui / resvg)
+    "RUSTSEC-2026-0370", # zvariant (transitive via gpui linux)
+    "RUSTSEC-2026-0371", # zbus_names (transitive via gpui linux)
+    "RUSTSEC-2026-0372", # zvariant_derive (transitive via gpui linux)
+    "RUSTSEC-2026-0374", # basic-toml (transitive via uniffi)
+    "RUSTSEC-2026-0543", # chrono (workspace date/time crate)
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unlicense",
+    "0BSD",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = []
+
+[sources]
+# Prevent dependency confusion & rogue git/registry supply-chain attacks:
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

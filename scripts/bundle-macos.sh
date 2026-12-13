@@ -25,7 +25,7 @@ if ! xcrun metal --version >/dev/null 2>&1; then
 fi
 
 echo "==> Building release binaries (xqcode-desktop, xqcd, xqc)..."
-cargo build --release --manifest-path "${ROOT_DIR}/Cargo.toml" \
+cargo build --release --locked --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p xqcode-desktop -p xqcd -p xqcode-cli
 
 echo "==> Assembling ${APP_DIR}..."
@@ -69,6 +69,12 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+if command -v codesign >/dev/null 2>&1; then
+  SIGN_ID="${XQCODE_CODESIGN_IDENTITY:--}"
+  echo "==> Signing ${APP_DIR} (identity: ${SIGN_ID})..."
+  codesign --force --deep --sign "${SIGN_ID}" "${APP_DIR}"
+fi
 
 echo "==> Bundled successfully: ${APP_DIR}"
 echo "Launch with: open \"${APP_DIR}\""

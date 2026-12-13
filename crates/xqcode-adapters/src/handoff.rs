@@ -528,7 +528,7 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
-    use xqcode_proto::{QuotaPolicy, SessionMode, UsageTelemetry, new_id};
+    use xqcode_proto::{QuotaPolicy, SessionMode, SessionRole, UsageTelemetry, new_id};
 
     fn sample_session(agent: AgentKind, state: AgentState) -> SessionInfo {
         let now = Utc::now();
@@ -544,6 +544,9 @@ mod tests {
             parent_id: None,
             children: vec![],
             die_with_parent: false,
+            role: SessionRole::Standard,
+            task_summary: None,
+            meeting_orchestrator_id: None,
             worktree_branch: Some("feat/auth-fix".into()),
             quota_policy: QuotaPolicy::default(),
             telemetry: UsageTelemetry::default(),

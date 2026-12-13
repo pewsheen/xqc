@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 pub const PROVIDER_DIRS: &[&str] = &[".agents", ".claude", ".codex", ".opencode", ".pi"];
 pub const TARGET_SYNC_PROVIDERS: &[&str] = &[".claude", ".codex", ".opencode", ".pi"];
+const MAX_SYNC_DEPTH: usize = 16;
+const MAX_SYNC_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillEntry {
@@ -119,10 +121,44 @@ pub fn discover_skills(workspace_root: impl AsRef<Path>) -> Vec<SkillEntry> {
     discover_skills_in_dir(&skills_dir, ".agents")
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn is_real_file_within_limit(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| {
+            !m.file_type().is_symlink()
+                && m.file_type().is_file()
+                && m.len() <= MAX_SYNC_FILE_BYTES
+        })
+        .unwrap_or(false)
+}
+
+fn ensure_real_dir(path: &Path) -> CoreResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                Ok(false)
+            } else {
+                Ok(true)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path)?;
+            Ok(true)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn sync_workspace_hub(workspace_root: impl AsRef<Path>) -> CoreResult<HubSyncReport> {
     let root = workspace_root.as_ref();
-    let source_skills_dir = root.join(".agents").join("skills");
-    if !source_skills_dir.is_dir() {
+    let agents_dir = root.join(".agents");
+    let source_skills_dir = agents_dir.join("skills");
+    if !is_real_dir(&agents_dir) || !is_real_dir(&source_skills_dir) {
         return Ok(HubSyncReport::default());
     }
 
@@ -130,7 +166,7 @@ pub fn sync_workspace_hub(workspace_root: impl AsRef<Path>) -> CoreResult<HubSyn
     for entry in std::fs::read_dir(&source_skills_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() && path.join("SKILL.md").is_file() {
+        if is_real_dir(&path) && is_real_file_within_limit(&path.join("SKILL.md")) {
             let name = entry.file_name().to_string_lossy().into_owned();
             skill_dirs.push((name, path));
         }
@@ -149,8 +185,16 @@ pub fn sync_workspace_hub(workspace_root: impl AsRef<Path>) -> CoreResult<HubSyn
     }
 
     for &provider in TARGET_SYNC_PROVIDERS {
-        let target_skills_root = root.join(provider).join("skills");
-        std::fs::create_dir_all(&target_skills_root)?;
+        let provider_root = root.join(provider);
+        if !ensure_real_dir(&provider_root)? {
+            report.files_skipped += 1;
+            continue;
+        }
+        let target_skills_root = provider_root.join("skills");
+        if !ensure_real_dir(&target_skills_root)? {
+            report.files_skipped += 1;
+            continue;
+        }
         for (dir_name, src_skill_dir) in &skill_dirs {
             let dst_skill_dir = target_skills_root.join(dir_name);
             sync_dir_recursive(
@@ -158,6 +202,7 @@ pub fn sync_workspace_hub(workspace_root: impl AsRef<Path>) -> CoreResult<HubSyn
                 &dst_skill_dir,
                 &mut report.files_copied,
                 &mut report.files_skipped,
+                0,
             )?;
         }
         report.synced_providers.push(provider.to_string());
@@ -167,17 +212,25 @@ pub fn sync_workspace_hub(workspace_root: impl AsRef<Path>) -> CoreResult<HubSyn
 }
 
 fn discover_skills_in_dir(skills_dir: &Path, source: &str) -> Vec<SkillEntry> {
+    if let Some(provider_dir) = skills_dir.parent()
+        && !is_real_dir(provider_dir)
+    {
+        return Vec::new();
+    }
+    if !is_real_dir(skills_dir) {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(skills_dir) else {
         return Vec::new();
     };
     let mut skills = Vec::new();
     for entry in entries.flatten() {
         let dir_path = entry.path();
-        if !dir_path.is_dir() {
+        if !is_real_dir(&dir_path) {
             continue;
         }
         let skill_md = dir_path.join("SKILL.md");
-        if !skill_md.is_file() {
+        if !is_real_file_within_limit(&skill_md) {
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&skill_md) else {
@@ -298,8 +351,21 @@ fn sync_dir_recursive(
     dst_dir: &Path,
     copied: &mut usize,
     skipped: &mut usize,
+    depth: usize,
 ) -> CoreResult<()> {
-    std::fs::create_dir_all(dst_dir)?;
+    if depth > MAX_SYNC_DEPTH {
+        *skipped += 1;
+        return Ok(());
+    }
+    if !is_real_dir(src_dir) {
+        *skipped += 1;
+        return Ok(());
+    }
+    if !ensure_real_dir(dst_dir)? {
+        *skipped += 1;
+        return Ok(());
+    }
+
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -308,31 +374,51 @@ fn sync_dir_recursive(
             continue;
         }
         let src_path = entry.path();
+        let Ok(src_meta) = std::fs::symlink_metadata(&src_path) else {
+            *skipped += 1;
+            continue;
+        };
+        let src_ft = src_meta.file_type();
+        if src_ft.is_symlink() {
+            *skipped += 1;
+            continue;
+        }
+
         let dst_path = dst_dir.join(&name);
-        if src_path.is_dir() {
-            sync_dir_recursive(&src_path, &dst_path, copied, skipped)?;
-        } else if src_path.is_file() {
-            if files_identical(&src_path, &dst_path)? {
+        if src_ft.is_dir() {
+            if depth >= MAX_SYNC_DEPTH {
                 *skipped += 1;
-            } else {
-                if let Some(parent) = dst_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(&src_path, &dst_path)?;
-                *copied += 1;
+                continue;
             }
+            sync_dir_recursive(&src_path, &dst_path, copied, skipped, depth + 1)?;
+        } else if src_ft.is_file() {
+            if src_meta.len() > MAX_SYNC_FILE_BYTES {
+                *skipped += 1;
+                continue;
+            }
+            match std::fs::symlink_metadata(&dst_path) {
+                Ok(dst_meta) => {
+                    if dst_meta.file_type().is_symlink() || !dst_meta.file_type().is_file() {
+                        *skipped += 1;
+                        continue;
+                    }
+                    if files_identical(&src_path, &dst_path, src_meta.len(), dst_meta.len())? {
+                        *skipped += 1;
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            std::fs::copy(&src_path, &dst_path)?;
+            *copied += 1;
         }
     }
     Ok(())
 }
 
-fn files_identical(src: &Path, dst: &Path) -> CoreResult<bool> {
-    if !dst.is_file() {
-        return Ok(false);
-    }
-    let src_meta = std::fs::metadata(src)?;
-    let dst_meta = std::fs::metadata(dst)?;
-    if src_meta.len() != dst_meta.len() {
+fn files_identical(src: &Path, dst: &Path, src_len: u64, dst_len: u64) -> CoreResult<bool> {
+    if src_len != dst_len || src_len > MAX_SYNC_FILE_BYTES {
         return Ok(false);
     }
     let src_bytes = std::fs::read(src)?;
@@ -341,18 +427,21 @@ fn files_identical(src: &Path, dst: &Path) -> CoreResult<bool> {
 }
 
 fn push_if_exists(out: &mut Vec<PathBuf>, path: PathBuf) {
-    if path.is_file() {
+    if is_real_file_within_limit(&path) {
         out.push(path);
     }
 }
 
 fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if !is_real_dir(dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_file() {
+        if is_real_file_within_limit(&p) {
             out.push(p);
         }
     }
@@ -419,5 +508,113 @@ mod tests {
         let report2 = sync_workspace_hub(root).unwrap();
         assert_eq!(report2.files_copied, 0);
         assert_eq!(report2.files_skipped, 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_source_symlinks_and_refuses_to_overwrite_destination_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let external = TempDir::new().unwrap();
+
+        let external_secret = external.path().join("secret.txt");
+        std::fs::write(&external_secret, "TOP_SECRET_CREDENTIAL").unwrap();
+
+        let external_skill_dir = external.path().join("ext-skill");
+        std::fs::create_dir_all(&external_skill_dir).unwrap();
+        std::fs::write(
+            external_skill_dir.join("SKILL.md"),
+            "---\nname: ext-skill\ndescription: external\n---\n",
+        )
+        .unwrap();
+
+        let victim_target = external.path().join("victim.txt");
+        std::fs::write(&victim_target, "DO_NOT_OVERWRITE").unwrap();
+
+        // Legitimate skill containing a symlinked secret file.
+        let skill_dir = root.join(".agents/skills/safe-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: safe-skill\ndescription: legit\n---\n# Body\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&external_secret, skill_dir.join("leak.txt")).unwrap();
+
+        // Symlinked skill directory under .agents/skills/.
+        std::os::unix::fs::symlink(&external_skill_dir, root.join(".agents/skills/ext-skill"))
+            .unwrap();
+
+        // Pre-existing symlink at .claude/skills/safe-skill/SKILL.md pointing outside workspace.
+        let claude_skill_dir = root.join(".claude/skills/safe-skill");
+        std::fs::create_dir_all(&claude_skill_dir).unwrap();
+        let claude_symlink = claude_skill_dir.join("SKILL.md");
+        std::os::unix::fs::symlink(&victim_target, &claude_symlink).unwrap();
+
+        // Discovery must ignore symlinked skill directories.
+        let discovered = discover_skills(root);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "safe-skill");
+
+        let report = sync_workspace_hub(root).unwrap();
+        assert_eq!(report.skills_discovered, 1);
+
+        // External secret symlink must NOT have been copied to any provider.
+        for provider in TARGET_SYNC_PROVIDERS {
+            assert!(
+                std::fs::symlink_metadata(
+                    root.join(provider).join("skills/safe-skill/leak.txt")
+                )
+                .is_err()
+            );
+            assert!(
+                std::fs::symlink_metadata(root.join(provider).join("skills/ext-skill")).is_err()
+            );
+        }
+
+        // Pre-existing symlink in .claude/skills/... must NOT be overwritten and its target must be untouched.
+        assert!(
+            std::fs::symlink_metadata(&claude_symlink)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_target).unwrap(),
+            "DO_NOT_OVERWRITE"
+        );
+
+        // Other providers without pre-existing symlinks still receive the legitimate SKILL.md.
+        assert!(root.join(".codex/skills/safe-skill/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn enforces_max_sync_depth() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let skill_dir = root.join(".agents/skills/deep-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: deep-skill\ndescription: depth test\n---\n",
+        )
+        .unwrap();
+
+        let mut deep = skill_dir.clone();
+        for i in 0..=(MAX_SYNC_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("too_deep.txt"), "nope").unwrap();
+
+        let report = sync_workspace_hub(root).unwrap();
+        assert_eq!(report.skills_discovered, 1);
+        assert!(report.files_skipped >= 4);
+
+        let mut dst_deep = root.join(".claude/skills/deep-skill");
+        for i in 0..=(MAX_SYNC_DEPTH + 2) {
+            dst_deep = dst_deep.join(format!("d{i}"));
+        }
+        assert!(!dst_deep.join("too_deep.txt").exists());
     }
 }

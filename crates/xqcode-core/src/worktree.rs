@@ -1,6 +1,6 @@
 use crate::error::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 use xqcode_proto::SwarmId;
 
@@ -36,6 +36,7 @@ impl WorktreeManager {
         let swarm_hex = swarm_id.simple().to_string();
         let short_swarm = &swarm_hex[..12];
         let branch = format!("xqc/{short_swarm}/{sanitized}");
+        validate_branch_name(&branch)?;
 
         let worktree_path = repo_root
             .join(".xqcode")
@@ -50,7 +51,7 @@ impl WorktreeManager {
         let wt_str = worktree_path.to_string_lossy().into_owned();
         run_git(
             &repo_root,
-            &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
+            &["worktree", "add", "-b", &branch, "--", &wt_str, "HEAD"],
         )
         .await?;
 
@@ -65,29 +66,34 @@ impl WorktreeManager {
         repo_root: impl AsRef<Path>,
         handle: &WorktreeHandle,
     ) -> CoreResult<()> {
-        let repo_root = canonical_or_original(repo_root.as_ref()).await;
+        validate_branch_name(&handle.branch)?;
+        let repo_root = tokio::fs::canonicalize(repo_root.as_ref()).await?;
+        let worktrees_base = repo_root.join(".xqcode").join("worktrees");
+        let verified_path = verify_worktree_path(&repo_root, &handle.path).await?;
 
-        if handle.path.exists() {
-            let wt_str = handle.path.to_string_lossy().into_owned();
-            if run_git(&repo_root, &["worktree", "remove", "--force", &wt_str])
+        if let Some(canonical_wt) = verified_path {
+            let wt_str = canonical_wt.to_string_lossy().into_owned();
+            if run_git(&repo_root, &["worktree", "remove", "--force", "--", &wt_str])
                 .await
                 .is_err()
             {
-                let _ = tokio::fs::remove_dir_all(&handle.path).await;
+                let _ = tokio::fs::remove_dir_all(&canonical_wt).await;
             }
-        }
 
-        // Clean up empty swarm directory if nothing else remains in it.
-        if let Some(swarm_dir) = handle.path.parent()
-            && swarm_dir.exists()
-        {
-            let _ = tokio::fs::remove_dir(swarm_dir).await;
+            // Clean up empty swarm directory if nothing else remains in it.
+            if let Some(swarm_dir) = canonical_wt.parent()
+                && swarm_dir.starts_with(&worktrees_base)
+                && swarm_dir != worktrees_base
+                && swarm_dir.exists()
+            {
+                let _ = tokio::fs::remove_dir(swarm_dir).await;
+            }
         }
 
         run_git(&repo_root, &["worktree", "prune"]).await?;
 
         if branch_exists(&repo_root, &handle.branch).await? {
-            run_git(&repo_root, &["branch", "-D", &handle.branch]).await?;
+            run_git(&repo_root, &["branch", "-D", "--", &handle.branch]).await?;
         }
 
         Ok(())
@@ -98,10 +104,13 @@ impl WorktreeManager {
         repo_root: impl AsRef<Path>,
         handles: &[WorktreeHandle],
     ) -> CoreResult<usize> {
-        let repo_root = canonical_or_original(repo_root.as_ref()).await;
+        let repo_root = tokio::fs::canonicalize(repo_root.as_ref()).await?;
         let mut removed = 0usize;
         for handle in handles {
-            let had_path = handle.path.exists();
+            validate_branch_name(&handle.branch)?;
+            let had_path = verify_worktree_path(&repo_root, &handle.path)
+                .await?
+                .is_some();
             let had_branch = branch_exists(&repo_root, &handle.branch).await?;
             self.remove_worktree(&repo_root, handle).await?;
             if had_path || had_branch {
@@ -117,7 +126,15 @@ impl WorktreeManager {
         winner: &WorktreeHandle,
         losers: &[WorktreeHandle],
     ) -> CoreResult<()> {
-        let repo_root = canonical_or_original(repo_root.as_ref()).await;
+        validate_branch_name(&winner.branch)?;
+        for loser in losers {
+            validate_branch_name(&loser.branch)?;
+        }
+        let repo_root = tokio::fs::canonicalize(repo_root.as_ref()).await?;
+        let _ = verify_worktree_path(&repo_root, &winner.path).await?;
+        for loser in losers {
+            let _ = verify_worktree_path(&repo_root, &loser.path).await?;
+        }
 
         if !branch_exists(&repo_root, &winner.branch).await? {
             return Err(CoreError::NotFound(format!(
@@ -138,7 +155,7 @@ impl WorktreeManager {
         if !has_user_email {
             cmd.args(["-c", "user.email=xqcode@local"]);
         }
-        cmd.args(["merge", "--no-ff", "-m", &msg, &winner.branch]);
+        cmd.args(["merge", "--no-ff", "-m", &msg, "--", &winner.branch]);
 
         let output = cmd.output().await?;
         if !output.status.success() {
@@ -156,6 +173,124 @@ impl WorktreeManager {
         self.remove_worktree(&repo_root, winner).await?;
 
         Ok(())
+    }
+}
+
+fn validate_branch_name(branch: &str) -> CoreResult<()> {
+    let Some(rest) = branch.strip_prefix("xqc/") else {
+        return Err(CoreError::InvalidInput(format!(
+            "worktree branch must start with `xqc/`: {branch}"
+        )));
+    };
+    if rest.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.ends_with(".lock")
+        || !branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '-'))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid worktree branch name: {branch}"
+        )));
+    }
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg.starts_with('-') || seg.starts_with('.') {
+            return Err(CoreError::InvalidInput(format!(
+                "invalid worktree branch segment in `{branch}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_worktree_path(
+    canonical_repo_root: &Path,
+    candidate: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::PathTraversal(format!(
+            "worktree path contains parent traversal: {}",
+            candidate.display()
+        )));
+    }
+
+    let worktrees_base = canonical_repo_root.join(".xqcode").join("worktrees");
+
+    match tokio::fs::symlink_metadata(candidate).await {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::PathTraversal(format!(
+                    "worktree path must not be a symlink: {}",
+                    candidate.display()
+                )));
+            }
+            let base_meta = tokio::fs::symlink_metadata(&worktrees_base)
+                .await
+                .map_err(|_| {
+                    CoreError::PathTraversal(format!(
+                        "worktrees root missing for candidate: {}",
+                        candidate.display()
+                    ))
+                })?;
+            if base_meta.file_type().is_symlink() || !base_meta.file_type().is_dir() {
+                return Err(CoreError::PathTraversal(format!(
+                    "worktrees root is invalid: {}",
+                    worktrees_base.display()
+                )));
+            }
+            let canonical_base = tokio::fs::canonicalize(&worktrees_base).await?;
+            let canonical_candidate = tokio::fs::canonicalize(candidate).await?;
+            if !canonical_candidate.starts_with(&canonical_base)
+                || canonical_candidate == canonical_base
+            {
+                return Err(CoreError::PathTraversal(format!(
+                    "worktree path escapes `{}`: {}",
+                    canonical_base.display(),
+                    candidate.display()
+                )));
+            }
+            Ok(Some(canonical_candidate))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Even if already removed, validate it resolves strictly inside `.xqcode/worktrees/`.
+            let mut cur = candidate;
+            let mut tail = Vec::new();
+            while tokio::fs::symlink_metadata(cur).await.is_err() {
+                let Some(name) = cur.file_name() else {
+                    return Err(CoreError::PathTraversal(format!(
+                        "worktree path has no existing ancestor: {}",
+                        candidate.display()
+                    )));
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    return Err(CoreError::PathTraversal(format!(
+                        "worktree path has no existing ancestor: {}",
+                        candidate.display()
+                    )));
+                };
+                cur = parent;
+            }
+            let mut resolved = tokio::fs::canonicalize(cur).await?;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            if !resolved.starts_with(&worktrees_base) || resolved == worktrees_base {
+                return Err(CoreError::PathTraversal(format!(
+                    "worktree path outside `{}`: {}",
+                    worktrees_base.display(),
+                    candidate.display()
+                )));
+            }
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -202,10 +337,11 @@ async fn run_git(repo_root: &Path, args: &[&str]) -> CoreResult<String> {
 }
 
 async fn branch_exists(repo_root: &Path, branch: &str) -> CoreResult<bool> {
+    validate_branch_name(branch)?;
     let ref_name = format!("refs/heads/{branch}");
     let output = Command::new("git")
         .current_dir(repo_root)
-        .args(["show-ref", "--verify", "--quiet", &ref_name])
+        .args(["show-ref", "--verify", "--quiet", "--", &ref_name])
         .output()
         .await?;
     Ok(output.status.success())
@@ -263,6 +399,9 @@ mod tests {
             .await
             .unwrap();
         run_git(&root, &["config", "user.email", "tester@example.com"])
+            .await
+            .unwrap();
+        run_git(&root, &["config", "commit.gpgsign", "false"])
             .await
             .unwrap();
         tokio::fs::write(root.join("README.md"), "init\n")
@@ -355,5 +494,74 @@ mod tests {
 
         let branches = run_git(&repo, &["branch"]).await.unwrap();
         assert_eq!(branches.lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_branch_names_and_unscoped_remove_dir() {
+        let (_tmp, repo) = init_temp_repo().await;
+        let mgr = WorktreeManager::new();
+
+        // Flag injection / invalid branch names must be rejected.
+        for bad_branch in [
+            "-D",
+            "--force",
+            "main",
+            "xqc/",
+            "xqc/../evil",
+            "xqc/-flag",
+            "xqc/a..b",
+            "xqc/bad;cmd",
+            "xqc/foo.lock",
+        ] {
+            let err = validate_branch_name(bad_branch).unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidInput(_)),
+                "expected InvalidInput for `{bad_branch}`, got {err:?}"
+            );
+        }
+
+        // Valid branch name succeeds validation.
+        validate_branch_name("xqc/abcdef123456/worker_1-a.b").unwrap();
+
+        // Unscoped path outside `<repo>/.xqcode/worktrees/` must NOT be removed.
+        let outside = TempDir::new().unwrap();
+        let sentinel = outside.path().join("keep.txt");
+        tokio::fs::write(&sentinel, "precious").await.unwrap();
+
+        let malicious_handle = WorktreeHandle {
+            path: outside.path().to_path_buf(),
+            branch: "xqc/abcdef123456/worker".to_string(),
+        };
+        let err = mgr
+            .remove_worktree(&repo, &malicious_handle)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PathTraversal(_)));
+        assert!(sentinel.exists(), "external directory must never be deleted");
+
+        // Trying to remove `.xqcode/worktrees` itself must also be rejected.
+        let wt_base = repo.join(".xqcode").join("worktrees");
+        tokio::fs::create_dir_all(&wt_base).await.unwrap();
+        let base_handle = WorktreeHandle {
+            path: wt_base.clone(),
+            branch: "xqc/abcdef123456/worker".to_string(),
+        };
+        let err = mgr.remove_worktree(&repo, &base_handle).await.unwrap_err();
+        assert!(matches!(err, CoreError::PathTraversal(_)));
+        assert!(wt_base.exists());
+
+        // Symlink inside `.xqcode/worktrees/` pointing outside must also be rejected.
+        #[cfg(unix)]
+        {
+            let sym_wt = wt_base.join("evil-link");
+            std::os::unix::fs::symlink(outside.path(), &sym_wt).unwrap();
+            let sym_handle = WorktreeHandle {
+                path: sym_wt,
+                branch: "xqc/abcdef123456/worker".to_string(),
+            };
+            let err = mgr.remove_worktree(&repo, &sym_handle).await.unwrap_err();
+            assert!(matches!(err, CoreError::PathTraversal(_)));
+            assert!(sentinel.exists());
+        }
     }
 }

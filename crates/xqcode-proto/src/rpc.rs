@@ -124,6 +124,24 @@ pub enum DaemonRequest {
         #[serde(default)]
         staged: bool,
     },
+    StartOrchestratedSwarm {
+        mission: String,
+        workspace_path: String,
+        root_agent: AgentKind,
+        #[serde(default)]
+        root_model: Option<String>,
+        worker_agents: Vec<AgentKind>,
+        #[serde(default)]
+        pattern: SwarmPattern,
+    },
+    CreateMeeting {
+        orchestrator_id: SessionId,
+        topic: String,
+    },
+    Shutdown {
+        #[serde(default)]
+        clear_sessions: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

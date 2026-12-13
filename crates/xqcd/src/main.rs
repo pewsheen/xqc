@@ -96,18 +96,28 @@ async fn main() -> anyhow::Result<()> {
 
             let state = DaemonState::start(config).await?;
             let server_state = state.clone();
+            let server_socket_path = socket_path.clone();
             let mut server_task =
-                tokio::spawn(async move { run_unix_server(server_state, socket_path).await });
+                tokio::spawn(async move { run_unix_server(server_state, server_socket_path).await });
+            let shutdown_notify = state.shutdown_notify();
 
             tokio::select! {
                 res = &mut server_task => {
                     state.shutdown();
+                    let _ = tokio::fs::remove_file(&socket_path).await;
                     res.context("xqcd unix server task panicked")??;
                 }
                 _ = shutdown_signal() => {
                     tracing::info!("received shutdown signal, stopping xqcd");
                     state.shutdown();
-                    let _ = server_task.await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+                    let _ = tokio::fs::remove_file(&socket_path).await;
+                }
+                _ = shutdown_notify.notified() => {
+                    tracing::info!("received RPC shutdown notification, stopping xqcd");
+                    state.shutdown();
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+                    let _ = tokio::fs::remove_file(&socket_path).await;
                 }
             }
         }
@@ -126,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
             let state = DaemonState::start(config).await?;
             let stdio_state = state.clone();
             let mut stdio_task = tokio::spawn(async move { run_stdio_server(stdio_state).await });
+            let shutdown_notify = state.shutdown_notify();
 
             tokio::select! {
                 res = &mut stdio_task => {
@@ -135,7 +146,12 @@ async fn main() -> anyhow::Result<()> {
                 _ = shutdown_signal() => {
                     tracing::info!("received shutdown signal, stopping xqcd serve-stdio");
                     state.shutdown();
-                    let _ = stdio_task.await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdio_task).await;
+                }
+                _ = shutdown_notify.notified() => {
+                    tracing::info!("received RPC shutdown notification, stopping xqcd serve-stdio");
+                    state.shutdown();
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdio_task).await;
                 }
             }
         }

@@ -2,9 +2,12 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use xqcode_proto::{FailurePolicy, OverlayContext, OverlayVerdict};
+
+/// Maximum bytes read from a command/sidecar hook's stdout or stderr (1 MiB).
+pub const MAX_HOOK_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Translate a hook failure into an `OverlayVerdict` according to `FailurePolicy`.
 pub fn apply_failure_policy(
@@ -139,6 +142,29 @@ fn spawn_shell_command(command: &str, cwd: &Path) -> std::io::Result<tokio::proc
         .spawn()
 }
 
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    stream: Option<R>,
+    stream_name: &str,
+    command: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let Some(reader) = stream else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let limit = (MAX_HOOK_OUTPUT_BYTES as u64) + 1;
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| format!("failed reading {stream_name} from `{command}`: {err}"))?;
+    if buf.len() > MAX_HOOK_OUTPUT_BYTES {
+        return Err(format!(
+            "command hook `{command}` {stream_name} exceeded maximum allowed size ({MAX_HOOK_OUTPUT_BYTES} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
 async fn run_child_with_stdin(
     command: &str,
     cwd: &Path,
@@ -148,21 +174,47 @@ async fn run_child_with_stdin(
     let mut child = spawn_shell_command(command, cwd)
         .map_err(|err| format!("failed to spawn command hook `{command}`: {err}"))?;
 
-    let io_future = async move {
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(err) = stdin.write_all(&stdin_bytes).await
-                && err.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(format!("failed writing stdin to `{command}`: {err}"));
-            }
-            let _ = stdin.shutdown().await;
-            drop(stdin);
-        }
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
 
-        child
-            .wait_with_output()
+    let io_future = async move {
+        let write_stdin = async move {
+            if let Some(mut stdin) = stdin {
+                if let Err(err) = stdin.write_all(&stdin_bytes).await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(format!("failed writing stdin to `{command}`: {err}"));
+                }
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+            }
+            Ok::<(), String>(())
+        };
+
+        let read_stdout = read_bounded_stream(stdout, "stdout", command);
+        let read_stderr = read_bounded_stream(stderr, "stderr", command);
+
+        let io_res = tokio::try_join!(write_stdin, read_stdout, read_stderr);
+        let (_, stdout_bytes, stderr_bytes) = match io_res {
+            Ok(vals) => vals,
+            Err(msg) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(msg);
+            }
+        };
+
+        let status = child
+            .wait()
             .await
-            .map_err(|err| format!("failed waiting on command hook `{command}`: {err}"))
+            .map_err(|err| format!("failed waiting on command hook `{command}`: {err}"))?;
+
+        Ok(std::process::Output {
+            status,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        })
     };
 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), io_future).await {
@@ -307,6 +359,65 @@ pub async fn run_jsonrpc_overlay(
             let msg = format!("JSON-RPC sidecar `{command}` invalid verdict result: {err}");
             tracing::warn!("{msg}");
             Ok(apply_failure_policy(policy, msg))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use xqcode_proto::OverlayHookPoint;
+
+    fn sample_ctx() -> OverlayContext {
+        OverlayContext {
+            hook_point: OverlayHookPoint::ToolBeforeExecute,
+            session_id: None,
+            workspace_path: None,
+            payload: serde_json::json!({"tool": "bash"}),
+        }
+    }
+
+    #[tokio::test]
+    async fn command_overlay_caps_oversized_stdout_and_stderr() {
+        let dir = TempDir::new().unwrap();
+        let ctx = sample_ctx();
+
+        // Emit 2 MiB to stdout (> 1 MiB cap).
+        let spam_stdout = r#"python3 -c 'import sys; sys.stdout.write("A" * (2 * 1024 * 1024))'"#;
+        let denied = run_command_overlay(spam_stdout, dir.path(), &ctx, 5, FailurePolicy::FailClosed)
+            .await
+            .unwrap();
+        match denied {
+            OverlayVerdict::Deny { reason } => {
+                assert!(
+                    reason.contains("exceeded maximum allowed size"),
+                    "unexpected deny reason: {reason}"
+                );
+            }
+            other => panic!("expected FailClosed Deny on oversized stdout, got {other:?}"),
+        }
+
+        let allowed_fail_open =
+            run_command_overlay(spam_stdout, dir.path(), &ctx, 5, FailurePolicy::FailOpen)
+                .await
+                .unwrap();
+        assert_eq!(allowed_fail_open, OverlayVerdict::Continue);
+
+        // Emit 2 MiB to stderr (> 1 MiB cap).
+        let spam_stderr = r#"python3 -c 'import sys; sys.stderr.write("E" * (2 * 1024 * 1024))'"#;
+        let denied_stderr =
+            run_command_overlay(spam_stderr, dir.path(), &ctx, 5, FailurePolicy::FailClosed)
+                .await
+                .unwrap();
+        match denied_stderr {
+            OverlayVerdict::Deny { reason } => {
+                assert!(
+                    reason.contains("exceeded maximum allowed size"),
+                    "unexpected deny reason: {reason}"
+                );
+            }
+            other => panic!("expected FailClosed Deny on oversized stderr, got {other:?}"),
         }
     }
 }

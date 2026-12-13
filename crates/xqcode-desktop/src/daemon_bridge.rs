@@ -18,6 +18,10 @@ use xqcode_proto::{
     SessionMode, SwarmId, SwarmPattern, SwarmRun, WireMessage,
 };
 
+/// Prevents background `DaemonBridge` threads from auto-restarting `xqcd` while
+/// the user is explicitly executing `Quit Completely (App + Daemon)`.
+static QUITTING_DAEMON: AtomicBool = AtomicBool::new(false);
+
 const MAX_QUEUED_OFFLINE_REQUESTS: usize = 64;
 const AUTOSTART_COOLDOWN: Duration = Duration::from_secs(10);
 const AUTOSTART_RETRY_DELAYS_MS: &[u64] = &[
@@ -74,6 +78,8 @@ enum PendingRpcKind {
     KillSession,
     HandoffSession(SessionId),
     StartSwarm,
+    StartOrchestratedSwarm,
+    CreateMeeting,
     ListSwarms,
     OvercookedRollback(SwarmId),
     ListSkills,
@@ -83,6 +89,7 @@ enum PendingRpcKind {
     AddRemote,
     GetGitStatus(String),
     GetGitDiff,
+    Shutdown,
     Other,
 }
 
@@ -102,6 +109,8 @@ impl PendingRpcKind {
             DaemonRequest::KillSession { .. } => Self::KillSession,
             DaemonRequest::HandoffSession { session_id, .. } => Self::HandoffSession(*session_id),
             DaemonRequest::StartSwarm { .. } => Self::StartSwarm,
+            DaemonRequest::StartOrchestratedSwarm { .. } => Self::StartOrchestratedSwarm,
+            DaemonRequest::CreateMeeting { .. } => Self::CreateMeeting,
             DaemonRequest::ListSwarms => Self::ListSwarms,
             DaemonRequest::OvercookedRollback { swarm_id } => Self::OvercookedRollback(*swarm_id),
             DaemonRequest::ListSkills { .. } => Self::ListSkills,
@@ -113,6 +122,7 @@ impl PendingRpcKind {
                 Self::GetGitStatus(workspace_path.clone().unwrap_or_default())
             }
             DaemonRequest::GetGitDiff { .. } => Self::GetGitDiff,
+            DaemonRequest::Shutdown { .. } => Self::Shutdown,
             _ => Self::Other,
         }
     }
@@ -142,6 +152,59 @@ pub fn resolve_xqcd_binary() -> PathBuf {
         return sibling;
     }
     PathBuf::from("xqcd")
+}
+
+/// Synchronously sends `DaemonRequest::Shutdown { clear_sessions }` to a running local
+/// `xqcd` daemon over its Unix domain socket and waits briefly for the daemon to exit.
+/// Returns `true` if `xqcd` acknowledged shutdown and closed cleanly.
+pub fn shutdown_daemon_sync(socket_path: &Path, clear_sessions: bool) -> bool {
+    QUITTING_DAEMON.store(true, Ordering::Release);
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        let Ok(mut stream) = StdUnixStream::connect(socket_path) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+
+        let env = RpcEnvelope {
+            id: 1,
+            request: DaemonRequest::Shutdown { clear_sessions },
+        };
+        let Ok(mut payload) = serde_json::to_string(&env) else {
+            return false;
+        };
+        payload.push('\n');
+        if stream.write_all(payload.as_bytes()).is_err() {
+            return false;
+        }
+        let _ = stream.flush();
+
+        // Wait for the daemon's acknowledgement response so we know all sessions
+        // were killed and cleared from SQLite before we exit.
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        drop(reader);
+
+        // Wait briefly for `xqcd` to finish tearing down its socket and exit.
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while Instant::now() < deadline {
+            if !socket_path.exists() || StdUnixStream::connect(socket_path).is_err() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        !socket_path.exists() || StdUnixStream::connect(socket_path).is_err()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, clear_sessions);
+        false
+    }
 }
 
 pub struct DaemonBridge {
@@ -312,12 +375,26 @@ impl DaemonBridge {
         cols: Option<u16>,
         rows: Option<u16>,
     ) {
+        self.create_session_with_model(label, workspace_path, mode, agent, None, cols, rows);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_model(
+        &self,
+        label: Option<String>,
+        workspace_path: String,
+        mode: SessionMode,
+        agent: AgentKind,
+        model: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) {
         self.send_request(DaemonRequest::CreateSession {
             label,
             workspace_path,
             mode,
             agent,
-            model: None,
+            model,
             command: None,
             parent_id: None,
             die_with_parent: false,
@@ -381,6 +458,55 @@ impl DaemonBridge {
 
     pub fn kill_session(&self, session_id: SessionId) {
         self.send_request(DaemonRequest::KillSession { session_id });
+    }
+
+    pub fn create_child_session(
+        &self,
+        parent_id: SessionId,
+        label: Option<String>,
+        workspace_path: String,
+        agent: AgentKind,
+        model: Option<String>,
+    ) {
+        self.send_request(DaemonRequest::CreateSession {
+            label,
+            workspace_path,
+            mode: SessionMode::Gui,
+            agent,
+            model,
+            command: None,
+            parent_id: Some(parent_id),
+            die_with_parent: true,
+            quota_policy: QuotaPolicy::default(),
+            cols: None,
+            rows: None,
+        });
+    }
+
+    pub fn start_orchestrated_swarm(
+        &self,
+        mission: String,
+        workspace_path: String,
+        root_agent: AgentKind,
+        root_model: Option<String>,
+        worker_agents: Vec<AgentKind>,
+        pattern: SwarmPattern,
+    ) {
+        self.send_request(DaemonRequest::StartOrchestratedSwarm {
+            mission,
+            workspace_path,
+            root_agent,
+            root_model,
+            worker_agents,
+            pattern,
+        });
+    }
+
+    pub fn create_meeting(&self, orchestrator_id: SessionId, topic: Option<String>) {
+        self.send_request(DaemonRequest::CreateMeeting {
+            orchestrator_id,
+            topic: topic.unwrap_or_else(|| "Emergency Sync".to_string()),
+        });
     }
 
     pub fn start_swarm(
@@ -534,11 +660,12 @@ async fn run_bridge_loop(
     let mut queued_requests: VecDeque<DaemonRequest> = VecDeque::new();
     let mut last_autostart: Option<Instant> = None;
 
-    while !shutdown.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire) && !QUITTING_DAEMON.load(Ordering::Acquire) {
         let mut connect_res = UnixStream::connect(&socket_path).await;
 
         if connect_res.is_err()
             && auto_start
+            && !QUITTING_DAEMON.load(Ordering::Acquire)
             && last_autostart.is_none_or(|t| t.elapsed() >= AUTOSTART_COOLDOWN)
         {
             last_autostart = Some(Instant::now());
@@ -819,6 +946,31 @@ fn dispatch_ok_payload(
                 push_note(inbound, BridgeNotification::SwarmsLoaded(swarms));
             }
         }
+        PendingRpcKind::StartOrchestratedSwarm => {
+            if let Some(workers) = decode_direct_or_field::<Vec<SessionInfo>>(&data, "workers") {
+                for worker in workers {
+                    push_note(
+                        inbound,
+                        BridgeNotification::Event(DaemonEvent::SessionCreated { session: worker }),
+                    );
+                }
+            }
+            if let Some(orch) = decode_direct_or_field::<SessionInfo>(&data, "orchestrator")
+                .or_else(|| decode_direct_or_field::<SessionInfo>(&data, "session"))
+            {
+                push_note(inbound, BridgeNotification::SessionLoaded(orch));
+            }
+            if let Some(swarm) = decode_direct_or_field::<SwarmRun>(&data, "swarm") {
+                push_note(inbound, BridgeNotification::SwarmLoaded(swarm));
+            }
+        }
+        PendingRpcKind::CreateMeeting => {
+            if let Some(meeting) = decode_direct_or_field::<SessionInfo>(&data, "meeting")
+                .or_else(|| decode_direct_or_field::<SessionInfo>(&data, "session"))
+            {
+                push_note(inbound, BridgeNotification::SessionLoaded(meeting));
+            }
+        }
         PendingRpcKind::OvercookedRollback(swarm_id) => {
             if let Some(swarm) = decode_direct_or_field::<SwarmRun>(&data, "swarm") {
                 push_note(inbound, BridgeNotification::SwarmLoaded(swarm));
@@ -914,6 +1066,7 @@ fn dispatch_ok_payload(
         | PendingRpcKind::SendPrompt
         | PendingRpcKind::ApproveAction
         | PendingRpcKind::KillSession
+        | PendingRpcKind::Shutdown
         | PendingRpcKind::Other => {}
     }
 }
@@ -923,7 +1076,9 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use tokio::net::UnixListener;
-    use xqcode_proto::{AgentState, GitFileChange, QuotaPolicy, UsageTelemetry, new_id};
+    use xqcode_proto::{
+        AgentState, GitFileChange, QuotaPolicy, SessionRole, UsageTelemetry, new_id,
+    };
 
     #[test]
     fn resolve_xqcd_binary_returns_valid_name() {
@@ -993,6 +1148,9 @@ mod tests {
             parent_id: None,
             children: vec![],
             die_with_parent: false,
+            role: SessionRole::Standard,
+            task_summary: None,
+            meeting_orchestrator_id: None,
             worktree_branch: None,
             quota_policy: QuotaPolicy::default(),
             telemetry: UsageTelemetry::default(),
@@ -1223,5 +1381,52 @@ mod tests {
             }
             other => panic!("unexpected front item: {other:?}"),
         }
+    }
+
+    #[test]
+    fn create_session_with_model_forwards_model_and_create_session_defaults_none() {
+        let bridge = DaemonBridge::disconnected_mock();
+        bridge.create_session(
+            Some("s1".into()),
+            "/tmp/ws".into(),
+            SessionMode::Gui,
+            AgentKind::Agy,
+            Some(100),
+            Some(30),
+        );
+        bridge.create_session_with_model(
+            Some("s2".into()),
+            "/tmp/ws".into(),
+            SessionMode::Gui,
+            AgentKind::Agy,
+            Some("gemini-4-neon-high".into()),
+            Some(120),
+            Some(40),
+        );
+
+        let sent = bridge.take_recorded_requests();
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(
+            &sent[0],
+            DaemonRequest::CreateSession {
+                label: Some(lbl),
+                agent: AgentKind::Agy,
+                model: None,
+                cols: Some(100),
+                rows: Some(30),
+                ..
+            } if lbl == "s1"
+        ));
+        assert!(matches!(
+            &sent[1],
+            DaemonRequest::CreateSession {
+                label: Some(lbl),
+                agent: AgentKind::Agy,
+                model: Some(m),
+                cols: Some(120),
+                rows: Some(40),
+                ..
+            } if lbl == "s2" && m == "gemini-4-neon-high"
+        ));
     }
 }

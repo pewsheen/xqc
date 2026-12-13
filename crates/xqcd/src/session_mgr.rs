@@ -20,12 +20,17 @@ use xqcode_plugins::{OverlayPipeline, discover_antigravity_hooks, discover_plugi
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactRef, BlockedKind, ChatMessage, ChatRole, DaemonEvent,
     DaemonRequest, DaemonResponse, DaemonStatusInfo, OverlayContext, OverlayHookPoint,
-    OverlayVerdict, RemoteHostConfig, SessionId, SessionInfo, SessionMode, SwarmPattern, SwarmRun,
-    UsageTelemetry, WorkerSpec, WorkerState, new_id,
+    OverlayVerdict, RemoteHostConfig, SessionId, SessionInfo, SessionMode, SessionRole,
+    SwarmPattern, SwarmRun, UsageTelemetry, WorkerSpec, WorkerState, new_id,
 };
 
 use crate::pty_mux::PtyManager;
 use crate::remote;
+
+/// Maximum decoded byte length accepted per `DaemonRequest::PtyInput` RPC (64 KiB).
+pub const MAX_PTY_INPUT_BYTES: usize = 64 * 1024;
+/// Maximum number of workers allowed in a single `DaemonRequest::StartSwarm` call.
+pub const MAX_SWARM_WORKERS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -35,6 +40,10 @@ pub struct DaemonConfig {
     pub quota_config: QuotaConfig,
     pub governor_config: GovernorConfig,
     pub host_name: String,
+    /// When `false` (default), workspace-local `.agents/hooks.json` and `.xqcode/plugins/`
+    /// are not executed unless the workspace is explicitly trusted via `XQCODE_TRUST_WORKSPACE=1`
+    /// or listed in `~/.xqcode/trusted_workspaces.json`.
+    pub trust_workspace_plugins: bool,
 }
 
 impl Default for DaemonConfig {
@@ -46,6 +55,7 @@ impl Default for DaemonConfig {
             quota_config: QuotaConfig::default(),
             governor_config: GovernorConfig::default(),
             host_name: resolve_host_name(),
+            trust_workspace_plugins: false,
         }
     }
 }
@@ -138,7 +148,10 @@ impl DaemonState {
         }
 
         let adapters = Arc::new(AdapterRegistry::new());
-        let overlays = Arc::new(load_overlay_pipeline(&config.workspace_path));
+        let overlays = Arc::new(load_overlay_pipeline(
+            &config.workspace_path,
+            config.trust_workspace_plugins,
+        ));
         let (events_tx, _) = broadcast::channel(4096);
         let closed_sessions = Arc::new(Mutex::new(HashSet::new()));
         let pty = Arc::new(PtyManager::with_closed_sessions(
@@ -212,16 +225,21 @@ impl DaemonState {
         self.shutdown_flag.load(Ordering::SeqCst)
     }
 
+    pub fn shutdown_notify(&self) -> Arc<Notify> {
+        self.shutdown_notify.clone()
+    }
+
     pub async fn wait_shutdown(&self) {
+        let notified = self.shutdown_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_shutdown() {
             return;
         }
-        self.shutdown_notify.notified().await;
+        notified.await;
     }
 
-    pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.shutdown_notify.notify_waiters();
+    fn stop_runtime_resources(&self) {
         let handles: Vec<AbortHandle> = self
             .active_turns
             .lock()
@@ -233,6 +251,12 @@ impl DaemonState {
         }
         self.pty.kill_all();
         self.artifact_server.shutdown();
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        self.stop_runtime_resources();
     }
 
     pub async fn handle_request(self: &Arc<Self>, request: DaemonRequest) -> DaemonResponse {
@@ -350,9 +374,21 @@ impl DaemonState {
                         "session {session_id} not found"
                     )));
                 }
+                let trimmed_b64 = data_b64.trim();
+                let max_encoded_len = ((MAX_PTY_INPUT_BYTES / 3) + 2) * 4;
+                if trimmed_b64.len() > max_encoded_len {
+                    return Err(RpcError::invalid(format!(
+                        "PTY input payload exceeds maximum size of {MAX_PTY_INPUT_BYTES} bytes"
+                    )));
+                }
                 let bytes = STANDARD
-                    .decode(data_b64.trim())
+                    .decode(trimmed_b64)
                     .map_err(|err| RpcError::invalid(format!("invalid base64 data: {err}")))?;
+                if bytes.len() > MAX_PTY_INPUT_BYTES {
+                    return Err(RpcError::invalid(format!(
+                        "PTY input payload exceeds maximum size of {MAX_PTY_INPUT_BYTES} bytes"
+                    )));
+                }
                 self.pty
                     .write_input(session_id, &bytes)
                     .map_err(|err| RpcError::internal(err.to_string()))?;
@@ -462,6 +498,15 @@ impl DaemonState {
                 kind,
                 path,
             } => {
+                let meta = tokio::fs::metadata(&path).await.map_err(|err| {
+                    RpcError::invalid(format!("artifact path `{path}` is not accessible: {err}"))
+                })?;
+                if !(meta.is_file() || meta.is_dir()) {
+                    return Err(RpcError::invalid(format!(
+                        "artifact path `{path}` must be a regular file or directory"
+                    )));
+                }
+
                 let id = new_id();
                 if self.has_enabled_plugins_for(OverlayHookPoint::ArtifactBeforeRender) {
                     let ctx = OverlayContext {
@@ -509,15 +554,20 @@ impl DaemonState {
                 transport,
                 target,
             } => {
-                if name.trim().is_empty() || target.trim().is_empty() {
+                let trimmed_name = name.trim();
+                let trimmed_target = target.trim();
+                if trimmed_name.is_empty() || trimmed_target.is_empty() {
                     return Err(RpcError::invalid(
                         "remote name and target cannot be empty".to_string(),
                     ));
                 }
+                if let Err(msg) = remote::validate_ssh_target(trimmed_target) {
+                    return Err(RpcError::invalid(msg));
+                }
                 let remote = RemoteHostConfig {
-                    name: name.trim().to_string(),
+                    name: trimmed_name.to_string(),
                     transport,
-                    target: target.trim().to_string(),
+                    target: trimmed_target.to_string(),
                     online: true,
                 };
                 self.ledger.upsert_remote(&remote)?;
@@ -547,6 +597,68 @@ impl DaemonState {
                 let dir = self.resolve_git_target_dir(session_id, workspace_path.as_deref())?;
                 let diff = get_git_diff(&dir, file_path.as_deref(), staged).await;
                 Ok(serde_json::to_value(diff)?)
+            }
+
+            DaemonRequest::StartOrchestratedSwarm {
+                mission,
+                workspace_path,
+                root_agent,
+                root_model,
+                worker_agents,
+                pattern,
+            } => {
+                self.start_orchestrated_swarm(
+                    mission,
+                    workspace_path,
+                    root_agent,
+                    root_model,
+                    worker_agents,
+                    pattern,
+                )
+                .await
+            }
+
+            DaemonRequest::CreateMeeting {
+                orchestrator_id,
+                topic,
+            } => self.create_meeting(orchestrator_id, topic).await,
+
+            DaemonRequest::Shutdown { clear_sessions } => {
+                // Abort all active turns and kill all PTYs synchronously before responding.
+                let handles: Vec<AbortHandle> = self
+                    .active_turns
+                    .lock()
+                    .drain()
+                    .map(|(_, (_, h))| h)
+                    .collect();
+                for handle in handles {
+                    handle.abort();
+                }
+                let pty = self.pty.clone();
+                let _ = tokio::task::spawn_blocking(move || pty.kill_all()).await;
+                self.artifact_server.shutdown();
+
+                if clear_sessions {
+                    self.ledger.clear_all_sessions()?;
+                    self.closed_sessions.lock().clear();
+                    self.resume_tokens.lock().clear();
+                    self.pending_retries.lock().clear();
+                    self.retry_attempts.lock().clear();
+                    self.last_prompts.lock().clear();
+                }
+
+                // Defer notifying shutdown waiters slightly so the JSON-RPC Ok frame
+                // flushes cleanly back to the caller before `xqcd` exits.
+                let state = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    state.shutdown();
+                });
+
+                Ok(serde_json::json!({
+                    "shutting_down": true,
+                    "cleared_sessions": clear_sessions,
+                }))
             }
         }
     }
@@ -651,6 +763,9 @@ impl DaemonState {
             agent,
             model: model.clone(),
             state: AgentState::Idle,
+            role: SessionRole::Standard,
+            task_summary: None,
+            meeting_orchestrator_id: None,
             parent_id,
             children: Vec::new(),
             die_with_parent,
@@ -757,13 +872,6 @@ impl DaemonState {
             }));
         }
 
-        if self.adapters.get(session.agent).is_none() {
-            return Err(RpcError::invalid(format!(
-                "no GUI adapter available for agent `{}`",
-                session.agent.as_str()
-            )));
-        }
-
         let norm = normalize_prompt(&prompt);
         let ctx = OverlayContext {
             hook_point: OverlayHookPoint::PromptBeforeDispatch,
@@ -824,6 +932,56 @@ impl DaemonState {
             }
         };
 
+        // Natural emergency meeting trigger when speaking to an Orchestrator session.
+        if session.role == SessionRole::Orchestrator && is_meeting_trigger(&effective_prompt) {
+            self.append_and_emit_message(
+                session_id,
+                ChatRole::User,
+                effective_prompt.clone(),
+                None,
+                Some(serde_json::json!({
+                    "original_prompt": norm.original,
+                    "directives": norm.directives,
+                    "target_model": norm.target_model,
+                })),
+            )?;
+            let meeting = self.create_meeting_internal(session_id, effective_prompt.clone())?;
+            self.append_and_emit_message(
+                session_id,
+                ChatRole::System,
+                format!(
+                    "Emergency meeting convened: \"{}\" (session {}). Live orchestrator & worker status has been posted to the meeting room.",
+                    meeting.label, meeting.id
+                ),
+                None,
+                Some(serde_json::json!({
+                    "meeting_session_id": meeting.id,
+                    "meeting_label": meeting.label,
+                })),
+            )?;
+            session.updated_at = Utc::now();
+            self.ledger.upsert_session(&session)?;
+            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                session: session.clone(),
+            });
+            return Ok(serde_json::json!({
+                "session_id": session_id,
+                "accepted": true,
+                "meeting_created": true,
+                "meeting": meeting,
+                "normalized_prompt": effective_prompt,
+                "directives": norm.directives,
+            }));
+        }
+
+        if self.adapters.get(session.agent).is_none() {
+            return Err(RpcError::invalid(format!(
+                "no GUI adapter available for agent `{}`",
+                session.agent.as_str()
+            )));
+        }
+
+        // Always persist the user's clean prompt in ChatRole::User.
         self.append_and_emit_message(
             session_id,
             ChatRole::User,
@@ -836,12 +994,80 @@ impl DaemonState {
             })),
         )?;
 
+        let mut dispatched_worker_ids: Vec<SessionId> = Vec::new();
+        let adapter_prompt = match session.role {
+            SessionRole::Orchestrator => {
+                let children = self.list_child_sessions(session_id)?;
+                let roster =
+                    self.build_swarm_roster_block(&session, &children, "[SWARM STATUS ROSTER]", None);
+                format!("{roster}\n\n[USER DIRECTIVE]\n{effective_prompt}")
+            }
+            SessionRole::Meeting => {
+                if let Some(root_id) = session.meeting_orchestrator_id {
+                    let root = self.ledger.get_session(root_id)?;
+                    let children = self.list_child_sessions(root_id)?;
+                    let targeted = match_redirected_workers(&effective_prompt, &children);
+                    let mut dispatched_labels = Vec::new();
+                    for worker in targeted {
+                        if let Some((wid, wlabel)) =
+                            self.dispatch_worker_redirect(worker, &session.label, &effective_prompt)?
+                        {
+                            dispatched_worker_ids.push(wid);
+                            dispatched_labels.push(wlabel);
+                        }
+                    }
+
+                    let dispatch_note = if !dispatched_labels.is_empty() {
+                        let note = format!(
+                            "Dispatched follow-up directive to worker(s): {}",
+                            dispatched_labels.join(", ")
+                        );
+                        self.append_and_emit_message(
+                            session_id,
+                            ChatRole::System,
+                            note.clone(),
+                            None,
+                            Some(serde_json::json!({
+                                "dispatched_worker_ids": dispatched_worker_ids,
+                                "dispatched_worker_labels": dispatched_labels,
+                            })),
+                        )?;
+                        Some(note)
+                    } else {
+                        None
+                    };
+
+                    // Re-read children so the meeting coordinator sees the updated worker states.
+                    let fresh_children = self.list_child_sessions(root_id)?;
+                    let context = if let Some(ref orch) = root {
+                        self.build_swarm_roster_block(
+                            orch,
+                            &fresh_children,
+                            "[EMERGENCY MEETING CONTEXT]",
+                            dispatch_note.as_deref(),
+                        )
+                    } else {
+                        self.build_swarm_roster_block(
+                            &session,
+                            &fresh_children,
+                            "[EMERGENCY MEETING CONTEXT]",
+                            dispatch_note.as_deref(),
+                        )
+                    };
+                    format!("{context}\n\n[MEETING PARTICIPANT MESSAGE]\n{effective_prompt}")
+                } else {
+                    effective_prompt.clone()
+                }
+            }
+            SessionRole::Standard | SessionRole::Worker => effective_prompt.clone(),
+        };
+
         let _ = self.ledger.clear_retry(session_id);
         self.pending_retries.lock().remove(&session_id);
         self.retry_attempts.lock().remove(&session_id);
         self.last_prompts
             .lock()
-            .insert(session_id, effective_prompt.clone());
+            .insert(session_id, adapter_prompt.clone());
 
         session.state = AgentState::Working {
             progress: None,
@@ -854,13 +1080,14 @@ impl DaemonState {
             session: session.clone(),
         });
 
-        self.spawn_gui_turn(session, effective_prompt.clone(), 0, 0, true);
+        self.spawn_gui_turn(session, adapter_prompt, 0, 0, true);
 
         Ok(serde_json::json!({
             "session_id": session_id,
             "accepted": true,
             "normalized_prompt": effective_prompt,
             "directives": norm.directives,
+            "dispatched_worker_ids": dispatched_worker_ids,
         }))
     }
 
@@ -912,7 +1139,10 @@ impl DaemonState {
             session.updated_at = Utc::now();
             let _ = self.ledger.upsert_session(&session);
             let _ = self.append_and_emit_message(session_id, ChatRole::System, msg, None, None);
-            let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                session: session.clone(),
+            });
+            self.report_worker_status_to_parent(&session);
             return;
         };
 
@@ -1195,7 +1425,9 @@ impl DaemonState {
                         session.state = AgentState::Done { summary: None };
                         session.updated_at = Utc::now();
                         let _ = self.ledger.upsert_session(&session);
-                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                            session: session.clone(),
+                        });
                         self.sync_swarm_worker_state(session_id, WorkerState::Verified);
                     }
                 }
@@ -1223,7 +1455,9 @@ impl DaemonState {
                             None,
                             None,
                         );
-                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                            session: session.clone(),
+                        });
                         self.sync_swarm_worker_state(session_id, WorkerState::Failed);
                     }
                 }
@@ -1242,11 +1476,17 @@ impl DaemonState {
                             None,
                             None,
                         );
-                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated { session });
+                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                            session: session.clone(),
+                        });
                         self.sync_swarm_worker_state(session_id, WorkerState::Failed);
                     }
                 }
             }
+        }
+
+        if !self.is_shutdown() && !self.closed_sessions.lock().contains(&session_id) {
+            self.report_worker_status_to_parent(&session);
         }
     }
 
@@ -1714,6 +1954,27 @@ impl DaemonState {
         let ws = self.resolve_workspace(&workspace_path);
         let ws_str = ws.display().to_string();
 
+        let planned_workers = match &pattern {
+            SwarmPattern::ParallelFanOut => {
+                if agents.is_empty() {
+                    3
+                } else {
+                    agents.len()
+                }
+            }
+            SwarmPattern::TournamentBestOfN { versions } => (*versions).max(1),
+            SwarmPattern::AdversarialRatFuzz { seeds } => (*seeds).max(1),
+            SwarmPattern::CrossModelRedTeam => {
+                let pool_len = if agents.is_empty() { 3 } else { agents.len() };
+                pool_len.max(2)
+            }
+        };
+        if planned_workers > MAX_SWARM_WORKERS {
+            return Err(RpcError::invalid(format!(
+                "swarm worker count {planned_workers} exceeds maximum allowed ({MAX_SWARM_WORKERS})"
+            )));
+        }
+
         let worker_templates = plan_swarm_workers(&mission, &pattern, &agents);
         let requested_workers = worker_templates.len().max(1);
 
@@ -1824,6 +2085,9 @@ impl DaemonState {
                 agent,
                 model: None,
                 state: session_state,
+                role: SessionRole::Worker,
+                task_summary: Some(summarize_text(&worker_prompt, 120)),
+                meeting_orchestrator_id: None,
                 parent_id: None,
                 children: Vec::new(),
                 die_with_parent: false,
@@ -1905,6 +2169,630 @@ impl DaemonState {
         }
 
         Ok(serde_json::to_value(swarm)?)
+    }
+
+    async fn start_orchestrated_swarm(
+        self: &Arc<Self>,
+        mission: String,
+        workspace_path: String,
+        root_agent: AgentKind,
+        root_model: Option<String>,
+        worker_agents: Vec<AgentKind>,
+        pattern: SwarmPattern,
+    ) -> Result<serde_json::Value, RpcError> {
+        let mission = mission.trim().to_string();
+        if mission.is_empty() {
+            return Err(RpcError::invalid(
+                "orchestrated swarm mission cannot be empty".to_string(),
+            ));
+        }
+        if worker_agents.is_empty() {
+            return Err(RpcError::invalid(
+                "worker_agents must contain at least one worker agent".to_string(),
+            ));
+        }
+        if worker_agents.len() > MAX_SWARM_WORKERS {
+            return Err(RpcError::invalid(format!(
+                "worker_agents count {} exceeds maximum allowed ({MAX_SWARM_WORKERS})",
+                worker_agents.len()
+            )));
+        }
+
+        let worker_plans = plan_orchestrated_workers(&mission, &pattern, &worker_agents);
+        if worker_plans.len() > MAX_SWARM_WORKERS {
+            return Err(RpcError::invalid(format!(
+                "planned swarm worker count {} exceeds maximum allowed ({MAX_SWARM_WORKERS})",
+                worker_plans.len()
+            )));
+        }
+
+        let ws = self.resolve_workspace(&workspace_path);
+        let ws_str = ws.display().to_string();
+        let requested_workers = worker_plans.len().max(1);
+
+        if self.has_enabled_plugins_for(OverlayHookPoint::SwarmBeforeSpawn) {
+            let ctx = OverlayContext {
+                hook_point: OverlayHookPoint::SwarmBeforeSpawn,
+                session_id: None,
+                workspace_path: Some(ws_str.clone()),
+                payload: serde_json::json!({
+                    "mission": mission,
+                    "pattern": pattern,
+                    "requested_workers": requested_workers,
+                    "root_agent": root_agent,
+                    "worker_agents": worker_agents,
+                }),
+            };
+            let outcome = self.overlays.execute(ctx).await;
+            if let OverlayVerdict::Deny { reason } = outcome.verdict {
+                return Err(RpcError::forbidden(reason));
+            }
+        }
+
+        let has_online_remote = self.ledger.list_remotes()?.into_iter().any(|r| r.online);
+        let current_burn: f64 = self
+            .ledger
+            .list_sessions()?
+            .iter()
+            .map(|s| s.telemetry.estimated_cost_usd)
+            .sum();
+
+        let max_running =
+            match self
+                .governor
+                .evaluate(requested_workers, current_burn, has_online_remote)
+            {
+                GovernorDecision::PauseBudget { reason } => return Err(RpcError::quota(reason)),
+                GovernorDecision::Proceed { max_parallel }
+                | GovernorDecision::Throttle { max_parallel, .. } => max_parallel,
+                GovernorDecision::OffloadRemote { .. } => requested_workers,
+            };
+
+        let swarm_id = new_id();
+        let root_id = new_id();
+        let wt_mgr = WorktreeManager::new();
+        let (base_commit, is_git_repo) = match wt_mgr.current_head(&ws).await {
+            Ok(head) => (head, true),
+            Err(_) => ("no-git".to_string(), false),
+        };
+
+        let now = Utc::now();
+        let mut worker_sessions: Vec<SessionInfo> = Vec::with_capacity(worker_plans.len());
+        let mut worker_ids: Vec<SessionId> = Vec::with_capacity(worker_plans.len());
+        let mut worker_specs: Vec<WorkerSpec> = Vec::with_capacity(worker_plans.len());
+        let mut worker_messages: Vec<(SessionId, ChatRole, String, serde_json::Value)> = Vec::new();
+        let mut turns_to_spawn: Vec<(SessionInfo, String)> = Vec::new();
+        let mut delegation_lines: Vec<String> = Vec::with_capacity(worker_plans.len());
+
+        for (idx, plan) in worker_plans.into_iter().enumerate() {
+            let mut worktree_path = None;
+            let mut branch = None;
+            if is_git_repo {
+                let worker_slug = format!("{}-{}", plan.slug, idx + 1);
+                match wt_mgr
+                    .create_worker_worktree(&ws, swarm_id, &worker_slug)
+                    .await
+                {
+                    Ok(handle) => {
+                        worktree_path = Some(handle.path.display().to_string());
+                        branch = Some(handle.branch);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%swarm_id, role = %plan.slug, "skipping worktree creation: {err}");
+                    }
+                }
+            }
+
+            let worker_ws = worktree_path.clone().unwrap_or_else(|| ws_str.clone());
+            let is_runnable = plan.agent == AgentKind::Mock
+                || (self.adapters.get(plan.agent).is_some()
+                    && find_binary_in_path(plan.agent.as_str()).is_some());
+
+            let (worker_state, session_state, failure_reason) = if idx >= max_running {
+                (WorkerState::Queued, AgentState::Idle, None)
+            } else if is_runnable {
+                (
+                    WorkerState::Running,
+                    AgentState::Working {
+                        progress: None,
+                        message: Some(format!("Working on {}", plan.task_summary)),
+                    },
+                    None,
+                )
+            } else {
+                let reason = format!(
+                    "agent `{}` is not installed on PATH; skipping worker spawn",
+                    plan.agent.as_str()
+                );
+                tracing::warn!(%swarm_id, role = %plan.slug, "{reason}");
+                (
+                    WorkerState::Failed,
+                    AgentState::Error {
+                        message: reason.clone(),
+                    },
+                    Some(reason),
+                )
+            };
+
+            let sess_id = new_id();
+            let sess = SessionInfo {
+                id: sess_id,
+                label: plan.label.clone(),
+                workspace_path: worker_ws.clone(),
+                host: self.config.host_name.clone(),
+                mode: SessionMode::Gui,
+                agent: plan.agent,
+                model: None,
+                state: session_state,
+                role: SessionRole::Worker,
+                task_summary: Some(plan.task_summary.clone()),
+                meeting_orchestrator_id: None,
+                parent_id: Some(root_id),
+                children: Vec::new(),
+                die_with_parent: true,
+                worktree_branch: branch.clone(),
+                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                telemetry: UsageTelemetry::default(),
+                cwd: Some(worker_ws),
+                resume_command: None,
+                created_at: now,
+                updated_at: now,
+            };
+
+            let branch_note = branch
+                .as_deref()
+                .map(|b| format!(" [branch: {b}]"))
+                .unwrap_or_default();
+            let status_note = match worker_state {
+                WorkerState::Running => "running",
+                WorkerState::Queued => "queued",
+                WorkerState::Failed => "failed (CLI unavailable)",
+                _ => "idle",
+            };
+            delegation_lines.push(format!(
+                "- **{}** (`{}`){}: {} ({})",
+                plan.label,
+                plan.agent.as_str(),
+                branch_note,
+                plan.task_summary,
+                status_note
+            ));
+
+            if let Some(reason) = failure_reason {
+                worker_messages.push((
+                    sess_id,
+                    ChatRole::System,
+                    reason,
+                    serde_json::json!({
+                        "swarm_id": swarm_id,
+                        "orchestrator_id": root_id,
+                        "role": plan.slug,
+                    }),
+                ));
+            } else if worker_state == WorkerState::Running {
+                worker_messages.push((
+                    sess_id,
+                    ChatRole::User,
+                    plan.prompt.clone(),
+                    serde_json::json!({
+                        "swarm_id": swarm_id,
+                        "orchestrator_id": root_id,
+                        "role": plan.slug,
+                    }),
+                ));
+                self.last_prompts.lock().insert(sess_id, plan.prompt.clone());
+                turns_to_spawn.push((sess.clone(), plan.prompt.clone()));
+            }
+
+            worker_ids.push(sess_id);
+            worker_sessions.push(sess);
+            worker_specs.push(WorkerSpec {
+                id: new_id(),
+                role: plan.slug,
+                agent: plan.agent,
+                model: None,
+                prompt: plan.prompt,
+                owned_paths: Vec::new(),
+                worktree_path,
+                branch,
+                state: worker_state,
+                session_id: Some(sess_id),
+                score: None,
+            });
+        }
+
+        let root = SessionInfo {
+            id: root_id,
+            label: format!("Orchestrator · {}", summarize_text(&mission, 48)),
+            workspace_path: ws_str.clone(),
+            host: self.config.host_name.clone(),
+            mode: SessionMode::Gui,
+            agent: root_agent,
+            model: root_model,
+            state: AgentState::Idle,
+            role: SessionRole::Orchestrator,
+            task_summary: Some(mission.clone()),
+            meeting_orchestrator_id: None,
+            parent_id: None,
+            children: worker_ids,
+            die_with_parent: false,
+            worktree_branch: None,
+            quota_policy: xqcode_proto::QuotaPolicy::default(),
+            telemetry: UsageTelemetry::default(),
+            cwd: Some(ws_str.clone()),
+            resume_command: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // Persist root and children before appending messages (SQLite FK constraint).
+        self.ledger.upsert_session(&root)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+            session: root.clone(),
+        });
+
+        for worker_sess in &worker_sessions {
+            self.ledger.upsert_session(worker_sess)?;
+            let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+                session: worker_sess.clone(),
+            });
+        }
+
+        let delegation_summary = format!(
+            "Orchestrated swarm started for mission: **{}**\nDelegated {} worker(s):\n{}",
+            mission,
+            worker_sessions.len(),
+            delegation_lines.join("\n")
+        );
+        self.append_and_emit_message(
+            root_id,
+            ChatRole::System,
+            delegation_summary,
+            None,
+            Some(serde_json::json!({
+                "swarm_id": swarm_id,
+                "worker_ids": root.children,
+            })),
+        )?;
+
+        for (sid, role, content, meta) in worker_messages {
+            let _ = self.append_and_emit_message(sid, role, content, None, Some(meta));
+        }
+
+        let swarm = SwarmRun {
+            id: swarm_id,
+            mission,
+            workspace_path: ws_str,
+            base_commit,
+            pattern,
+            workers: worker_specs,
+            created_at: now,
+            updated_at: now,
+        };
+        self.ledger.upsert_swarm(&swarm)?;
+        let _ = self.events_tx.send(DaemonEvent::SwarmUpdated {
+            swarm: swarm.clone(),
+        });
+
+        for (sess, worker_prompt) in turns_to_spawn {
+            self.spawn_gui_turn(sess, worker_prompt, 0, 0, false);
+        }
+
+        Ok(serde_json::json!({
+            "orchestrator": root,
+            "workers": worker_sessions,
+        }))
+    }
+
+    async fn create_meeting(
+        self: &Arc<Self>,
+        orchestrator_id: SessionId,
+        topic: String,
+    ) -> Result<serde_json::Value, RpcError> {
+        let meeting = self.create_meeting_internal(orchestrator_id, topic)?;
+        Ok(serde_json::json!({ "session": meeting }))
+    }
+
+    fn create_meeting_internal(
+        &self,
+        orchestrator_id: SessionId,
+        topic: String,
+    ) -> Result<SessionInfo, RpcError> {
+        let orchestrator = self
+            .ledger
+            .get_session(orchestrator_id)?
+            .ok_or_else(|| RpcError::not_found(format!("orchestrator {orchestrator_id} not found")))?;
+
+        let clean_topic = {
+            let t = topic.trim();
+            if t.is_empty() {
+                "Emergency Swarm Sync".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+
+        let children = self.list_child_sessions(orchestrator_id)?;
+        let meeting_id = new_id();
+        let now = Utc::now();
+        let meeting = SessionInfo {
+            id: meeting_id,
+            label: format!("Meeting · {}", summarize_text(&clean_topic, 42)),
+            workspace_path: orchestrator.workspace_path.clone(),
+            host: orchestrator.host.clone(),
+            mode: SessionMode::Gui,
+            agent: orchestrator.agent,
+            model: orchestrator.model.clone(),
+            state: AgentState::Idle,
+            role: SessionRole::Meeting,
+            task_summary: Some(clean_topic.clone()),
+            meeting_orchestrator_id: Some(orchestrator_id),
+            parent_id: None,
+            children: Vec::new(),
+            die_with_parent: false,
+            worktree_branch: None,
+            quota_policy: orchestrator.quota_policy.clone(),
+            telemetry: UsageTelemetry::default(),
+            cwd: orchestrator.cwd.clone(),
+            resume_command: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.ledger.upsert_session(&meeting)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+            session: meeting.clone(),
+        });
+
+        let header = format!("## Emergency Meeting Brief · {}", summarize_text(&clean_topic, 80));
+        let brief = self.build_swarm_roster_block(&orchestrator, &children, &header, None);
+        self.append_and_emit_message(
+            meeting_id,
+            ChatRole::Assistant,
+            brief,
+            None,
+            Some(serde_json::json!({
+                "meeting_brief": true,
+                "orchestrator_id": orchestrator_id,
+                "topic": clean_topic,
+            })),
+        )?;
+
+        Ok(meeting)
+    }
+
+    fn list_child_sessions(&self, parent_id: SessionId) -> Result<Vec<SessionInfo>, RpcError> {
+        let mut children: Vec<SessionInfo> = self
+            .ledger
+            .list_sessions()?
+            .into_iter()
+            .filter(|s| s.parent_id == Some(parent_id))
+            .collect();
+        children.sort_by_key(|s| (s.created_at, s.label.clone()));
+        Ok(children)
+    }
+
+    fn last_session_output_snippet(&self, session_id: SessionId, max_chars: usize) -> Option<String> {
+        let messages = self.ledger.list_messages(session_id).ok()?;
+        let msg = messages
+            .iter()
+            .rev()
+            .find(|m| {
+                matches!(
+                    m.role,
+                    ChatRole::Assistant | ChatRole::ApprovalRequest | ChatRole::System
+                ) && !m.content.trim().is_empty()
+            })
+            .or_else(|| messages.last())?;
+        let snippet = summarize_text(&msg.content, max_chars);
+        if snippet.is_empty() {
+            None
+        } else {
+            Some(snippet)
+        }
+    }
+
+    fn build_swarm_roster_block(
+        &self,
+        orchestrator: &SessionInfo,
+        children: &[SessionInfo],
+        heading: &str,
+        dispatch_note: Option<&str>,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str(heading);
+        out.push('\n');
+
+        let orch_task = orchestrator
+            .task_summary
+            .as_deref()
+            .unwrap_or("(no mission summary)");
+        let (orch_state, orch_blocker) = format_state_brief(&orchestrator.state);
+        let orch_last = self
+            .last_session_output_snippet(orchestrator.id, 140)
+            .unwrap_or_else(|| "no output yet".to_string());
+
+        out.push_str(&format!(
+            "Orchestrator: {} (agent: {}{})\n",
+            orchestrator.label,
+            orchestrator.agent.as_str(),
+            orchestrator
+                .model
+                .as_deref()
+                .map(|m| format!(", model: {m}"))
+                .unwrap_or_default()
+        ));
+        out.push_str(&format!("  Mission: {orch_task}\n"));
+        out.push_str(&format!("  State: {orch_state}"));
+        if let Some(blocker) = orch_blocker {
+            out.push_str(&format!(" | Blocker: {blocker}"));
+        }
+        out.push('\n');
+        out.push_str(&format!("  Last Update: {orch_last}\n"));
+
+        out.push_str(&format!("Workers ({}):\n", children.len()));
+        if children.is_empty() {
+            out.push_str("  (no child workers spawned)\n");
+        } else {
+            for worker in children {
+                let task = worker
+                    .task_summary
+                    .as_deref()
+                    .unwrap_or("general swarm task");
+                let (state_str, blocker) = format_state_brief(&worker.state);
+                let branch = worker
+                    .worktree_branch
+                    .as_deref()
+                    .unwrap_or("workspace-default");
+                let last_msg = self
+                    .last_session_output_snippet(worker.id, 140)
+                    .unwrap_or_else(|| "no output yet".to_string());
+                out.push_str(&format!(
+                    "- {} | agent: {} | owns: {} | state: {} | blockers: {} | branch: {} | last: {}\n",
+                    worker.label,
+                    worker.agent.as_str(),
+                    task,
+                    state_str,
+                    blocker.unwrap_or_else(|| "none".to_string()),
+                    branch,
+                    last_msg,
+                ));
+            }
+        }
+
+        if let Some(note) = dispatch_note {
+            out.push_str(&format!("Dispatched Redirects: {note}\n"));
+        }
+
+        out.trim_end().to_string()
+    }
+
+    fn dispatch_worker_redirect(
+        self: &Arc<Self>,
+        mut worker: SessionInfo,
+        meeting_label: &str,
+        user_prompt: &str,
+    ) -> Result<Option<(SessionId, String)>, RpcError> {
+        let worker_id = worker.id;
+        let worker_label = worker.label.clone();
+        let directive = format!("[Emergency Meeting Directive · {meeting_label}]\n{user_prompt}");
+
+        if worker.mode == SessionMode::Terminal {
+            let payload = format!("{directive}\n");
+            let _ = self.pty.write_input(worker_id, payload.as_bytes());
+            return Ok(Some((worker_id, worker_label)));
+        }
+
+        let is_runnable = worker.agent == AgentKind::Mock
+            || (self.adapters.get(worker.agent).is_some()
+                && find_binary_in_path(worker.agent.as_str()).is_some());
+
+        self.append_and_emit_message(
+            worker_id,
+            ChatRole::User,
+            directive.clone(),
+            None,
+            Some(serde_json::json!({
+                "redirected_from_meeting": meeting_label,
+            })),
+        )?;
+
+        if is_runnable {
+            let _ = self.ledger.clear_retry(worker_id);
+            self.pending_retries.lock().remove(&worker_id);
+            self.retry_attempts.lock().remove(&worker_id);
+            self.last_prompts.lock().insert(worker_id, directive.clone());
+
+            worker.state = AgentState::Working {
+                progress: None,
+                message: Some(format!("Redirected from {meeting_label}")),
+            };
+            worker.telemetry.rate_limit_resets_at = None;
+            worker.updated_at = Utc::now();
+            self.ledger.upsert_session(&worker)?;
+            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                session: worker.clone(),
+            });
+
+            self.spawn_gui_turn(worker, directive, 0, 0, true);
+        } else {
+            let _ = self.append_and_emit_message(
+                worker_id,
+                ChatRole::System,
+                format!(
+                    "Queued redirect from {meeting_label}, but agent `{}` is not installed on PATH.",
+                    worker.agent.as_str()
+                ),
+                None,
+                None,
+            );
+        }
+
+        Ok(Some((worker_id, worker_label)))
+    }
+
+    fn report_worker_status_to_parent(&self, worker: &SessionInfo) {
+        if worker.role != SessionRole::Worker {
+            return;
+        }
+        let Some(parent_id) = worker.parent_id else {
+            return;
+        };
+        let Ok(Some(mut parent)) = self.ledger.get_session(parent_id) else {
+            return;
+        };
+
+        let (status_label, detail) = match &worker.state {
+            AgentState::Done { summary } => {
+                let snippet = summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| summarize_text(s, 200))
+                    .or_else(|| self.last_session_output_snippet(worker.id, 200))
+                    .unwrap_or_else(|| "Turn completed.".to_string());
+                ("DONE", snippet)
+            }
+            AgentState::Blocked { kind, message, .. } => {
+                let detail = message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| summarize_text(s, 200))
+                    .unwrap_or_else(|| format!("Blocked ({kind:?})"));
+                ("BLOCKED", detail)
+            }
+            AgentState::Error { message } => ("ERROR", summarize_text(message, 200)),
+            _ => return,
+        };
+
+        let report = format!(
+            "[Report · {} ({})] {}: {}",
+            worker.label,
+            worker.agent.as_str(),
+            status_label,
+            detail
+        );
+
+        let _ = self.append_and_emit_message(
+            parent_id,
+            ChatRole::System,
+            report,
+            None,
+            Some(serde_json::json!({
+                "report_from_session_id": worker.id,
+                "report_from_label": worker.label,
+                "report_from_agent": worker.agent,
+                "report_status": status_label,
+            })),
+        );
+
+        parent.updated_at = Utc::now();
+        if self.ledger.upsert_session(&parent).is_ok() {
+            let _ = self
+                .events_tx
+                .send(DaemonEvent::SessionUpdated { session: parent });
+        }
     }
 
     async fn overcooked_rollback(
@@ -2116,10 +3004,101 @@ fn spawn_quota_retry_loop(state: &Arc<DaemonState>) {
     });
 }
 
-fn load_overlay_pipeline(workspace_path: &Path) -> OverlayPipeline {
+fn trusted_workspaces_file_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".xqcode").join("trusted_workspaces.json"))
+}
+
+fn canonicalize_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_workspace_in_trust_file(workspace_path: &Path, trust_file: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(trust_file) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        tracing::warn!(
+            path = %trust_file.display(),
+            "ignoring malformed trusted_workspaces.json"
+        );
+        return false;
+    };
+    let entries = val
+        .as_array()
+        .or_else(|| val.get("trusted").and_then(|v| v.as_array()))
+        .or_else(|| val.get("workspaces").and_then(|v| v.as_array()));
+    let Some(entries) = entries else {
+        return false;
+    };
+
+    let target = canonicalize_or_self(workspace_path);
+    entries
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|entry| canonicalize_or_self(Path::new(entry)) == target)
+}
+
+fn is_workspace_trusted(workspace_path: &Path, config_trust: bool) -> bool {
+    if config_trust {
+        return true;
+    }
+    if let Ok(val) = std::env::var("XQCODE_TRUST_WORKSPACE")
+        && matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    {
+        return true;
+    }
+    if let Some(trust_file) = trusted_workspaces_file_path()
+        && is_workspace_in_trust_file(workspace_path, &trust_file)
+    {
+        return true;
+    }
+    false
+}
+
+fn load_overlay_pipeline(workspace_path: &Path, trust_workspace_plugins: bool) -> OverlayPipeline {
     let mut pipeline = OverlayPipeline::new();
+
+    // Global user plugins in ~/.xqcode/plugins/ are trusted user-level configuration.
+    let global_plugins_dir = dirs::home_dir().map(|h| h.join(".xqcode").join("plugins"));
+    if let Some(ref global_dir) = global_plugins_dir
+        && global_dir.is_dir()
+    {
+        match discover_plugins(global_dir) {
+            Ok(plugins) => pipeline.register_plugins(plugins),
+            Err(err) => tracing::warn!(
+                path = %global_dir.display(),
+                "failed loading global ~/.xqcode/plugins: {err}"
+            ),
+        }
+    }
+
     let agents_dir = workspace_path.join(".agents");
-    if agents_dir.join("hooks.json").is_file() {
+    let has_ws_hooks = agents_dir.join("hooks.json").is_file();
+    let ws_plugins_dir = workspace_path.join(".xqcode").join("plugins");
+    let same_as_global = global_plugins_dir
+        .as_ref()
+        .is_some_and(|g| canonicalize_or_self(g) == canonicalize_or_self(&ws_plugins_dir));
+    let has_ws_plugins = !same_as_global && ws_plugins_dir.is_dir();
+
+    if !has_ws_hooks && !has_ws_plugins {
+        return pipeline;
+    }
+
+    if !is_workspace_trusted(workspace_path, trust_workspace_plugins) {
+        tracing::warn!(
+            workspace = %workspace_path.display(),
+            "skipping untrusted workspace-local .agents/hooks.json / .xqcode/plugins; \
+             trust via XQCODE_TRUST_WORKSPACE=1 or ~/.xqcode/trusted_workspaces.json"
+        );
+        return pipeline;
+    }
+
+    if has_ws_hooks {
         match discover_antigravity_hooks(&agents_dir) {
             Ok(plugins) => pipeline.register_plugins(plugins),
             Err(err) => tracing::warn!(
@@ -2129,8 +3108,7 @@ fn load_overlay_pipeline(workspace_path: &Path) -> OverlayPipeline {
         }
     }
 
-    let ws_plugins_dir = workspace_path.join(".xqcode").join("plugins");
-    if ws_plugins_dir.is_dir() {
+    if has_ws_plugins {
         match discover_plugins(&ws_plugins_dir) {
             Ok(plugins) => pipeline.register_plugins(plugins),
             Err(err) => tracing::warn!(
@@ -2205,6 +3183,281 @@ fn plan_swarm_workers(
                 .collect()
         }
     }
+}
+
+struct OrchestratedWorkerPlan {
+    slug: String,
+    label: String,
+    task_summary: String,
+    agent: AgentKind,
+    prompt: String,
+}
+
+fn plan_orchestrated_workers(
+    mission: &str,
+    pattern: &SwarmPattern,
+    agents: &[AgentKind],
+) -> Vec<OrchestratedWorkerPlan> {
+    let short_mission = summarize_text(mission, 72);
+    match pattern {
+        SwarmPattern::ParallelFanOut => {
+            if agents.len() == 1 {
+                let agent = agents[0];
+                let task_summary = format!("Core implementation: {short_mission}");
+                return vec![OrchestratedWorkerPlan {
+                    slug: "core".to_string(),
+                    label: format!("Core · {}", agent.as_str()),
+                    task_summary: task_summary.clone(),
+                    agent,
+                    prompt: format!(
+                        "[Worker Role: Core | Track: {task_summary}]\nMission: {mission}"
+                    ),
+                }];
+            }
+            const TRACKS: &[(&str, &str, &str)] = &[
+                ("core", "Core", "Core implementation & architecture"),
+                ("tests", "Tests", "Tests, edge cases & verification"),
+                ("integration", "Integration", "Integration, wiring & polish"),
+                ("hardening", "Hardening", "Performance & security hardening"),
+            ];
+            agents
+                .iter()
+                .enumerate()
+                .map(|(i, &agent)| {
+                    let (slug, title, track_desc) = if i < TRACKS.len() {
+                        (
+                            TRACKS[i].0.to_string(),
+                            TRACKS[i].1.to_string(),
+                            TRACKS[i].2.to_string(),
+                        )
+                    } else {
+                        (
+                            format!("worker-{}", i + 1),
+                            format!("Worker {}", i + 1),
+                            format!("Parallel workstream #{}", i + 1),
+                        )
+                    };
+                    let task_summary = format!("{track_desc}: {short_mission}");
+                    OrchestratedWorkerPlan {
+                        slug,
+                        label: format!("{title} · {}", agent.as_str()),
+                        task_summary: task_summary.clone(),
+                        agent,
+                        prompt: format!(
+                            "[Worker Role: {title} | Ownership: {track_desc}]\nMission: {mission}"
+                        ),
+                    }
+                })
+                .collect()
+        }
+
+        SwarmPattern::TournamentBestOfN { versions } => {
+            let n = (*versions).max(1);
+            (0..n)
+                .map(|i| {
+                    let agent = agents[i % agents.len()];
+                    let slug = format!("v{}", i + 1);
+                    let task_summary = format!("Tournament candidate {slug}/{n}: {short_mission}");
+                    OrchestratedWorkerPlan {
+                        slug: slug.clone(),
+                        label: format!("Candidate {} · {}", slug.to_uppercase(), agent.as_str()),
+                        task_summary,
+                        agent,
+                        prompt: format!("[Tournament {slug}/{n}] {mission}"),
+                    }
+                })
+                .collect()
+        }
+
+        SwarmPattern::AdversarialRatFuzz { seeds } => {
+            let n = (*seeds).max(1);
+            (0..n)
+                .map(|i| {
+                    let agent = agents[i % agents.len()];
+                    let slug = format!("rat-{}", i + 1);
+                    let task_summary = format!("Adversarial fuzz/edge-case hunt ({slug}): {short_mission}");
+                    OrchestratedWorkerPlan {
+                        slug: slug.clone(),
+                        label: format!("Rat {} · {}", i + 1, agent.as_str()),
+                        task_summary,
+                        agent,
+                        prompt: format!("[Adversarial Rat {slug}] {mission}"),
+                    }
+                })
+                .collect()
+        }
+
+        SwarmPattern::CrossModelRedTeam => {
+            let count = agents.len().max(2);
+            (0..count)
+                .map(|i| {
+                    let agent = agents[i % agents.len()];
+                    let (slug, title, track_desc) = if i == 0 {
+                        (
+                            format!("builder-{}", agent.as_str()),
+                            "Builder".to_string(),
+                            "Primary implementation builder".to_string(),
+                        )
+                    } else {
+                        (
+                            format!("redteam-{}-{}", i, agent.as_str()),
+                            format!("RedTeam {i}"),
+                            format!("Adversarial reviewer #{i} hunting flaws & regressions"),
+                        )
+                    };
+                    let task_summary = format!("{track_desc}: {short_mission}");
+                    OrchestratedWorkerPlan {
+                        slug,
+                        label: format!("{title} · {}", agent.as_str()),
+                        task_summary,
+                        agent,
+                        prompt: format!("[{title}: {track_desc}]\nMission: {mission}"),
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn summarize_text(input: &str, max_chars: usize) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    for (count, (idx, _)) in collapsed.char_indices().enumerate() {
+        if count == max_chars {
+            return format!("{}...", collapsed[..idx].trim_end());
+        }
+    }
+    collapsed
+}
+
+fn format_state_brief(state: &AgentState) -> (String, Option<String>) {
+    match state {
+        AgentState::Idle => ("idle".to_string(), None),
+        AgentState::Working { progress, message } => {
+            let desc = match (progress, message.as_deref()) {
+                (Some(p), Some(m)) => format!("working ({p}%: {})", summarize_text(m, 64)),
+                (Some(p), None) => format!("working ({p}%)"),
+                (None, Some(m)) => format!("working ({})", summarize_text(m, 64)),
+                (None, None) => "working".to_string(),
+            };
+            (desc, None)
+        }
+        AgentState::Blocked { kind, message, .. } => {
+            let detail = message
+                .as_deref()
+                .map(|m| summarize_text(m, 96))
+                .unwrap_or_else(|| format!("{kind:?}"));
+            ("blocked".to_string(), Some(format!("{kind:?}: {detail}")))
+        }
+        AgentState::Done { summary } => {
+            let desc = summary
+                .as_deref()
+                .map(|s| format!("done ({})", summarize_text(s, 72)))
+                .unwrap_or_else(|| "done".to_string());
+            (desc, None)
+        }
+        AgentState::Error { message } => {
+            ("error".to_string(), Some(summarize_text(message, 96)))
+        }
+    }
+}
+
+fn is_meeting_trigger(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains("emergency meeting")
+        || lower.contains("all hands")
+        || lower.contains("all-hands")
+        || lower.contains("standup")
+        || lower.contains("stand-up")
+        || contains_phrase_bounded(&lower, "meeting")
+}
+
+fn has_redirect_action_keyword(prompt_lower: &str) -> bool {
+    const REDIRECT_ACTIONS: &[&str] = &[
+        "adjust",
+        "switch",
+        "fix",
+        "unblock",
+        "stop",
+        "focus",
+        "reassign",
+        "redirect",
+        "pivot",
+        "pause",
+        "retry",
+        "prioritize",
+    ];
+    prompt_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| REDIRECT_ACTIONS.iter().any(|kw| tok.starts_with(kw)))
+}
+
+fn contains_phrase_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn match_redirected_workers(prompt: &str, children: &[SessionInfo]) -> Vec<SessionInfo> {
+    if children.is_empty() {
+        return Vec::new();
+    }
+    let prompt_lower = prompt.to_ascii_lowercase();
+    if !has_redirect_action_keyword(&prompt_lower) {
+        return Vec::new();
+    }
+
+    const STOPWORDS: &[&str] = &[
+        "worker", "workers", "agent", "agents", "swarm", "session", "task", "track", "mock",
+        "candidate",
+    ];
+
+    // Pass 1: match by specific worker label or role prefix.
+    let mut matched: Vec<SessionInfo> = Vec::new();
+    for worker in children {
+        let label_lower = worker.label.to_ascii_lowercase();
+        let role_prefix = label_lower.split('·').next().unwrap_or("").trim();
+        let label_hit = contains_phrase_bounded(&prompt_lower, &label_lower)
+            || (!role_prefix.is_empty() && contains_phrase_bounded(&prompt_lower, role_prefix))
+            || role_prefix
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .filter(|tok| tok.len() >= 4 && !STOPWORDS.contains(tok))
+                .any(|tok| contains_phrase_bounded(&prompt_lower, tok));
+        if label_hit {
+            matched.push(worker.clone());
+        }
+    }
+
+    if !matched.is_empty() {
+        return matched;
+    }
+
+    // Pass 2: fallback to matching by agent name (e.g. "tell claude to fix...").
+    for worker in children {
+        if contains_phrase_bounded(&prompt_lower, worker.agent.as_str()) {
+            matched.push(worker.clone());
+        }
+    }
+    matched
 }
 
 fn resolve_host_name() -> String {
@@ -2566,6 +3819,9 @@ mod tests {
                 agent: AgentKind::Mock,
                 model: None,
                 state,
+                role: SessionRole::Standard,
+                task_summary: None,
+                meeting_orchestrator_id: None,
                 parent_id: None,
                 children: Vec::new(),
                 die_with_parent: false,
@@ -2625,6 +3881,614 @@ mod tests {
         );
         assert_eq!(cmd.len(), 2);
         assert_eq!(cmd[1], "-l");
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workspace_trust_gate_blocks_untrusted_hooks_and_loads_trusted_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("untrusted_repo");
+        let agents_dir = ws.join(".agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("hooks.json"),
+            r#"{
+                "ws-test-hook": {
+                    "Stop": [{"type": "command", "command": "echo hi"}]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Untrusted by default: workspace-local hooks must NOT be loaded.
+        let untrusted_pipeline = load_overlay_pipeline(&ws, false);
+        assert!(
+            !untrusted_pipeline
+                .plugins()
+                .iter()
+                .any(|p| p.manifest.name.contains("ws-test-hook")),
+            "untrusted workspace hooks must not be loaded by default"
+        );
+
+        // Explicitly trusted via DaemonConfig flag: workspace-local hooks ARE loaded.
+        let trusted_pipeline = load_overlay_pipeline(&ws, true);
+        assert!(
+            trusted_pipeline
+                .plugins()
+                .iter()
+                .any(|p| p.manifest.name.contains("ws-test-hook")),
+            "trusted workspace hooks should be loaded when trust_workspace_plugins=true"
+        );
+
+        // Trust file lookup helper verifies canonical path matching.
+        let trust_file = tmp.path().join("trusted_workspaces.json");
+        std::fs::write(
+            &trust_file,
+            serde_json::to_string(&vec![ws.display().to_string()]).unwrap(),
+        )
+        .unwrap();
+        assert!(is_workspace_in_trust_file(&ws, &trust_file));
+        let other = tmp.path().join("other_repo");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!is_workspace_in_trust_file(&other, &trust_file));
+    }
+
+    #[tokio::test]
+    async fn add_remote_rejects_ssh_option_injection_targets() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        for bad in ["-oProxyCommand=id", "user@-evil", "host with space", "host;id"] {
+            let resp = state
+                .handle_request(DaemonRequest::AddRemote {
+                    name: "evil".into(),
+                    transport: xqcode_proto::RemoteTransport::Ssh,
+                    target: bad.into(),
+                })
+                .await;
+            assert!(
+                matches!(resp, DaemonResponse::Error { code: 400, .. }),
+                "expected 400 error for AddRemote target `{bad}`, got {resp:?}"
+            );
+        }
+
+        let ok = state
+            .handle_request(DaemonRequest::AddRemote {
+                name: "gpu".into(),
+                transport: xqcode_proto::RemoteTransport::Ssh,
+                target: "dev@gpu-box.tailnet.ts.net".into(),
+            })
+            .await;
+        assert!(matches!(ok, DaemonResponse::Ok { .. }));
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pty_input_and_start_swarm_enforce_dos_caps() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        // 1) Create a session and verify >64 KiB PtyInput is rejected with 400.
+        let created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("cap-test".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = created else {
+            panic!("create session failed: {created:?}");
+        };
+        let sess: SessionInfo = serde_json::from_value(data).unwrap();
+
+        let oversized_bytes = vec![b'A'; MAX_PTY_INPUT_BYTES + 1];
+        let pty_resp = state
+            .handle_request(DaemonRequest::PtyInput {
+                session_id: sess.id,
+                data_b64: STANDARD.encode(&oversized_bytes),
+            })
+            .await;
+        assert!(
+            matches!(pty_resp, DaemonResponse::Error { code: 400, .. }),
+            "expected 400 error for oversized PtyInput, got {pty_resp:?}"
+        );
+
+        // 2) Verify StartSwarm rejects > MAX_SWARM_WORKERS before allocating/spawning.
+        let swarm_resp = state
+            .handle_request(DaemonRequest::StartSwarm {
+                mission: "too many workers".into(),
+                workspace_path: tmp.path().display().to_string(),
+                pattern: SwarmPattern::TournamentBestOfN {
+                    versions: MAX_SWARM_WORKERS + 1,
+                },
+                agents: vec![AgentKind::Mock],
+            })
+            .await;
+        assert!(
+            matches!(swarm_resp, DaemonResponse::Error { code: 400, .. }),
+            "expected 400 error for oversized StartSwarm, got {swarm_resp:?}"
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn register_artifact_rejects_missing_and_special_device_or_fifo_paths() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        let missing = tmp.path().join("does_not_exist.md");
+        let resp_missing = state
+            .handle_request(DaemonRequest::RegisterArtifact {
+                session_id: None,
+                title: "missing".into(),
+                kind: xqcode_proto::ArtifactKind::Markdown,
+                path: missing.display().to_string(),
+            })
+            .await;
+        assert!(
+            matches!(resp_missing, DaemonResponse::Error { code: 400, .. }),
+            "expected 400 for missing artifact path, got {resp_missing:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let dev_null_resp = state
+                .handle_request(DaemonRequest::RegisterArtifact {
+                    session_id: None,
+                    title: "devnull".into(),
+                    kind: xqcode_proto::ArtifactKind::Markdown,
+                    path: "/dev/null".into(),
+                })
+                .await;
+            assert!(
+                matches!(dev_null_resp, DaemonResponse::Error { code: 400, .. }),
+                "expected 400 for character device /dev/null, got {dev_null_resp:?}"
+            );
+
+            let fifo_path = tmp.path().join("test.fifo");
+            let mkfifo = StdCommand::new("mkfifo").arg(&fifo_path).status();
+            if mkfifo.is_ok_and(|s| s.success()) {
+                let fifo_resp = state
+                    .handle_request(DaemonRequest::RegisterArtifact {
+                        session_id: None,
+                        title: "fifo".into(),
+                        kind: xqcode_proto::ArtifactKind::Markdown,
+                        path: fifo_path.display().to_string(),
+                    })
+                    .await;
+                assert!(
+                    matches!(fifo_resp, DaemonResponse::Error { code: 400, .. }),
+                    "expected 400 for FIFO artifact path, got {fifo_resp:?}"
+                );
+            }
+        }
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn shutdown_rpc_clears_sessions_and_notifies_waiters_after_flush_delay() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        let created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("ephemeral-sess".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = created else {
+            panic!("CreateSession failed: {created:?}");
+        };
+        let sess: SessionInfo = serde_json::from_value(data).unwrap();
+        state.closed_sessions.lock().insert(sess.id);
+        state
+            .resume_tokens
+            .lock()
+            .insert(sess.id, "tok-123".to_string());
+        assert_eq!(state.ledger().list_sessions().unwrap().len(), 1);
+
+        let notify = state.shutdown_notify();
+        let waiter = tokio::spawn(async move {
+            notify.notified().await;
+        });
+        tokio::task::yield_now().await;
+
+        let resp = state
+            .handle_request(DaemonRequest::Shutdown {
+                clear_sessions: true,
+            })
+            .await;
+        let DaemonResponse::Ok { data: shut_data } = resp else {
+            panic!("Shutdown RPC failed: {resp:?}");
+        };
+        assert_eq!(shut_data["shutting_down"].as_bool(), Some(true));
+        assert_eq!(shut_data["cleared_sessions"].as_bool(), Some(true));
+
+        // Sessions and in-memory maps must be cleared immediately before returning Ok.
+        assert!(state.ledger().list_sessions().unwrap().is_empty());
+        assert!(state.closed_sessions.lock().is_empty());
+        assert!(state.resume_tokens.lock().is_empty());
+
+        // Deferred notification fires after ~40ms so RPC response flushes cleanly first.
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("shutdown_notify should fire promptly")
+            .expect("waiter task should not panic");
+        assert!(state.is_shutdown());
+    }
+
+    #[tokio::test]
+    async fn start_orchestrated_swarm_validates_spawns_hierarchy_and_reports_to_root() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("orch_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git_sync(&repo, &["init", "-b", "main"]);
+        run_git_sync(&repo, &["config", "user.email", "test@xqcode.dev"]);
+        run_git_sync(&repo, &["config", "user.name", "xQcode Tester"]);
+        run_git_sync(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README.md"), "# Orchestrated Swarm\n").unwrap();
+        run_git_sync(&repo, &["add", "README.md"]);
+        run_git_sync(&repo, &["commit", "-m", "init"]);
+
+        let state = test_state(&repo, PathBuf::from(":memory:")).await;
+
+        // 1) Validation: empty worker_agents and > MAX_SWARM_WORKERS must fail with 400.
+        let empty_resp = state
+            .handle_request(DaemonRequest::StartOrchestratedSwarm {
+                mission: "ship auth".into(),
+                workspace_path: repo.display().to_string(),
+                root_agent: AgentKind::Mock,
+                root_model: None,
+                worker_agents: vec![],
+                pattern: SwarmPattern::ParallelFanOut,
+            })
+            .await;
+        assert!(matches!(empty_resp, DaemonResponse::Error { code: 400, .. }));
+
+        let too_many_resp = state
+            .handle_request(DaemonRequest::StartOrchestratedSwarm {
+                mission: "ship auth".into(),
+                workspace_path: repo.display().to_string(),
+                root_agent: AgentKind::Mock,
+                root_model: None,
+                worker_agents: vec![AgentKind::Mock; MAX_SWARM_WORKERS + 1],
+                pattern: SwarmPattern::ParallelFanOut,
+            })
+            .await;
+        assert!(matches!(
+            too_many_resp,
+            DaemonResponse::Error { code: 400, .. }
+        ));
+
+        // 2) Valid orchestrated swarm creates Orchestrator root + 2 Worker children with worktrees.
+        let resp = state
+            .handle_request(DaemonRequest::StartOrchestratedSwarm {
+                mission: "Build zero-trust auth service".into(),
+                workspace_path: repo.display().to_string(),
+                root_agent: AgentKind::Mock,
+                root_model: Some("opus".into()),
+                worker_agents: vec![AgentKind::Mock, AgentKind::Mock],
+                pattern: SwarmPattern::ParallelFanOut,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = resp else {
+            panic!("StartOrchestratedSwarm failed: {resp:?}");
+        };
+
+        let orchestrator: SessionInfo = serde_json::from_value(data["orchestrator"].clone()).unwrap();
+        let workers: Vec<SessionInfo> = serde_json::from_value(data["workers"].clone()).unwrap();
+
+        assert_eq!(orchestrator.role, SessionRole::Orchestrator);
+        assert_eq!(orchestrator.parent_id, None);
+        assert_eq!(orchestrator.agent, AgentKind::Mock);
+        assert_eq!(orchestrator.model.as_deref(), Some("opus"));
+        assert!(orchestrator.label.starts_with("Orchestrator · "));
+        assert_eq!(
+            orchestrator.task_summary.as_deref(),
+            Some("Build zero-trust auth service")
+        );
+        assert_eq!(workers.len(), 2);
+        assert_eq!(
+            orchestrator.children,
+            vec![workers[0].id, workers[1].id],
+            "root.children must list spawned worker IDs"
+        );
+        assert_ne!(
+            workers[0].task_summary, workers[1].task_summary,
+            "workers must receive distinct task summaries"
+        );
+        for w in &workers {
+            assert_eq!(w.role, SessionRole::Worker);
+            assert_eq!(w.parent_id, Some(orchestrator.id));
+            assert!(w.die_with_parent);
+            assert!(
+                w.worktree_branch.is_some(),
+                "worker in git repo should receive isolated worktree branch"
+            );
+        }
+
+        // Delegation summary message must exist on root.
+        let initial_root_msgs = state.ledger().list_messages(orchestrator.id).unwrap();
+        assert!(
+            initial_root_msgs
+                .iter()
+                .any(|m| m.role == ChatRole::System && m.content.contains("Delegated 2 worker(s)")),
+            "expected delegation summary on orchestrator; got {initial_root_msgs:?}"
+        );
+
+        // 3) Wait until both child workers finish Done and auto-report to parent root!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_both_reports = false;
+        while tokio::time::Instant::now() < deadline {
+            let root_msgs = state.ledger().list_messages(orchestrator.id).unwrap();
+            let done_reports = root_msgs
+                .iter()
+                .filter(|m| {
+                    m.role == ChatRole::System
+                        && m.content.starts_with("[Report · ")
+                        && m.content.contains("] DONE:")
+                })
+                .count();
+            if done_reports >= 2 {
+                saw_both_reports = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_both_reports,
+            "expected both Worker sessions to auto-report DONE to Orchestrator root"
+        );
+
+        let refreshed_root = state
+            .ledger()
+            .get_session(orchestrator.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            refreshed_root.updated_at >= orchestrator.updated_at,
+            "parent updated_at should be touched on worker report"
+        );
+
+        // 4) Trigger Blocked state on worker[0] and verify BLOCKED report lands on parent root!
+        let blk_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: workers[0].id,
+                prompt: "[SIMULATE_BLOCKED] need permission for migration".into(),
+            })
+            .await;
+        assert!(matches!(blk_resp, DaemonResponse::Ok { .. }));
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_blocked_report = false;
+        while tokio::time::Instant::now() < deadline2 {
+            let root_msgs = state.ledger().list_messages(orchestrator.id).unwrap();
+            if root_msgs.iter().any(|m| {
+                m.role == ChatRole::System
+                    && m.content.contains(&workers[0].label)
+                    && m.content.contains("] BLOCKED:")
+            }) {
+                saw_blocked_report = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_blocked_report,
+            "expected BLOCKED worker to auto-report to Orchestrator parent"
+        );
+
+        // 5) Normal prompt on Orchestrator keeps clean ChatRole::User while prepending live roster to adapter.
+        let normal_prompt = "Summarize overall swarm readiness";
+        let orch_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: orchestrator.id,
+                prompt: normal_prompt.into(),
+            })
+            .await;
+        assert!(matches!(orch_resp, DaemonResponse::Ok { .. }));
+
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_roster_turn = false;
+        while tokio::time::Instant::now() < deadline3 {
+            let msgs = state.ledger().list_messages(orchestrator.id).unwrap();
+            if msgs.iter().any(|m| {
+                m.role == ChatRole::Assistant && m.content.contains("[SWARM STATUS ROSTER]")
+            }) {
+                saw_roster_turn = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_roster_turn,
+            "expected Orchestrator adapter turn to receive [SWARM STATUS ROSTER]"
+        );
+        let root_msgs = state.ledger().list_messages(orchestrator.id).unwrap();
+        assert!(
+            root_msgs
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == normal_prompt),
+            "ChatRole::User must store the clean user prompt without injected roster"
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn emergency_meeting_create_natural_trigger_and_live_worker_redirection() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        let swarm_resp = state
+            .handle_request(DaemonRequest::StartOrchestratedSwarm {
+                mission: "Overhaul session engine".into(),
+                workspace_path: tmp.path().display().to_string(),
+                root_agent: AgentKind::Mock,
+                root_model: None,
+                worker_agents: vec![AgentKind::Mock, AgentKind::Mock],
+                pattern: SwarmPattern::ParallelFanOut,
+            })
+            .await;
+        let DaemonResponse::Ok { data: swarm_data } = swarm_resp else {
+            panic!("StartOrchestratedSwarm failed: {swarm_resp:?}");
+        };
+        let orchestrator: SessionInfo =
+            serde_json::from_value(swarm_data["orchestrator"].clone()).unwrap();
+        let workers: Vec<SessionInfo> =
+            serde_json::from_value(swarm_data["workers"].clone()).unwrap();
+        let core_worker = &workers[0];
+        let tests_worker = &workers[1];
+
+        // Wait for initial worker turns to finish so they have real output snippets.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let w0 = state.ledger().get_session(core_worker.id).unwrap().unwrap();
+            let w1 = state.ledger().get_session(tests_worker.id).unwrap().unwrap();
+            if matches!(w0.state, AgentState::Done { .. })
+                && matches!(w1.state, AgentState::Done { .. })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 1) Explicit CreateMeeting RPC builds sibling Meeting session with live status brief.
+        let meeting_resp = state
+            .handle_request(DaemonRequest::CreateMeeting {
+                orchestrator_id: orchestrator.id,
+                topic: "Resolve session race condition".into(),
+            })
+            .await;
+        let DaemonResponse::Ok { data: mdata } = meeting_resp else {
+            panic!("CreateMeeting failed: {meeting_resp:?}");
+        };
+        let meeting: SessionInfo = serde_json::from_value(mdata["session"].clone()).unwrap();
+        assert_eq!(meeting.role, SessionRole::Meeting);
+        assert_eq!(meeting.parent_id, None);
+        assert_eq!(meeting.meeting_orchestrator_id, Some(orchestrator.id));
+        assert!(meeting.label.starts_with("Meeting · "));
+        assert_eq!(
+            meeting.task_summary.as_deref(),
+            Some("Resolve session race condition")
+        );
+
+        let brief_msgs = state.ledger().list_messages(meeting.id).unwrap();
+        assert_eq!(brief_msgs.len(), 1);
+        assert_eq!(brief_msgs[0].role, ChatRole::Assistant);
+        assert!(brief_msgs[0].content.contains(&orchestrator.label));
+        assert!(brief_msgs[0].content.contains(&core_worker.label));
+        assert!(brief_msgs[0].content.contains(&tests_worker.label));
+
+        // 2) Natural trigger on Orchestrator ("emergency meeting") creates a meeting room and announces it.
+        let trigger_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: orchestrator.id,
+                prompt: "Call an emergency meeting about test flakiness".into(),
+            })
+            .await;
+        let DaemonResponse::Ok { data: tdata } = trigger_resp else {
+            panic!("Natural meeting trigger failed: {trigger_resp:?}");
+        };
+        assert_eq!(tdata["meeting_created"].as_bool(), Some(true));
+        let auto_meeting: SessionInfo = serde_json::from_value(tdata["meeting"].clone()).unwrap();
+        assert_eq!(auto_meeting.role, SessionRole::Meeting);
+        assert_eq!(auto_meeting.meeting_orchestrator_id, Some(orchestrator.id));
+
+        let orch_msgs = state.ledger().list_messages(orchestrator.id).unwrap();
+        assert!(
+            orch_msgs.iter().any(|m| {
+                m.role == ChatRole::System
+                    && m.content.contains("Emergency meeting convened")
+                    && m.content.contains(&auto_meeting.label)
+            }),
+            "Orchestrator must announce the newly convened meeting room"
+        );
+
+        // 3) Speaking in the meeting room with a worker redirect dispatches to the responsible child
+        //    AND runs the meeting coordinator turn with [EMERGENCY MEETING CONTEXT].
+        let redirect_prompt = "Have Tests focus on reconnect edge cases and fix the flaky assertion";
+        let meeting_turn_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: meeting.id,
+                prompt: redirect_prompt.into(),
+            })
+            .await;
+        let DaemonResponse::Ok { data: mt_data } = meeting_turn_resp else {
+            panic!("Meeting SendPrompt failed: {meeting_turn_resp:?}");
+        };
+        let dispatched: Vec<SessionId> =
+            serde_json::from_value(mt_data["dispatched_worker_ids"].clone()).unwrap();
+        assert_eq!(
+            dispatched,
+            vec![tests_worker.id],
+            "only the targeted Tests worker should receive the redirected turn"
+        );
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_meeting_ctx = false;
+        let mut saw_worker_second_turn = false;
+        while tokio::time::Instant::now() < deadline2
+            && !(saw_meeting_ctx && saw_worker_second_turn)
+        {
+            let m_msgs = state.ledger().list_messages(meeting.id).unwrap();
+            if m_msgs.iter().any(|m| {
+                m.role == ChatRole::Assistant && m.content.contains("[EMERGENCY MEETING CONTEXT]")
+            }) {
+                saw_meeting_ctx = true;
+            }
+            let t_msgs = state.ledger().list_messages(tests_worker.id).unwrap();
+            if t_msgs.iter().any(|m| {
+                m.role == ChatRole::Assistant && m.content.contains("Mock response (attempt 2):")
+            }) {
+                saw_worker_second_turn = true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_meeting_ctx,
+            "Meeting coordinator turn must receive [EMERGENCY MEETING CONTEXT]"
+        );
+        assert!(
+            saw_worker_second_turn,
+            "Redirected child worker must execute the forwarded follow-up turn"
+        );
+
+        // Verify the dispatch system note was posted in the meeting and Core worker was untouched.
+        let m_msgs = state.ledger().list_messages(meeting.id).unwrap();
+        assert!(m_msgs.iter().any(|m| {
+            m.role == ChatRole::System
+                && m.content.contains("Dispatched follow-up directive")
+                && m.content.contains(&tests_worker.label)
+        }));
+        let core_msgs = state.ledger().list_messages(core_worker.id).unwrap();
+        assert!(
+            !core_msgs
+                .iter()
+                .any(|m| m.content.contains("Emergency Meeting Directive")),
+            "Untargeted Core worker must NOT receive Tests worker's redirect"
+        );
+
         state.shutdown();
     }
 }

@@ -15,6 +15,15 @@ use xqcode_proto::{FailurePolicy, OverlayContext, OverlayHookPoint, OverlayVerdi
 /// Default per-invocation instruction fuel budget for sandboxed Wasmtime overlays.
 pub const DEFAULT_WASM_FUEL: u64 = 1_000_000;
 
+/// Maximum `.wasm` / `.wat` overlay file size allowed to be loaded from disk (8 MiB).
+pub const MAX_WASM_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[cfg(feature = "wasm")]
+const MAX_WASM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "wasm")]
+const MAX_WASM_TABLE_ELEMENTS: usize = 10_000;
+
 #[cfg(feature = "wasm")]
 const MAX_WASM_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -125,7 +134,15 @@ impl WasmOverlayRuntime {
         ctx: &OverlayContext,
         fuel_limit: u64,
     ) -> Result<OverlayVerdict> {
-        let mut store = wasmtime::Store::new(&self.engine, ());
+        let limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(MAX_WASM_MEMORY_BYTES)
+            .table_elements(MAX_WASM_TABLE_ELEMENTS)
+            .instances(1)
+            .memories(1)
+            .tables(1)
+            .build();
+        let mut store = wasmtime::Store::new(&self.engine, limits);
+        store.limiter(|limits| limits);
         store.set_fuel(fuel_limit).map_err(anyhow::Error::from)?;
 
         let instance =
@@ -268,8 +285,33 @@ impl WasmOverlayRuntime {
     ) -> Result<OverlayVerdict> {
         #[cfg(feature = "wasm")]
         {
-            let bytes = std::fs::read(path)
+            use std::io::Read;
+
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("failed to open wasm overlay file {}", path.display()))?;
+            let meta = file
+                .metadata()
+                .with_context(|| format!("failed to stat wasm overlay file {}", path.display()))?;
+            if !meta.is_file() {
+                bail!("wasm overlay path {} is not a regular file", path.display());
+            }
+            if meta.len() > MAX_WASM_FILE_BYTES {
+                bail!(
+                    "wasm overlay file {} ({} bytes) exceeds maximum allowed size ({MAX_WASM_FILE_BYTES} bytes)",
+                    path.display(),
+                    meta.len()
+                );
+            }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.take(MAX_WASM_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
                 .with_context(|| format!("failed to read wasm overlay file {}", path.display()))?;
+            if bytes.len() as u64 > MAX_WASM_FILE_BYTES {
+                bail!(
+                    "wasm overlay file {} exceeds maximum allowed size ({MAX_WASM_FILE_BYTES} bytes)",
+                    path.display()
+                );
+            }
             self.execute_bytes_raw(&bytes, ctx, fuel_limit)
         }
 
@@ -310,5 +352,84 @@ fn format_wasm_trap(err: wasmtime::Error) -> anyhow::Error {
         anyhow::anyhow!("wasm overlay exhausted fuel budget: {err:#}")
     } else {
         anyhow::anyhow!("{err:#}")
+    }
+}
+
+#[cfg(all(test, feature = "wasm"))]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_ctx() -> OverlayContext {
+        OverlayContext {
+            hook_point: OverlayHookPoint::PromptBeforeDispatch,
+            session_id: None,
+            workspace_path: None,
+            payload: serde_json::json!({"prompt": "test"}),
+        }
+    }
+
+    #[test]
+    fn wasm_store_limits_rejects_oversized_initial_memory() {
+        let rt = WasmOverlayRuntime::new().unwrap();
+        // 512 pages * 64 KiB = 32 MiB > 16 MiB StoreLimits cap.
+        let oversized_wat = r#"(module
+  (memory 512)
+  (func (export "check_overlay") (param i32) (result i32)
+    (i32.const 0)
+  )
+)"#;
+        let err = rt
+            .execute_bytes_raw(oversized_wat.as_bytes(), &sample_ctx(), None)
+            .unwrap_err();
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("memory") || msg.contains("limit") || msg.contains("minimum"),
+            "expected memory limit failure, got: {err}"
+        );
+    }
+
+    #[test]
+    fn wasm_store_limits_blocks_memory_grow_past_16_mib() {
+        let rt = WasmOverlayRuntime::new().unwrap();
+        // Starts at 1 page (64 KiB), tries to grow by 512 pages (32 MiB).
+        // Wasmtime's StoreLimits denies the growth, causing memory.grow to return -1.
+        // The module returns 0 if growth failed (-1) or 99 (invalid verdict) if growth succeeded.
+        let grow_wat = r#"(module
+  (memory 1)
+  (func (export "check_overlay") (param i32) (result i32)
+    (if (i32.eq (memory.grow (i32.const 512)) (i32.const -1))
+      (then (return (i32.const 1)))
+    )
+    (i32.const 99)
+  )
+)"#;
+        let verdict = rt
+            .execute_bytes_raw(grow_wat.as_bytes(), &sample_ctx(), None)
+            .unwrap();
+        assert_eq!(
+            verdict,
+            OverlayVerdict::Deny {
+                reason: "denied by wasm check_overlay".to_string()
+            },
+            "memory.grow past 16 MiB must return -1 instead of allocating unbounded memory"
+        );
+    }
+
+    #[test]
+    fn execute_file_raw_rejects_oversized_wasm_files() {
+        let rt = WasmOverlayRuntime::new().unwrap();
+        let dir = TempDir::new().unwrap();
+        let huge_file = dir.path().join("huge.wasm");
+        let file = std::fs::File::create(&huge_file).unwrap();
+        file.set_len(MAX_WASM_FILE_BYTES + 1).unwrap();
+
+        let err = rt
+            .execute_file_raw(&huge_file, &sample_ctx(), None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "expected file size limit error, got: {err}"
+        );
     }
 }

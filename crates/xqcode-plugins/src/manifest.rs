@@ -1,7 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use xqcode_proto::{FailurePolicy, OverlayHookPoint, PluginManifest, PluginRuntimeKind};
 
 /// A discovered overlay plugin paired with its root directory on disk.
@@ -20,6 +20,84 @@ impl LoadedPlugin {
         } else {
             self.root_dir.join(entry)
         }
+    }
+
+    /// Resolve a file-based plugin `entrypoint` and verify that it stays strictly inside
+    /// `canonical(root_dir)` (rejecting `..` traversal, escaping absolute paths, symlinks
+    /// escaping `root_dir`, and non-regular files).
+    pub fn entrypoint_path_checked(&self) -> Result<PathBuf> {
+        let raw_entry = self.manifest.entrypoint.trim();
+        if raw_entry.is_empty() || raw_entry.contains('\0') {
+            bail!("plugin `{}` has empty or invalid entrypoint", self.manifest.id);
+        }
+
+        let entry = Path::new(raw_entry);
+        if entry
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!(
+                "plugin `{}` entrypoint `{}` contains disallowed parent directory traversal (`..`)",
+                self.manifest.id,
+                self.manifest.entrypoint
+            );
+        }
+
+        let canonical_root = std::fs::canonicalize(&self.root_dir).with_context(|| {
+            format!(
+                "failed to canonicalize plugin root directory {}",
+                self.root_dir.display()
+            )
+        })?;
+
+        let candidate = if entry.is_absolute() {
+            entry.to_path_buf()
+        } else {
+            canonical_root.join(entry)
+        };
+
+        let canonical_entry = match std::fs::canonicalize(&candidate) {
+            Ok(path) => path,
+            Err(err) => {
+                if entry.is_absolute()
+                    && !entry.starts_with(&self.root_dir)
+                    && !entry.starts_with(&canonical_root)
+                {
+                    bail!(
+                        "plugin `{}` absolute entrypoint `{}` escapes plugin root {}",
+                        self.manifest.id,
+                        self.manifest.entrypoint,
+                        canonical_root.display()
+                    );
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to resolve plugin `{}` entrypoint {}",
+                        self.manifest.id,
+                        candidate.display()
+                    )
+                });
+            }
+        };
+
+        if !canonical_entry.starts_with(&canonical_root) {
+            bail!(
+                "plugin `{}` entrypoint `{}` escapes plugin root {}",
+                self.manifest.id,
+                self.manifest.entrypoint,
+                canonical_root.display()
+            );
+        }
+
+        if !canonical_entry.is_file() {
+            bail!(
+                "plugin `{}` entrypoint {} is not a regular file",
+                self.manifest.id,
+                canonical_entry.display()
+            );
+        }
+
+        Ok(canonical_entry)
     }
 }
 
@@ -350,4 +428,96 @@ pub fn discover_antigravity_hooks(agents_dir: &Path) -> Result<Vec<LoadedPlugin>
     });
 
     Ok(plugins)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_plugin(root_dir: PathBuf, entrypoint: &str) -> LoadedPlugin {
+        LoadedPlugin {
+            manifest: PluginManifest {
+                id: "test-wasm".to_string(),
+                name: "Test Wasm".to_string(),
+                version: "0.1.0".to_string(),
+                description: "test".to_string(),
+                runtime: PluginRuntimeKind::Wasm,
+                entrypoint: entrypoint.to_string(),
+                hooks: vec![OverlayHookPoint::PromptBeforeDispatch],
+                priority: 100,
+                failure_policy: FailurePolicy::FailClosed,
+                ui_contributions: Vec::new(),
+                enabled: true,
+            },
+            root_dir,
+        }
+    }
+
+    #[test]
+    fn entrypoint_path_checked_allows_contained_files_and_rejects_escapes() {
+        let parent = TempDir::new().unwrap();
+        let plugin_dir = parent.path().join("plugin-a");
+        let sub_dir = plugin_dir.join("bin");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let inside = sub_dir.join("guard.wasm");
+        std::fs::write(&inside, b"wasm").unwrap();
+
+        let outside = parent.path().join("outside.wasm");
+        std::fs::write(&outside, b"evil").unwrap();
+
+        // Valid relative path inside plugin root.
+        let ok = sample_plugin(plugin_dir.clone(), "bin/guard.wasm")
+            .entrypoint_path_checked()
+            .unwrap();
+        assert_eq!(ok, std::fs::canonicalize(&inside).unwrap());
+
+        // Valid absolute path inside plugin root.
+        let ok_abs = sample_plugin(plugin_dir.clone(), &inside.to_string_lossy())
+            .entrypoint_path_checked()
+            .unwrap();
+        assert_eq!(ok_abs, std::fs::canonicalize(&inside).unwrap());
+
+        // Reject relative `..` traversal escaping plugin root.
+        let err_dotdot = sample_plugin(plugin_dir.clone(), "../outside.wasm")
+            .entrypoint_path_checked()
+            .unwrap_err();
+        assert!(
+            err_dotdot.to_string().contains("traversal"),
+            "unexpected error: {err_dotdot}"
+        );
+
+        // Reject absolute path outside plugin root.
+        let err_abs = sample_plugin(plugin_dir.clone(), &outside.to_string_lossy())
+            .entrypoint_path_checked()
+            .unwrap_err();
+        assert!(
+            err_abs.to_string().contains("escapes plugin root"),
+            "unexpected error: {err_abs}"
+        );
+
+        // Reject directory as entrypoint.
+        let err_dir = sample_plugin(plugin_dir.clone(), "bin")
+            .entrypoint_path_checked()
+            .unwrap_err();
+        assert!(
+            err_dir.to_string().contains("not a regular file"),
+            "unexpected error: {err_dir}"
+        );
+
+        // Reject symlink escaping plugin root (Unix).
+        #[cfg(unix)]
+        {
+            let link = plugin_dir.join("escape.wasm");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let err_symlink = sample_plugin(plugin_dir.clone(), "escape.wasm")
+                .entrypoint_path_checked()
+                .unwrap_err();
+            assert!(
+                err_symlink.to_string().contains("escapes plugin root"),
+                "unexpected error: {err_symlink}"
+            );
+        }
+    }
 }

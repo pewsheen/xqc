@@ -29,10 +29,39 @@ impl Ledger {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let conn = Connection::open(path)?;
-        Self::from_connection(conn)
+        let ledger = Self::from_connection(conn)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::Permissions::from_mode(0o600);
+            if path.exists() {
+                std::fs::set_permissions(path, file_mode.clone())?;
+            }
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar);
+                if sidecar_path.exists() {
+                    let _ = std::fs::set_permissions(&sidecar_path, file_mode.clone());
+                }
+            }
+        }
+        Ok(ledger)
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
@@ -196,6 +225,17 @@ impl Ledger {
             params![&id_str],
         )?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![&id_str])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_all_sessions(&self) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM quota_retries", [])?;
+        tx.execute("DELETE FROM messages", [])?;
+        tx.execute("DELETE FROM sessions", [])?;
+        tx.execute("DELETE FROM swarms", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -532,7 +572,7 @@ mod tests {
     use tempfile::TempDir;
     use xqcode_proto::{
         AgentKind, AgentState, ArtifactKind, BlockedKind, ChatRole, QuotaPolicy, RemoteTransport,
-        SessionMode, SwarmPattern, UsageTelemetry, WorkerSpec, WorkerState, new_id,
+        SessionMode, SessionRole, SwarmPattern, UsageTelemetry, WorkerSpec, WorkerState, new_id,
     };
 
     fn make_session(label: &str, state: AgentState, updated_at: DateTime<Utc>) -> SessionInfo {
@@ -545,6 +585,9 @@ mod tests {
             agent: AgentKind::Claude,
             model: Some("opus".to_string()),
             state,
+            role: SessionRole::Standard,
+            task_summary: None,
+            meeting_orchestrator_id: None,
             parent_id: None,
             children: vec![],
             die_with_parent: false,
@@ -751,5 +794,21 @@ mod tests {
         };
         ledger.upsert_remote(&remote).unwrap();
         assert_eq!(ledger.list_remotes().unwrap(), vec![remote]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforces_restrictive_unix_permissions_on_dir_and_db() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let parent = tmp.path().join("private_ledger");
+        let db_path = parent.join("ledger.db");
+        let _ledger = Ledger::open(&db_path).unwrap();
+
+        let dir_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(db_mode, 0o600);
     }
 }

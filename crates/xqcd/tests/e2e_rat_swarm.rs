@@ -254,7 +254,7 @@ async fn e2e_pty_persistence_osc_parsing_and_reconnect_capture() {
     let cmd = concat!(
         "printf 'XQ_PTY_MARKER_ALPHA\\n'; ",
         "printf '\\033]7;file://localhost/tmp/xq_osc_dir\\007'; ",
-        "printf '\\033]7577;cmd=claude --resume rat42;cwd=/tmp/xq_osc_dir;pid=4242\\007'; ",
+        "printf '\\033]7577;cmd=claude --resume rat42;cwd=/tmp/xq_osc_dir;pid=4242;token=%s\\007' \"$OSC7577_TOKEN\"; ",
         "printf '\\033]7501;state=working;progress=66;msg=rat_building\\007'; ",
         "printf '\\033]7501;state=done;msg=osc_verified\\007'\n"
     );
@@ -1033,4 +1033,51 @@ async fn e2e_pty_shell_invoking_agy_and_osc_title_syncs_name_and_status() {
         })
         .await;
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_shutdown_rpc_flushes_ok_clears_sessions_and_exits_unix_server() {
+    let daemon = TestDaemon::start().await;
+    let mut client = daemon.connect().await;
+
+    let created = client
+        .call_ok(DaemonRequest::CreateSession {
+            label: Some("shutdown-e2e".into()),
+            workspace_path: daemon.workspace_path.display().to_string(),
+            mode: SessionMode::Gui,
+            agent: AgentKind::Mock,
+            model: None,
+            command: None,
+            parent_id: None,
+            die_with_parent: false,
+            quota_policy: QuotaPolicy::WaitAndRetry,
+            cols: None,
+            rows: None,
+        })
+        .await;
+    let _sess: SessionInfo = serde_json::from_value(created).unwrap();
+    assert_eq!(daemon.state.ledger().list_sessions().unwrap().len(), 1);
+
+    let shut_data = client
+        .call_ok(DaemonRequest::Shutdown {
+            clear_sessions: true,
+        })
+        .await;
+    assert_eq!(shut_data["shutting_down"].as_bool(), Some(true));
+    assert_eq!(shut_data["cleared_sessions"].as_bool(), Some(true));
+
+    assert!(
+        daemon.state.ledger().list_sessions().unwrap().is_empty(),
+        "Shutdown with clear_sessions=true must clear all persisted sessions"
+    );
+
+    let server_res = tokio::time::timeout(Duration::from_secs(3), daemon.server_task)
+        .await
+        .expect("unix server task should exit promptly after Shutdown RPC")
+        .expect("unix server task should not panic");
+    server_res.expect("unix server should exit cleanly");
+    assert!(
+        !daemon.socket_path.exists(),
+        "unix socket file must be removed upon graceful shutdown"
+    );
 }

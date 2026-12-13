@@ -34,10 +34,14 @@ import os
 import pathlib
 import random
 import re
+import secrets
 import sys
-import tempfile
 import time
 from typing import Any, Callable
+
+MAX_STDIN_BYTES = 1_048_576
+MAX_STATE_BYTES = 1_048_576
+_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
 
 # Termination reasons that must NEVER trigger auto-retry.
 NON_RETRYABLE_REASONS = frozenset(
@@ -210,7 +214,24 @@ def resolve_state_path(payload: dict[str, Any]) -> pathlib.Path:
     artifact_dir = payload.get("artifactDirectoryPath")
     if isinstance(artifact_dir, str) and artifact_dir.strip():
         return pathlib.Path(artifact_dir) / "scratch" / ".quota_retry_state.json"
-    return pathlib.Path(tempfile.gettempdir()) / "xqcode_quota_retry_state.json"
+    state_dir = pathlib.Path.home() / ".xqcode" / "state"
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+    return state_dir / "quota_retry_state.json"
+
+
+def _open_private_nofollow(path: pathlib.Path, flags: int, mode: int = 0o600) -> int:
+    """Open `path` refusing symlinks (`O_NOFOLLOW`) and enforcing `0o600` mode."""
+    fd = os.open(str(path), flags | _NOFOLLOW_FLAG, mode)
+    try:
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+            os.fchmod(fd, mode)
+    except (AttributeError, OSError):
+        pass
+    return fd
 
 
 def _with_state_lock(path: pathlib.Path, fn: Callable[[dict[str, Any]], Any]) -> Any:
@@ -219,14 +240,16 @@ def _with_state_lock(path: pathlib.Path, fn: Callable[[dict[str, Any]], Any]) ->
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(".lock")
-        lock_file = lock_path.open("a+", encoding="utf-8")
+        fd = _open_private_nofollow(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        lock_file = os.fdopen(fd, "r+", encoding="utf-8")
         try:
             import fcntl
 
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         except (ImportError, OSError):
             pass
-    except OSError:
+    except OSError as exc:
+        print(f"[quota-auto-retry] warning: unable to lock state file: {exc}", file=sys.stderr)
         lock_file = None
 
     try:
@@ -250,10 +273,12 @@ def _with_state_lock(path: pathlib.Path, fn: Callable[[dict[str, Any]], Any]) ->
 
 def load_state(path: pathlib.Path) -> dict[str, Any]:
     try:
-        if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
+        fd = _open_private_nofollow(path, os.O_RDONLY, 0o600)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read(MAX_STATE_BYTES)
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
     except (OSError, json.JSONDecodeError):
         pass
     return {}
@@ -263,16 +288,19 @@ def save_state(path: pathlib.Path, state: dict[str, Any]) -> None:
     tmp_path: pathlib.Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=".quota_retry_",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = pathlib.Path(tmp.name)
+        if path.is_symlink():
+            raise OSError(f"refusing to write symlink state path: {path}")
+        tmp_path = path.parent / f".quota_retry_{secrets.token_hex(8)}.tmp"
+        fd = _open_private_nofollow(
+            tmp_path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
             tmp.write(json.dumps(state, indent=2, sort_keys=True))
+            tmp.flush()
+        if path.is_symlink():
+            raise OSError(f"refusing to overwrite symlink state path: {path}")
         tmp_path.replace(path)
     except OSError as exc:
         if tmp_path is not None:
@@ -391,7 +419,15 @@ def handle_stop_event(
 
 
 def main() -> int:
-    raw = sys.stdin.read()
+    raw = sys.stdin.read(MAX_STDIN_BYTES + 1)
+    if len(raw) > MAX_STDIN_BYTES:
+        print(
+            f"[quota-auto-retry] stdin payload exceeds {MAX_STDIN_BYTES} bytes; stopping.",
+            file=sys.stderr,
+        )
+        sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
+        sys.stdout.flush()
+        return 0
     if not raw.strip():
         sys.stdout.write(json.dumps({"decision": "stop"}) + "\n")
         return 0

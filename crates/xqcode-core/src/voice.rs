@@ -59,7 +59,10 @@ impl SttProvider for WhisperCliStt {
     }
 
     async fn transcribe_file(&self, audio_path: &Path) -> CoreResult<String> {
-        if !audio_path.is_file() {
+        let canonical_audio = tokio::fs::canonicalize(audio_path).await.map_err(|_| {
+            CoreError::NotFound(format!("audio file not found: {}", audio_path.display()))
+        })?;
+        if !canonical_audio.is_file() {
             return Err(CoreError::NotFound(format!(
                 "audio file not found: {}",
                 audio_path.display()
@@ -80,7 +83,7 @@ impl SttProvider for WhisperCliStt {
 
         if bin_name.contains("whisper-cli") {
             let mut cmd = Command::new(&binary);
-            cmd.arg("-f").arg(audio_path).arg("--no-timestamps");
+            cmd.arg("-f").arg(&canonical_audio).arg("--no-timestamps");
             if let Some(ref model) = self.model_path {
                 cmd.arg("-m").arg(model);
             }
@@ -97,11 +100,10 @@ impl SttProvider for WhisperCliStt {
         }
 
         // OpenAI `whisper` Python CLI writes `<stem>.txt` into `--output_dir`.
-        let tmp_dir = std::env::temp_dir().join(format!("xqcode-whisper-{}", Uuid::now_v7()));
-        tokio::fs::create_dir_all(&tmp_dir).await?;
+        let tmp_dir = create_private_temp_dir("xqcode-whisper").await?;
 
         let mut cmd = Command::new(&binary);
-        cmd.arg(audio_path)
+        cmd.arg(&canonical_audio)
             .arg("--output_format")
             .arg("txt")
             .arg("--output_dir")
@@ -113,7 +115,7 @@ impl SttProvider for WhisperCliStt {
 
         let transcript = match out {
             Ok(out) if out.status.success() => {
-                let stem = audio_path
+                let stem = canonical_audio
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("audio");
@@ -209,10 +211,8 @@ impl VoicePipeline {
         audio_bytes: &[u8],
         extension: &str,
     ) -> CoreResult<NormalizedPrompt> {
-        let ext = extension.trim_start_matches('.');
-        let safe_ext = if ext.is_empty() { "wav" } else { ext };
-        let tmp_dir = std::env::temp_dir().join(format!("xqcode-audio-{}", Uuid::now_v7()));
-        tokio::fs::create_dir_all(&tmp_dir).await?;
+        let safe_ext = sanitize_audio_extension(extension);
+        let tmp_dir = create_private_temp_dir("xqcode-audio").await?;
         let tmp_file = tmp_dir.join(format!("clip.{safe_ext}"));
         tokio::fs::write(&tmp_file, audio_bytes).await?;
 
@@ -222,9 +222,41 @@ impl VoicePipeline {
     }
 }
 
+fn sanitize_audio_extension(extension: &str) -> &str {
+    let ext = extension.strip_prefix('.').unwrap_or(extension);
+    if (1..=16).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        ext
+    } else {
+        "wav"
+    }
+}
+
+async fn create_private_temp_dir(prefix: &str) -> CoreResult<PathBuf> {
+    let tmp_dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::now_v7()));
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        builder.mode(0o700);
+    }
+    builder.create(&tmp_dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    Ok(tmp_dir)
+}
+
 fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    find_in_path_env(bin_name, &path_var)
+}
+
+fn find_in_path_env(bin_name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(bin_name);
         if is_executable_file(&candidate) {
             return Some(candidate);
@@ -303,5 +335,118 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::SttUnavailable(_)));
+    }
+
+    #[test]
+    fn sanitizes_audio_extension_strictly() {
+        assert_eq!(sanitize_audio_extension("wav"), "wav");
+        assert_eq!(sanitize_audio_extension(".mp3"), "mp3");
+        assert_eq!(sanitize_audio_extension("m4a"), "m4a");
+        assert_eq!(sanitize_audio_extension(""), "wav");
+        assert_eq!(sanitize_audio_extension("."), "wav");
+        assert_eq!(sanitize_audio_extension("../pwn"), "wav");
+        assert_eq!(sanitize_audio_extension("wav/../../evil"), "wav");
+        assert_eq!(sanitize_audio_extension("..mp3"), "wav");
+        assert_eq!(sanitize_audio_extension("a-b"), "wav");
+        assert_eq!(sanitize_audio_extension("mp3\0txt"), "wav");
+        assert_eq!(sanitize_audio_extension(&"a".repeat(17)), "wav");
+        assert_eq!(sanitize_audio_extension(&"a".repeat(16)), "aaaaaaaaaaaaaaaa");
+    }
+
+    #[tokio::test]
+    async fn transcribe_bytes_blocks_extension_traversal_and_sets_0700_dir() {
+        struct InspectStt {
+            seen: parking_lot::Mutex<Option<(PathBuf, Option<u32>)>>,
+        }
+
+        #[async_trait]
+        impl SttProvider for InspectStt {
+            fn name(&self) -> &str {
+                "inspect"
+            }
+
+            async fn is_available(&self) -> bool {
+                true
+            }
+
+            async fn transcribe_file(&self, audio_path: &Path) -> CoreResult<String> {
+                #[cfg(unix)]
+                let dir_mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    audio_path
+                        .parent()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.permissions().mode() & 0o777)
+                };
+                #[cfg(not(unix))]
+                let dir_mode = None;
+                *self.seen.lock() = Some((audio_path.to_path_buf(), dir_mode));
+                Ok("ok".to_string())
+            }
+        }
+
+        let stt = Arc::new(InspectStt {
+            seen: parking_lot::Mutex::new(None),
+        });
+        let pipeline = VoicePipeline::new(stt.clone());
+        pipeline
+            .transcribe_bytes_and_normalize(b"RIFF", "../../../etc/evil")
+            .await
+            .unwrap();
+
+        let (path, dir_mode) = stt.seen.lock().clone().unwrap();
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("clip.wav"));
+        #[cfg(unix)]
+        assert_eq!(dir_mode, Some(0o700));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_path_ignores_empty_and_relative_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let abs_dir = tmp.path().join("abs_bin");
+        std::fs::create_dir_all(&abs_dir).unwrap();
+        let fake_bin = abs_dir.join("my-test-whisper");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Empty and relative PATH segments must be ignored.
+        let rel_only = std::ffi::OsStr::new(":.:relative_bin:../other");
+        assert_eq!(find_in_path_env("my-test-whisper", rel_only), None);
+
+        // Absolute PATH segment resolves cleanly.
+        let combined = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("relative_bin"),
+            abs_dir.as_path(),
+        ])
+        .unwrap();
+        assert_eq!(
+            find_in_path_env("my-test-whisper", &combined),
+            Some(fake_bin)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whisper_cli_canonicalizes_leading_dash_audio_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fake_cli = tmp.path().join("whisper-cli");
+        // Echo the argument passed after `-f`.
+        std::fs::write(&fake_cli, "#!/bin/sh\nprintf '%s' \"$2\"\n").unwrap();
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let audio = tmp.path().join("-leading-dash.wav");
+        std::fs::write(&audio, b"RIFF").unwrap();
+
+        let stt = WhisperCliStt::new().with_binary(&fake_cli);
+        let out = stt.transcribe_file(&audio).await.unwrap();
+        assert!(out.starts_with('/'), "expected absolute path, got: {out}");
+        assert!(out.ends_with("/-leading-dash.wav"));
     }
 }

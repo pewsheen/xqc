@@ -1,15 +1,18 @@
 use crate::app::{XqcodeApp, project_basename};
-use crate::state::{RightTab, quota_countdown_secs};
+use crate::state::{
+    CenterView, ContextMenuTarget, EffortLevel, RightTab, SettingsTab, SidebarContextMenu,
+    quota_countdown_secs,
+};
 use crate::theme::{self, CursorStyle};
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, Context, FontStyle, FontWeight, SharedString, StyledText, div, prelude::*, px,
-    relative, rgb, rgba,
+    AnyElement, Context, FontStyle, FontWeight, MouseButton, SharedString, StyledText, deferred,
+    div, prelude::*, px, relative, rgb, rgba,
 };
 use uuid::Uuid;
 use xqcode_proto::{
     AgentKind, AgentState, BlockedKind, ChatMessage, ChatRole, GitFileChange, SessionInfo,
-    SessionMode,
+    SessionMode, SessionRole,
 };
 
 pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
@@ -30,7 +33,7 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
     }
 
     // Inset macOS work sheet (Herdr / Codex framing)
-    let mut sheet = div()
+    let sheet = div()
         .id("workspace-sheet")
         .flex_1()
         .min_w(px(0.))
@@ -38,7 +41,11 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
         .pt(px(6.))
         .pr(px(8.))
         .pb(px(8.))
-        .pl(if app.state.sidebar_open { px(0.) } else { px(8.) })
+        .pl(if app.state.sidebar_open {
+            px(0.)
+        } else {
+            px(8.)
+        })
         .flex()
         .flex_row()
         .child(
@@ -54,16 +61,18 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                 .flex()
                 .flex_row()
                 .child(render_center_pane(app, cx))
-                .when(app.state.right_panel_open, |el| {
-                    el.child(render_right_drawer(app, cx))
-                }),
+                .when(
+                    app.state.right_panel_open && app.state.center_view != CenterView::Settings,
+                    |el| el.child(render_right_drawer(app, cx)),
+                ),
         );
 
-    if !app.state.sidebar_open {
-        sheet = sheet.pt(px(6.));
-    }
-
     root = root.child(sheet);
+
+    // Floating right-click context menu overlay
+    if let Some(menu) = &app.state.context_menu {
+        root = root.child(render_sidebar_context_menu(app, menu, cx));
+    }
 
     if app.state.command_palette_open {
         root = root.child(render_command_palette(app, cx));
@@ -73,12 +82,16 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
 }
 
 // ---------------------------------------------------------------------------
-// Left Sidebar (Codex / Herdr style: dense projects + nested threads)
+// Left Sidebar (Codex / Herdr / Xcode style)
 // ---------------------------------------------------------------------------
 
 fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
     let state = &app.state;
-    let selected_id = state.selected_session_id;
+    let selected_id = if state.center_view == CenterView::Session {
+        state.selected_session_id
+    } else {
+        None
+    };
     let active_ws = &state.workspace_path;
 
     let installed_summary = {
@@ -105,27 +118,30 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
         theme::STATUS_BLOCKED
     };
 
+    let is_new_agent_view = state.center_view == CenterView::NewAgent;
+    let is_settings_view = state.center_view == CenterView::Settings;
+
     div()
         .id("left-sidebar")
-        .w(px(256.))
+        .w(px(262.))
         .h_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
         .bg(rgb(theme::BG_CHROME))
         .child(
-            // Top bar aligned with macOS traffic lights (inset 14px, 15px)
+            // Top bar with generous clearance for macOS traffic lights
             div()
-                .h(px(44.))
-                .pl(px(78.))
-                .pr_2p5()
+                .h(px(46.))
+                .pl(px(82.))
+                .pr_3()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_SECONDARY))
                         .child("xQcode"),
@@ -139,13 +155,13 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         .child(
                             div()
                                 .id("btn-sidebar-collapse")
-                                .w(px(24.))
-                                .h(px(24.))
+                                .w(px(26.))
+                                .h(px(26.))
                                 .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_xs()
+                                .text_size(px(13.))
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .hover(|s| {
                                     s.bg(rgb(theme::BG_SURFACE))
@@ -154,88 +170,60 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
                                 .child("◧"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-sidebar-open-folder")
-                                .w(px(24.))
-                                .h(px(24.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .hover(|s| {
-                                    s.bg(rgb(theme::BG_SURFACE))
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_project_picker(cx);
-                                }))
-                                .child("⌘O"),
                         ),
                 ),
         )
         .child(
-            // Primary compact actions: + New chat  |  >_ Term
-            div()
-                .px_2p5()
-                .pb_2()
-                .flex()
-                .flex_row()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id("btn-new-chat")
-                        .flex_1()
-                        .h(px(30.))
-                        .px_2p5()
-                        .rounded(px(7.))
-                        .bg(rgb(theme::BG_SURFACE))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_HAIRLINE))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.start_new_thread_view(cx)))
-                        .child("+ New chat")
-                        .child(
-                            div()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .text_size(px(10.5))
-                                .child("⌘N"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("btn-new-term")
-                        .h(px(30.))
-                        .px_2p5()
-                        .rounded(px(7.))
-                        .bg(rgb(theme::BG_SURFACE))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_HAIRLINE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .hover(|s| {
-                            s.bg(rgb(theme::BG_ELEVATED))
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.create_shell_terminal(cx)))
-                        .child(">_"),
-                ),
+            // Single combined primary CTA: + New Agent
+            div().px_3().pb_2p5().child(
+                div()
+                    .id("btn-new-agent")
+                    .w_full()
+                    .h(px(32.))
+                    .px_3()
+                    .rounded(px(8.))
+                    .bg(if is_new_agent_view {
+                        rgb(theme::BG_ELEVATED)
+                    } else {
+                        rgb(theme::BG_SURFACE)
+                    })
+                    .border_1()
+                    .border_color(if is_new_agent_view {
+                        rgb(theme::BORDER_SUBTLE)
+                    } else {
+                        rgb(theme::BORDER_HAIRLINE)
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.start_new_thread_view(cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("+"),
+                            )
+                            .child("New Agent"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_size(px(10.5))
+                            .child("⌘N"),
+                    ),
+            ),
         )
         .child(
             // Projects + Nested Threads list
@@ -245,7 +233,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 .min_h(px(0.))
                 .overflow_y_scroll()
                 .track_scroll(&app.sidebar_scroll)
-                .px_2()
+                .px_2p5()
                 .py_1()
                 .flex()
                 .flex_col()
@@ -260,16 +248,20 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .child("PROJECTS"),
                         )
                         .child(
                             div()
                                 .id("btn-add-project-inline")
-                                .px_1()
-                                .rounded(px(4.))
-                                .text_size(px(11.))
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.))
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .hover(|s| {
                                     s.bg(rgb(theme::BG_SURFACE))
@@ -287,7 +279,8 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                     let proj_path_select = proj.path.clone();
                     let proj_path_toggle = proj.path.clone();
                     let proj_path_new = proj.path.clone();
-                    let sessions = state.sessions_for_project(&proj.path);
+                    let proj_path_ctx = proj.path.clone();
+                    let root_sessions = state.root_sessions_for_project(&proj.path);
                     let initial = proj
                         .name
                         .chars()
@@ -299,11 +292,11 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                     let mut section = div().flex().flex_col().gap_0p5().child(
                         div()
                             .id(("proj-row", p_idx))
-                            .h(px(28.))
+                            .h(px(30.))
                             .px_1p5()
                             .rounded(px(6.))
-                            .bg(if is_active_proj && selected_id.is_none() {
-                                rgb(theme::BG_ELEVATED)
+                            .bg(if is_active_proj && selected_id.is_none() && is_new_agent_view {
+                                rgb(theme::BG_SURFACE)
                             } else {
                                 rgba(0x00000000)
                             })
@@ -312,7 +305,17 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap_1p5()
+                            .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev, _, cx| {
+                                    this.open_context_menu(
+                                        ev,
+                                        ContextMenuTarget::Project(proj_path_ctx.clone()),
+                                        cx,
+                                    );
+                                }),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -322,11 +325,21 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                     .items_center()
                                     .gap_1p5()
                                     .child(
+                                        // Normal-sized crisp chevron (14px)
                                         div()
                                             .id(("proj-chev", p_idx))
-                                            .w(px(14.))
-                                            .text_size(px(10.))
-                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .w(px(18.))
+                                            .h(px(20.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(14.))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .hover(|s| {
+                                                s.bg(rgb(theme::BG_ELEVATED))
+                                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                            })
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_project_collapsed(
@@ -338,15 +351,15 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                     )
                                     .child(
                                         div()
-                                            .w(px(18.))
-                                            .h(px(18.))
-                                            .rounded(px(4.))
+                                            .w(px(19.))
+                                            .h(px(19.))
+                                            .rounded(px(5.))
                                             .bg(rgb(badge_bg))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(10.))
+                                            .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
                                             .child(initial),
@@ -357,7 +370,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                             .flex_1()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(12.5))
+                                            .text_size(px(13.))
                                             .font_weight(if is_active_proj {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -376,15 +389,16 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                     ),
                             )
                             .child(
+                                // `+` creates a new agent (Chat or Terminal) pre-attached to this project
                                 div()
                                     .id(("proj-new", p_idx))
-                                    .w(px(20.))
-                                    .h(px(20.))
-                                    .rounded(px(4.))
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .rounded(px(6.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_xs()
+                                    .text_size(px(13.5))
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .hover(|s| {
                                         s.bg(rgb(theme::BG_ELEVATED))
@@ -399,30 +413,60 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                     );
 
                     if !proj.collapsed {
-                        if sessions.is_empty() {
+                        if root_sessions.is_empty() {
                             section = section.child(
                                 div()
-                                    .pl(px(34.))
+                                    .pl(px(28.))
+                                    .pr_2()
                                     .py_0p5()
-                                    .text_size(px(11.))
+                                    .text_size(px(11.5))
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .child("No threads yet"),
                             );
                         } else {
-                            for (s_idx, sess) in sessions.into_iter().enumerate() {
+                            for (s_idx, root_sess) in root_sessions.into_iter().enumerate() {
+                                let children = state.child_sessions_of(root_sess.id);
+                                let child_count = children.len();
+                                let is_collapsed = state.is_parent_collapsed(root_sess.id);
+                                let base_idx = p_idx * 10_000 + s_idx * 100;
                                 section = section.child(render_sidebar_thread_row(
-                                    sess,
-                                    selected_id == Some(sess.id),
-                                    p_idx * 1000 + s_idx,
+                                    root_sess,
+                                    selected_id == Some(root_sess.id),
+                                    base_idx,
+                                    false,
+                                    child_count,
+                                    is_collapsed,
                                     cx,
                                 ));
+                                if child_count > 0 && !is_collapsed {
+                                    let mut child_group = div()
+                                        .ml(px(30.))
+                                        .pl(px(8.))
+                                        .border_l_1()
+                                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5();
+                                    for (c_idx, child_sess) in children.into_iter().enumerate() {
+                                        child_group = child_group.child(render_sidebar_thread_row(
+                                            child_sess,
+                                            selected_id == Some(child_sess.id),
+                                            base_idx + c_idx + 1,
+                                            true,
+                                            0,
+                                            false,
+                                            cx,
+                                        ));
+                                    }
+                                    section = section.child(child_group);
+                                }
                             }
                         }
                     }
 
                     section
                 }))
-                .child(render_orphan_sessions_section(app, cx))
+                .child(render_orphan_sessions_section(app, selected_id, cx))
                 .child(
                     div()
                         .id("btn-open-folder-bottom")
@@ -434,7 +478,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .text_xs()
+                        .text_size(px(12.))
                         .text_color(rgb(theme::TEXT_MUTED))
                         .hover(|s| {
                             s.bg(rgb(theme::BG_SURFACE))
@@ -446,9 +490,9 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 ),
         )
         .child(
-            // Compact 34px Footer Strip
+            // Compact 38px Footer Strip: daemon status, Mega Mode pill, Settings gear, Cmd+K
             div()
-                .h(px(34.))
+                .h(px(38.))
                 .px_3()
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_HAIRLINE))
@@ -456,7 +500,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .child(
                     div()
                         .flex_1()
@@ -483,27 +527,89 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 )
                 .child(
                     div()
-                        .id("btn-footer-palette")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.))
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .hover(|s| {
-                            s.bg(rgb(theme::BG_SURFACE))
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .when(state.general_prefs.mega_mode, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-footer-mega")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::BG_SURFACE))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT_BLUE))
+                                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings(SettingsTab::General, cx);
+                                    }))
+                                    .child("MEGA"),
+                            )
                         })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_command_palette(cx);
-                        }))
-                        .child("⌘K"),
+                        .child(
+                            div()
+                                .id("btn-footer-settings")
+                                .w(px(24.))
+                                .h(px(24.))
+                                .rounded(px(6.))
+                                .bg(if is_settings_view {
+                                    rgb(theme::BG_ELEVATED)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.))
+                                .text_color(if is_settings_view {
+                                    rgb(theme::TEXT_PRIMARY)
+                                } else {
+                                    rgb(theme::TEXT_MUTED)
+                                })
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.state.center_view == CenterView::Settings {
+                                        this.close_settings(cx);
+                                    } else {
+                                        this.open_settings(SettingsTab::General, cx);
+                                    }
+                                }))
+                                .child("⚙"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-footer-palette")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_command_palette(cx);
+                                }))
+                                .child("⌘K"),
+                        ),
                 ),
         )
 }
 
 fn render_orphan_sessions_section(
     app: &XqcodeApp,
+    selected_id: Option<Uuid>,
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
     let known_paths: std::collections::HashSet<&str> = app
@@ -523,7 +629,6 @@ fn render_orphan_sessions_section(
         return div().into_any_element();
     }
 
-    let selected_id = app.state.selected_session_id;
     div()
         .flex()
         .flex_col()
@@ -533,12 +638,20 @@ fn render_orphan_sessions_section(
             div()
                 .px_1p5()
                 .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("OTHER SESSIONS"),
+                .child("STANDALONE"),
         )
         .children(orphans.into_iter().enumerate().map(|(idx, sess)| {
-            render_sidebar_thread_row(sess, selected_id == Some(sess.id), 900_000 + idx, cx)
+            render_sidebar_thread_row(
+                sess,
+                selected_id == Some(sess.id),
+                900_000 + idx,
+                false,
+                0,
+                false,
+                cx,
+            )
         }))
         .into_any_element()
 }
@@ -547,27 +660,47 @@ fn render_sidebar_thread_row(
     sess: &SessionInfo,
     is_selected: bool,
     idx: usize,
+    is_child: bool,
+    child_count: usize,
+    is_collapsed: bool,
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
     let sid = sess.id;
     let sid_kill = sess.id;
+    let sid_ctx = sess.id;
+    let sid_toggle = sess.id;
     let dot_color = theme::state_color(&sess.state);
     let is_blocked = matches!(sess.state, AgentState::Blocked { .. });
-    let is_term = sess.mode == SessionMode::Terminal;
+    let is_orchestrator = sess.role == SessionRole::Orchestrator;
+    let is_meeting = sess.role == SessionRole::Meeting;
+    let has_children = child_count > 0;
+    let (agent_glyph, badge_bg, badge_fg) = theme::thread_agent_badge(sess.agent, sess.role);
     let rel_time = format_relative_time(sess.updated_at);
+    let group_name: SharedString = format!("thread-row-{idx}").into();
+
+    let left_pad = if is_child {
+        px(6.)
+    } else if has_children {
+        px(12.)
+    } else {
+        px(28.)
+    };
 
     div()
         .id(("thread-row", idx))
-        .h(px(28.))
-        .pl(px(22.))
-        .pr_1p5()
+        .group(group_name.clone())
+        .h(if is_child { px(27.) } else { px(29.) })
+        .pr_2()
+        .pl(left_pad)
         .rounded(px(6.))
         .bg(if is_selected {
             rgb(theme::BG_ELEVATED)
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+        .when(!is_selected, |el| {
+            el.hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -575,6 +708,12 @@ fn render_sidebar_thread_row(
         .gap_1p5()
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| this.select_session(sid, cx)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev, _, cx| {
+                this.open_context_menu(ev, ContextMenuTarget::Thread(sid_ctx), cx);
+            }),
+        )
         .child(
             div()
                 .flex_1()
@@ -583,7 +722,33 @@ fn render_sidebar_thread_row(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .when(has_children, |el| {
+                    el.child(
+                        div()
+                            .id(("thread-chev", idx))
+                            .w(px(14.))
+                            .h(px(18.))
+                            .rounded(px(4.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .hover(|s| {
+                                s.bg(rgb(theme::BG_ELEVATED))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_parent_collapsed(sid_toggle, cx);
+                            }))
+                            .child(if is_collapsed { "▸" } else { "▾" }),
+                    )
+                })
                 .child(
+                    // Status light (left of agent-type icon)
                     div()
                         .w(px(6.))
                         .h(px(6.))
@@ -591,22 +756,43 @@ fn render_sidebar_thread_row(
                         .flex_shrink_0()
                         .bg(rgb(dot_color)),
                 )
-                .when(is_term, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(">_"),
-                    )
-                })
+                .child(
+                    // Agent-type icon badge (right of status light, left of session name)
+                    div()
+                        .w(px(16.))
+                        .h(px(16.))
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .bg(rgb(badge_bg))
+                        .when(is_orchestrator, |el| {
+                            el.border_1().border_color(rgb(theme::ACCENT_BLUE))
+                        })
+                        .when(is_meeting, |el| {
+                            el.border_1().border_color(rgb(theme::STATUS_BLOCKED))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(badge_fg))
+                        .child(agent_glyph),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(12.5))
+                        .text_size(if is_child { px(12.) } else { px(12.5) })
+                        .font_weight(if is_orchestrator || is_meeting {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(if is_selected {
                             rgb(theme::TEXT_PRIMARY)
+                        } else if is_child {
+                            rgb(theme::TEXT_MUTED)
                         } else {
                             rgb(theme::TEXT_SECONDARY)
                         })
@@ -620,60 +806,351 @@ fn render_sidebar_thread_row(
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .when(is_blocked, |el| {
+                .when(has_children && !is_blocked, |el| {
                     el.child(
                         div()
                             .px_1()
                             .rounded(px(4.))
+                            .bg(rgb(theme::BG_SURFACE))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("{child_count}")),
+                    )
+                })
+                .when(is_blocked, |el| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
                             .bg(rgb(theme::BG_BLOCKED_TINT))
                             .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme::STATUS_BLOCKED))
                             .child("Needs you"),
                     )
                 })
-                .when(!is_blocked && !is_selected, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(rel_time),
-                    )
-                })
-                .when(is_selected, |el| {
-                    el.child(
-                        div()
-                            .id(("thread-kill", idx))
-                            .w(px(18.))
-                            .h(px(18.))
-                            .rounded(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .hover(|s| {
-                                s.bg(rgb(theme::BG_SURFACE))
-                                    .text_color(rgb(theme::STATUS_ERROR))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.kill_session(sid_kill, cx);
-                            }))
-                            .child("×"),
-                    )
-                }),
+                .child(
+                    // Crisp fixed-width right slot: rel_time fades out on hover, (×) overlays in exact same slot
+                    div()
+                        .w(px(28.))
+                        .h(px(20.))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .when(!is_blocked && !is_selected, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .text_right()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                                    .child(rel_time),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("thread-kill", idx))
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .opacity(if is_selected { 0.85 } else { 0.0 })
+                                .group_hover(group_name, |s| s.opacity(1.0))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::DIFF_DEL_BG))
+                                        .text_color(rgb(theme::STATUS_ERROR))
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.kill_session(sid_kill, cx);
+                                }))
+                                .child("×"),
+                        ),
+                ),
         )
         .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
-// Center Pane (Header + Empty/Chat/Terminal + Floating Composer)
+// Right-Click Sidebar Context Menu (macOS native-style popover)
+// ---------------------------------------------------------------------------
+
+fn render_sidebar_context_menu(
+    app: &XqcodeApp,
+    menu: &SidebarContextMenu,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let (vp_w, vp_h) = app.last_viewport_size;
+    let x = menu.x.clamp(8.0, (vp_w - 236.0).max(8.0));
+    let y = menu.y.clamp(8.0, (vp_h - 260.0).max(8.0));
+
+    let items: Vec<AnyElement> = match &menu.target {
+        ContextMenuTarget::Thread(sid) => {
+            let sid = *sid;
+            let sess = app.state.sessions.iter().find(|s| s.id == sid).cloned();
+            let ws = sess
+                .as_ref()
+                .map(|s| s.workspace_path.clone())
+                .unwrap_or_else(|| app.state.workspace_path.clone());
+            let can_handoff = sess.as_ref().is_some_and(|s| s.mode == SessionMode::Gui)
+                && app.state.providers.iter().filter(|p| p.installed).count() > 1;
+            let is_orchestrator = sess
+                .as_ref()
+                .is_some_and(|s| s.role == SessionRole::Orchestrator);
+
+            let mut list = vec![
+                context_menu_item("ctx-open-thread", "Open Thread", false, cx.listener(move |this, _, _, cx| {
+                    this.select_session(sid, cx);
+                })),
+            ];
+
+            if is_orchestrator {
+                list.push(context_menu_item(
+                    "ctx-thread-meeting",
+                    "Start Emergency Meeting",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.create_emergency_meeting(sid, None, cx);
+                    }),
+                ));
+                list.push(context_menu_item(
+                    "ctx-thread-spawn-worker",
+                    "Spawn Child Worker",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.spawn_child_worker(sid, cx);
+                    }),
+                ));
+                list.push(context_menu_divider());
+            }
+
+            list.push(context_menu_item("ctx-thread-new-agent", "New Agent in Same Project", false, {
+                let ws = ws.clone();
+                cx.listener(move |this, _, _, cx| {
+                    this.open_new_agent(Some(ws.clone()), SessionMode::Gui, cx);
+                })
+            }));
+            list.push(context_menu_item("ctx-thread-new-term", "New Terminal in Same Project", false, {
+                let ws = ws.clone();
+                cx.listener(move |this, _, _, cx| {
+                    this.create_session_in_workspace(ws.clone(), SessionMode::Terminal, AgentKind::Shell, cx);
+                })
+            }));
+
+            if can_handoff {
+                list.push(context_menu_item(
+                    "ctx-thread-handoff",
+                    "Handoff to Next Provider",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_session(sid, cx);
+                        this.handoff_selected_session(cx);
+                    }),
+                ));
+            }
+
+            list.push(context_menu_divider());
+            list.push(context_menu_item(
+                "ctx-thread-copy-id",
+                "Copy Session ID",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.state.close_popovers();
+                    this.copy_text(sid.to_string(), "session ID", cx);
+                }),
+            ));
+            list.push(context_menu_item(
+                "ctx-thread-reveal",
+                "Reveal Workspace in Finder",
+                false,
+                {
+                    let ws = ws.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.reveal_path_in_finder(ws.clone(), cx);
+                    })
+                },
+            ));
+            list.push(context_menu_divider());
+            list.push(context_menu_item(
+                "ctx-thread-kill",
+                "Close & Kill Session",
+                true,
+                cx.listener(move |this, _, _, cx| {
+                    this.kill_session(sid, cx);
+                }),
+            ));
+            list
+        }
+        ContextMenuTarget::Project(path) => {
+            let path = path.clone();
+            vec![
+                context_menu_item("ctx-proj-new-agent", "New Agent in Project", false, {
+                    let p = path.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_new_agent(Some(p.clone()), SessionMode::Gui, cx);
+                    })
+                }),
+                context_menu_item("ctx-proj-new-swarm", "New Orchestrator Swarm", false, {
+                    let p = path.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_new_orchestrator_in_project(p.clone(), cx);
+                    })
+                }),
+                context_menu_item("ctx-proj-new-term", "New Terminal in Project", false, {
+                    let p = path.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.create_session_in_workspace(p.clone(), SessionMode::Terminal, AgentKind::Shell, cx);
+                    })
+                }),
+                context_menu_divider(),
+                context_menu_item("ctx-proj-refresh-git", "Refresh Git Changes", false, {
+                    let p = path.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_project(p.clone(), cx);
+                        this.refresh_git_status(cx);
+                    })
+                }),
+                context_menu_item("ctx-proj-reveal", "Reveal in Finder", false, {
+                    let p = path.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.reveal_path_in_finder(p.clone(), cx);
+                    })
+                }),
+                context_menu_item("ctx-proj-copy-path", "Copy Folder Path", false, {
+                    let p = path.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.close_popovers();
+                        this.copy_text(p.clone(), "folder path", cx);
+                    })
+                }),
+                context_menu_divider(),
+                context_menu_item("ctx-proj-remove", "Remove Project from Sidebar", true, {
+                    let p = path.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.remove_project_from_sidebar(p.clone(), cx);
+                    })
+                }),
+            ]
+        }
+    };
+
+    div()
+        .id("context-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_popovers(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_popovers(cx)),
+        )
+        .child(
+            div()
+                .id("sidebar-context-menu")
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(224.))
+                .p_1()
+                .rounded(px(10.))
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .shadow_lg()
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .children(items),
+        )
+}
+
+fn context_menu_item(
+    id: &'static str,
+    label: &'static str,
+    destructive: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(28.))
+        .px_2p5()
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .text_size(px(12.))
+        .text_color(if destructive {
+            rgb(theme::STATUS_ERROR)
+        } else {
+            rgb(theme::TEXT_PRIMARY)
+        })
+        .hover(move |s| {
+            if destructive {
+                s.bg(rgb(theme::DIFF_DEL_BG))
+            } else {
+                s.bg(rgb(theme::BG_SURFACE))
+            }
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
+fn context_menu_divider() -> AnyElement {
+    div()
+        .my_1()
+        .h(px(1.))
+        .w_full()
+        .bg(rgb(theme::BORDER_HAIRLINE))
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Center Pane Router (Settings | New Agent | Active Session)
 // ---------------------------------------------------------------------------
 
 fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    if app.state.center_view == CenterView::Settings {
+        return render_settings_page(app, cx).into_any_element();
+    }
+
     let state = &app.state;
-    let selected = state.selected_session();
-    let ws = app.active_workspace_dir();
-    let proj_name = project_basename(&ws);
+    let selected = if state.center_view == CenterView::Session {
+        state.selected_session()
+    } else {
+        None
+    };
+
+    let ws = if selected.is_none() {
+        state.resolved_new_agent_workspace()
+    } else {
+        app.active_workspace_dir()
+    };
+    let proj_name = if selected.is_none() && state.new_agent_project.is_none() {
+        "No project".to_string()
+    } else {
+        project_basename(&ws)
+    };
     let branch = state.git_status.branch.clone();
     let total_add = state.git_status.total_additions;
     let total_del = state.git_status.total_deletions;
@@ -681,6 +1158,22 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
 
     let installed_count = state.providers.iter().filter(|p| p.installed).count();
     let show_handoff = selected.is_some_and(|s| s.mode == SessionMode::Gui) && installed_count > 1;
+    let selected_orchestrator_id = selected.and_then(|s| {
+        if s.role == SessionRole::Orchestrator {
+            Some(s.id)
+        } else {
+            None
+        }
+    });
+    let selected_child_count = selected_orchestrator_id
+        .map(|oid| state.child_sessions_of(oid).len())
+        .unwrap_or(0);
+    let selected_parent = selected
+        .and_then(|s| s.parent_id.or(s.meeting_orchestrator_id))
+        .and_then(|pid| state.session_by_id(pid))
+        .map(|p| (p.id, p.label.clone()));
+    let is_meeting = selected.is_some_and(|s| s.role == SessionRole::Meeting);
+    let is_worker = selected.is_some_and(|s| s.role == SessionRole::Worker);
 
     let mut center = div()
         .id("center-pane")
@@ -691,13 +1184,13 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
         .flex_col()
         .overflow_hidden()
         .child(
-            // Clean 44px Header Bar
+            // Clean 46px Header Bar
             div()
-                .h(px(44.))
+                .h(px(46.))
                 .pl(if state.sidebar_open {
                     px(16.)
                 } else {
-                    px(78.)
+                    px(82.)
                 })
                 .pr_3()
                 .border_b_1()
@@ -725,7 +1218,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_xs()
+                                    .text_size(px(13.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .hover(|s| {
                                         s.bg(rgb(theme::BG_SURFACE))
@@ -759,15 +1252,67 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                 .child(
                                     selected
                                         .map(|s| s.label.clone())
-                                        .unwrap_or_else(|| "New thread".to_string()),
+                                        .unwrap_or_else(|| "New Agent".to_string()),
                                 ),
                         )
+                        .when(selected_orchestrator_id.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x1a2738))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::ACCENT_BLUE))
+                                    .child(if selected_child_count > 0 {
+                                        format!("Orchestrator · {selected_child_count} workers")
+                                    } else {
+                                        "Orchestrator".to_string()
+                                    }),
+                            )
+                        })
+                        .when(is_meeting, |el| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x332818))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::STATUS_BLOCKED))
+                                    .child("◎ Emergency Meeting"),
+                            )
+                        })
+                        .when_some(selected_parent, |el, (pid, plabel)| {
+                            let prefix = if is_worker { "↳ " } else { "Swarm: " };
+                            el.child(
+                                div()
+                                    .id("btn-header-parent-link")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::BG_SURFACE))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(theme::BG_ELEVATED))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_session(pid, cx);
+                                    }))
+                                    .child(format!("{prefix}{plabel}")),
+                            )
+                        })
                         .when_some(branch, |el, b| {
                             el.child(
                                 div()
                                     .px_2()
                                     .py_0p5()
-                                    .rounded(px(5.))
+                                    .rounded(px(6.))
                                     .bg(rgb(theme::BG_SURFACE))
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
@@ -782,12 +1327,56 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                         .flex_row()
                         .items_center()
                         .gap_1p5()
+                        .when_some(selected_orchestrator_id, |el, oid| {
+                            el.child(
+                                div()
+                                    .id("btn-header-meeting")
+                                    .h(px(26.))
+                                    .px_2p5()
+                                    .rounded(px(6.))
+                                    .bg(rgb(0x332818))
+                                    .border_1()
+                                    .border_color(rgb(0x523f21))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::STATUS_BLOCKED))
+                                    .hover(|s| s.bg(rgb(0x42331c)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.create_emergency_meeting(oid, None, cx);
+                                    }))
+                                    .child("◎ Meeting"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-header-spawn-worker")
+                                    .h(px(26.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(theme::BG_SURFACE))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.spawn_child_worker(oid, cx);
+                                    }))
+                                    .child("+ Worker"),
+                            )
+                        })
                         .when(show_handoff, |el| {
                             el.child(
                                 div()
                                     .id("btn-header-handoff")
                                     .h(px(26.))
-                                    .px_2()
+                                    .px_2p5()
                                     .rounded(px(6.))
                                     .flex()
                                     .items_center()
@@ -804,26 +1393,6 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                     .child("Handoff"),
                             )
                         })
-                        .child(
-                            div()
-                                .id("btn-header-term")
-                                .h(px(26.))
-                                .px_2()
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                .hover(|s| {
-                                    s.bg(rgb(theme::BG_SURFACE))
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_shell_terminal(cx);
-                                }))
-                                .child("Terminal"),
-                        )
                         .child(
                             div()
                                 .id("btn-header-changes")
@@ -910,29 +1479,39 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
         );
     }
 
-    // Center content: New Thread canvas | Active GUI Chat | Active Terminal
+    // Center content: Dedicated New Agent page | Active GUI Chat | Active Terminal
     match selected {
-        None => center.child(render_new_thread_canvas(app, cx)),
+        None => center.child(render_new_agent_page(app, cx)),
         Some(session) if session.mode == SessionMode::Terminal => {
             center.child(render_terminal_pane(app, session, cx))
         }
         Some(session) => center.child(render_gui_session_pane(app, session, cx)),
     }
+    .into_any_element()
 }
 
-fn render_new_thread_canvas(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
-    let ws = app.active_workspace_dir();
-    let proj_name = project_basename(&ws);
-    let branch = app.state.git_status.branch.clone();
-    let installed_agents: Vec<AgentKind> = app
-        .state
-        .providers
-        .iter()
-        .filter(|p| p.installed)
-        .map(|p| p.agent)
-        .collect();
+// ---------------------------------------------------------------------------
+// Dedicated New Agent Page (Choose Project + Chat/Terminal + Composer/Launchers)
+// ---------------------------------------------------------------------------
+
+fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    let state = &app.state;
+    let mode = state.new_session_mode;
+    let is_swarm_mode = mode == SessionMode::Gui && state.launch_as_orchestrator;
+    let is_chat_mode = mode == SessionMode::Gui && !state.launch_as_orchestrator;
+    let project_label = match &state.new_agent_project {
+        Some(p) => project_basename(p),
+        None => "No project (~)".to_string(),
+    };
+    let resolved_dir = state.resolved_new_agent_workspace();
+    let branch = if state.new_agent_project.is_some() {
+        state.git_status.branch.clone()
+    } else {
+        None
+    };
 
     div()
+        .id("new-agent-page")
         .flex_1()
         .min_h(px(0.))
         .w_full()
@@ -942,14 +1521,16 @@ fn render_new_thread_canvas(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> imp
         .justify_center()
         .px_6()
         .pb_8()
+        .relative()
         .child(
             div()
                 .w_full()
-                .max_w(px(740.))
+                .max_w(px(720.))
                 .flex()
                 .flex_col()
                 .gap_5()
                 .child(
+                    // Title & workspace subtitle
                     div()
                         .flex()
                         .flex_col()
@@ -959,26 +1540,46 @@ fn render_new_thread_canvas(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> imp
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_2p5()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(22.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(proj_name),
-                                )
-                                .when_some(branch, |el, b| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(5.))
-                                            .bg(rgb(theme::BG_SURFACE))
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .child(b),
-                                    )
-                                }),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(22.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(if is_swarm_mode {
+                                                    "Start an orchestrated swarm"
+                                                } else if mode == SessionMode::Gui {
+                                                    "Start a new agent"
+                                                } else {
+                                                    "Open a new terminal"
+                                                }),
+                                        )
+                                        .when(state.general_prefs.mega_mode, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-new-agent-mega-badge")
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(6.))
+                                                    .bg(rgb(theme::BG_SURFACE))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::ACCENT_BLUE))
+                                                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_settings(SettingsTab::General, cx);
+                                                    }))
+                                                    .child("Mega Mode"),
+                                            )
+                                        }),
+                                ),
                         )
                         .child(
                             div()
@@ -987,98 +1588,1427 @@ fn render_new_thread_canvas(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> imp
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .hover(|s| s.text_color(rgb(theme::TEXT_SECONDARY)))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reveal_workspace_in_finder(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_path_in_finder(resolved_dir.clone(), cx);
                                 }))
-                                .child(ws),
+                                .child(state.resolved_new_agent_workspace()),
                         ),
                 )
-                .child(render_composer_card(app, None, cx))
+                .child(
+                    // Project attachment selector + Chat/Terminal segmented mode switch
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .relative()
+                        .child(
+                            // Project dropdown selector
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("btn-new-agent-project")
+                                        .h(px(30.))
+                                        .px_2p5()
+                                        .rounded(px(8.))
+                                        .bg(rgb(theme::BG_SURFACE))
+                                        .border_1()
+                                        .border_color(if state.project_menu_open {
+                                            rgb(theme::BORDER_FOCUS)
+                                        } else {
+                                            rgb(theme::BORDER_HAIRLINE)
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_project_menu(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child("Project:"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(project_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child("▾"),
+                                        ),
+                                )
+                                .when_some(branch, |el, b| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.))
+                                            .bg(rgb(theme::BG_SURFACE))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(b),
+                                    )
+                                })
+                                .when(state.project_menu_open, |el| {
+                                    el.child(
+                                        deferred(render_project_dropdown_menu(app, cx))
+                                            .with_priority(1),
+                                    )
+                                }),
+                        )
+                        .child(
+                            // Clean Chat | Swarm | Terminal segmented switch
+                            div()
+                                .p(px(2.))
+                                .rounded(px(8.))
+                                .bg(rgb(theme::BG_CHROME))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .id("btn-mode-chat")
+                                        .h(px(26.))
+                                        .px_3()
+                                        .rounded(px(6.))
+                                        .bg(if is_chat_mode {
+                                            rgb(theme::BG_ELEVATED)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(if is_chat_mode {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_chat_mode {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_new_agent_orchestrator(false, cx);
+                                        }))
+                                        .child("Chat"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-mode-swarm")
+                                        .h(px(26.))
+                                        .px_3()
+                                        .rounded(px(6.))
+                                        .bg(if is_swarm_mode {
+                                            rgb(theme::BG_ELEVATED)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .font_weight(if is_swarm_mode {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_swarm_mode {
+                                            rgb(theme::ACCENT_BLUE)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_new_agent_orchestrator(true, cx);
+                                        }))
+                                        .child("Swarm"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-mode-terminal")
+                                        .h(px(26.))
+                                        .px_3()
+                                        .rounded(px(6.))
+                                        .bg(if mode == SessionMode::Terminal {
+                                            rgb(theme::BG_ELEVATED)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(if mode == SessionMode::Terminal {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if mode == SessionMode::Terminal {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_new_agent_mode(SessionMode::Terminal, cx);
+                                        }))
+                                        .child("Terminal"),
+                                ),
+                        ),
+                )
+                .child(if mode == SessionMode::Gui {
+                    render_composer_card(app, None, cx).into_any_element()
+                } else {
+                    render_new_terminal_launchers(app, cx).into_any_element()
+                }),
+        )
+}
+
+fn render_project_dropdown_menu(
+    app: &XqcodeApp,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let current = app.state.new_agent_project.as_deref();
+
+    div()
+        .id("project-dropdown-menu")
+        .absolute()
+        .top(px(36.))
+        .left(px(0.))
+        .w(px(260.))
+        .p_1p5()
+        .rounded(px(10.))
+        .bg(rgb(theme::BG_ELEVATED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .shadow_lg()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popovers(cx)))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .id("proj-pick-none")
+                .h(px(28.))
+                .px_2p5()
+                .rounded(px(6.))
+                .bg(if current.is_none() {
+                    rgb(theme::BG_SURFACE)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_new_agent_project(None, cx);
+                }))
+                .child("No project (~)")
+                .when(current.is_none(), |el| {
+                    el.child(div().text_color(rgb(theme::ACCENT_BLUE)).child("✓"))
+                }),
+        )
+        .children(app.state.projects.iter().enumerate().map(|(idx, p)| {
+            let is_sel = current == Some(p.path.as_str());
+            let path_val = p.path.clone();
+            div()
+                .id(("proj-pick-item", idx))
+                .h(px(28.))
+                .px_2p5()
+                .rounded(px(6.))
+                .bg(if is_sel {
+                    rgb(theme::BG_SURFACE)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_new_agent_project(Some(path_val.clone()), cx);
+                }))
+                .child(div().truncate().child(p.name.clone()))
+                .when(is_sel, |el| {
+                    el.child(div().text_color(rgb(theme::ACCENT_BLUE)).child("✓"))
+                })
+        }))
+        .child(context_menu_divider())
+        .child(
+            div()
+                .id("proj-pick-open-folder")
+                .h(px(28.))
+                .px_2p5()
+                .rounded(px(6.))
+                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.close_popovers();
+                    this.open_project_picker(cx);
+                }))
+                .child("+ Open folder…"),
+        )
+}
+
+fn render_new_terminal_launchers(
+    app: &XqcodeApp,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let installed_clis: Vec<AgentKind> = app
+        .state
+        .providers
+        .iter()
+        .filter(|p| p.installed)
+        .map(|p| p.agent)
+        .collect();
+
+    div()
+        .w_full()
+        .rounded(px(12.))
+        .bg(rgb(theme::BG_ELEVATED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .id("btn-launch-default-shell")
+                .px_3p5()
+                .py_3()
+                .rounded(px(8.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .hover(|s| s.bg(rgb(theme::BG_CANVAS)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.create_session(SessionMode::Terminal, AgentKind::Shell, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Login Shell (zsh)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Full 256-color / TrueColor interactive terminal with Nerd Font support"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(rgb(theme::BTN_PRIMARY_BG))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::BTN_PRIMARY_FG))
+                        .child("Launch ↵"),
+                ),
+        )
+        .when(!installed_clis.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("OR LAUNCH AN INTERACTIVE AGENT CLI IN TERMINAL"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(installed_clis.into_iter().map(|agent| {
+                                div()
+                                    .id(("launch-cli-term", agent as usize))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .bg(rgb(theme::BG_SURFACE))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CANVAS)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.create_session(SessionMode::Terminal, agent, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::provider_color(agent))),
+                                    )
+                                    .child(agent.display_name())
+                            })),
+                    ),
+            )
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Settings Page (General: Mega Mode | Terminal: Themes/Fonts/Cursor)
+// ---------------------------------------------------------------------------
+
+fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    let active_tab = app.state.settings_tab;
+
+    div()
+        .id("settings-page")
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            // Settings header bar
+            div()
+                .h(px(46.))
+                .pl(if app.state.sidebar_open {
+                    px(16.)
+                } else {
+                    px(82.)
+                })
+                .pr_4()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
-                        .justify_between()
                         .gap_3()
+                        .child(
+                            div()
+                                .id("btn-settings-back")
+                                .h(px(26.))
+                                .px_2()
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_SURFACE))
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_ELEVATED))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)))
+                                .child("← Back"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Settings"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("ESC to close"),
+                ),
+        )
+        .child(
+            // 2-column Settings body: left nav + right content
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(188.))
+                        .h_full()
+                        .p_3()
+                        .border_r_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .bg(rgb(theme::BG_CHROME))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(SettingsTab::all().iter().copied().map(|tab| {
+                            let is_active = tab == active_tab;
+                            div()
+                                .id(("settings-nav", tab as usize))
+                                .h(px(30.))
+                                .px_2p5()
+                                .rounded(px(6.))
+                                .bg(if is_active {
+                                    rgb(theme::BG_ELEVATED)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .when(!is_active, |el| {
+                                    el.hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    rgb(theme::TEXT_PRIMARY)
+                                } else {
+                                    rgb(theme::TEXT_SECONDARY)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_settings(tab, cx);
+                                }))
+                                .child(tab.label())
+                        })),
+                )
+                .child(
+                    div()
+                        .id("settings-content-scroll")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .overflow_y_scroll()
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(660.))
+                                .flex()
+                                .flex_col()
+                                .gap_5()
+                                .child(match active_tab {
+                                    SettingsTab::General => {
+                                        render_settings_general_tab(app, cx).into_any_element()
+                                    }
+                                    SettingsTab::Terminal => {
+                                        render_settings_terminal_tab(app, cx).into_any_element()
+                                    }
+                                }),
+                        ),
+                ),
+        )
+}
+
+fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    let mega = app.state.general_prefs.mega_mode;
+    let state = &app.state;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .child(
+            // Mega Mode card
+            div()
+                .p_4()
+                .rounded(px(10.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(if mega {
+                    rgb(theme::BORDER_FOCUS)
+                } else {
+                    rgb(theme::BORDER_HAIRLINE)
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .id("quick-open-folder")
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_project_picker(cx);
-                                        }))
-                                        .child("Open folder  ⌘O"),
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child("Mega Mode"),
                                 )
                                 .child(
                                     div()
-                                        .id("quick-new-term")
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.create_shell_terminal(cx);
-                                        }))
-                                        .child("New terminal  ⌘T"),
-                                )
-                                .child(
-                                    div()
-                                        .id("quick-changes")
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_changes_drawer(cx);
-                                        }))
-                                        .child("Changes  ⌘\\"),
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(rgb(theme::BG_ELEVATED))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if mega {
+                                            rgb(theme::ACCENT_BLUE)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .child(if mega { "Enabled" } else { "Off" }),
                                 ),
                         )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(relative(1.45))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child("Swarm and spawn agents as many as possible in parallel across isolated git worktrees to complete tasks at maximum velocity."),
+                        ),
+                )
+                .child(
+                    // Native macOS-style switch toggle
+                    div()
+                        .id("settings-toggle-mega")
+                        .w(px(40.))
+                        .h(px(22.))
+                        .p(px(2.))
+                        .rounded_full()
+                        .bg(if mega {
+                            rgb(theme::ACCENT_BLUE)
+                        } else {
+                            rgb(theme::BG_ELEVATED)
+                        })
+                        .border_1()
+                        .border_color(if mega {
+                            rgb(theme::ACCENT_BLUE)
+                        } else {
+                            rgb(theme::BORDER_SUBTLE)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .map(|el| if mega { el.justify_end() } else { el.justify_start() })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_mega_mode(cx)))
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded_full()
+                                .bg(rgb(theme::TEXT_PRIMARY)),
+                        ),
+                ),
+        )
+        .child(
+            // Installed CLI providers overview
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("INSTALLED CODING AGENTS"),
+                )
+                .child(
+                    div()
+                        .rounded(px(10.))
+                        .bg(rgb(theme::BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(state.providers.iter().map(|p| {
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(7.))
+                                                .h(px(7.))
+                                                .rounded_full()
+                                                .bg(rgb(if p.installed {
+                                                    theme::STATUS_DONE
+                                                } else {
+                                                    theme::STATUS_IDLE
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if p.installed {
+                                                    rgb(theme::TEXT_PRIMARY)
+                                                } else {
+                                                    rgb(theme::TEXT_MUTED)
+                                                })
+                                                .child(p.agent.display_name()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(
+                                            p.binary_path
+                                                .clone()
+                                                .unwrap_or_else(|| "not installed".to_string()),
+                                        ),
+                                )
+                        })),
+                ),
+        )
+        .child(
+            // Workspace Skills Hub
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!("WORKSPACE SKILLS ({})", state.skills.len())),
+                        )
+                        .child(
+                            div()
+                                .id("settings-sync-skills")
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_SURFACE))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.sync_hub(cx)))
+                                .child("Sync across providers"),
+                        ),
+                )
+                .when(state.skills.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_SURFACE))
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("No .agents/skills found in current workspace."),
+                    )
+                })
+                .children(state.skills.iter().map(|sk| {
+                    div()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(rgb(theme::BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(sk.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(truncate_chars(&sk.description, 160)),
+                        )
+                })),
+        )
+}
+
+fn render_terminal_live_preview(prefs: &theme::TerminalPreferences) -> impl IntoElement {
+    let term_theme = prefs.theme();
+    let bold_ansi = |idx: usize| -> u32 {
+        if prefs.bold_as_bright {
+            term_theme.ansi[idx + 8]
+        } else {
+            term_theme.ansi[idx]
+        }
+    };
+    let cursor_w = (prefs.font_size_px * 0.62).max(7.0);
+    let cursor_h = (prefs.font_size_px * 1.15).max(12.0);
+    let cursor_el = match prefs.cursor_style {
+        CursorStyle::Block => div()
+            .w(px(cursor_w))
+            .h(px(cursor_h))
+            .rounded(px(1.5))
+            .bg(rgb(term_theme.cursor))
+            .into_any_element(),
+        CursorStyle::Bar => div()
+            .w(px(2.0))
+            .h(px(cursor_h))
+            .rounded(px(1.0))
+            .bg(rgb(term_theme.cursor))
+            .into_any_element(),
+        CursorStyle::Underline => div()
+            .w(px(cursor_w))
+            .h(px(cursor_h))
+            .flex()
+            .items_end()
+            .child(div().w_full().h(px(2.0)).bg(rgb(term_theme.cursor)))
+            .into_any_element(),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("LIVE PREVIEW"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(format!(
+                            "{} · {} {:.0}px · {}",
+                            term_theme.name,
+                            prefs.font_family,
+                            prefs.font_size_px,
+                            prefs.cursor_style.label()
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("settings-terminal-preview")
+                .rounded(px(10.))
+                .bg(rgb(term_theme.bg))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(28.))
+                        .px_3()
+                        .bg(rgb(theme::BG_CHROME))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .children(installed_agents.into_iter().map(|agent| {
-                                    let is_selected = app.state.selected_provider == agent;
+                                .child(
                                     div()
-                                        .id(("welcome-agent", agent as usize))
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(5.))
-                                        .bg(if is_selected {
+                                        .w(px(8.))
+                                        .h(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(theme::STATUS_ERROR)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(8.))
+                                        .h(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(theme::STATUS_BLOCKED)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(8.))
+                                        .h(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(theme::STATUS_DONE)),
+                                )
+                                .child(
+                                    div()
+                                        .ml_2()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child("zsh — xqc"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(if prefs.bold_as_bright {
+                                    "Bold: Bright"
+                                } else {
+                                    "Bold: Standard"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .bg(rgb(term_theme.bg))
+                        .text_color(rgb(term_theme.fg))
+                        .font(theme::terminal_font(prefs))
+                        .text_size(px(prefs.font_size_px))
+                        .line_height(relative(prefs.line_height))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_ansi(4)))
+                                        .child("~/projects/xqc"),
+                                )
+                                .child("  ")
+                                .child(div().text_color(rgb(term_theme.ansi[5])).child("main"))
+                                .child("  ")
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_ansi(2)))
+                                        .child("❯"),
+                                )
+                                .child(" cargo test --release"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_ansi(2)))
+                                        .child("   Compiling"),
+                                )
+                                .child(" xqcode-desktop v0.1.0"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .child("test result: ")
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_ansi(2)))
+                                        .child("ok"),
+                                )
+                                .child(". 37 passed; ")
+                                .child(div().text_color(rgb(term_theme.ansi[3])).child("0 failed")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_ansi(4)))
+                                        .child("~/projects/xqc"),
+                                )
+                                .child("  ")
+                                .child(div().text_color(rgb(term_theme.ansi[5])).child("main"))
+                                .child("  ")
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bold_ansi(2)))
+                                        .child("❯ "),
+                                )
+                                .child(cursor_el),
+                        ),
+                ),
+        )
+}
+
+fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    let prefs = &app.state.terminal_prefs;
+    let active_theme_id = prefs.theme_id.as_str();
+    let active_font = prefs.font_family.as_str();
+    let font_size = prefs.font_size_px;
+    let line_height = prefs.line_height;
+    let cursor_style = prefs.cursor_style;
+    let bold_as_bright = prefs.bold_as_bright;
+    let line_heights: [f32; 3] = [1.15, 1.30, 1.45];
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .child(render_terminal_live_preview(prefs))
+        .child(
+            // Color Themes with real ANSI swatch dots
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("COLOR THEME"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(theme::all_terminal_themes().iter().enumerate().map(|(idx, t)| {
+                            let is_active = t.id == active_theme_id;
+                            let tid = t.id;
+                            div()
+                                .id(("settings-theme", idx))
+                                .w(px(212.))
+                                .p_2p5()
+                                .rounded(px(8.))
+                                .bg(rgb(t.bg))
+                                .border_1()
+                                .border_color(if is_active {
+                                    rgb(theme::BORDER_FOCUS)
+                                } else {
+                                    rgb(theme::BORDER_SUBTLE)
+                                })
+                                .when(!is_active, |el| {
+                                    el.hover(|s| s.border_color(rgb(theme::TEXT_MUTED)))
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_terminal_theme(tid, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.fg))
+                                                .child(t.name),
+                                        )
+                                        .when(is_active, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(theme::ACCENT_BLUE))
+                                                    .child("✓"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    // 6-color ANSI preview strip
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_1()
+                                        .children([1, 2, 3, 4, 5, 6].into_iter().map(|i| {
+                                            div()
+                                                .w(px(12.))
+                                                .h(px(6.))
+                                                .rounded(px(3.))
+                                                .bg(rgb(t.ansi[i]))
+                                        })),
+                                )
+                        })),
+                ),
+        )
+        .child(
+            // Font Family (Nerd Font + macOS mono presets)
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("FONT FAMILY (WITH NERD FONT FALLBACKS)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(theme::FONT_PRESETS.iter().enumerate().map(|(idx, &font)| {
+                            let is_active = font == active_font;
+                            div()
+                                .id(("settings-font", idx))
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .bg(if is_active {
+                                    rgb(theme::BG_ELEVATED)
+                                } else {
+                                    rgb(theme::BG_SURFACE)
+                                })
+                                .border_1()
+                                .border_color(if is_active {
+                                    rgb(theme::BORDER_FOCUS)
+                                } else {
+                                    rgb(theme::BORDER_HAIRLINE)
+                                })
+                                .text_xs()
+                                .text_color(if is_active {
+                                    rgb(theme::TEXT_PRIMARY)
+                                } else {
+                                    rgb(theme::TEXT_SECONDARY)
+                                })
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_ELEVATED))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_terminal_font(font, cx);
+                                }))
+                                .child(font)
+                        })),
+                ),
+        )
+        .child(
+            // Typography & Cursor Controls
+            div()
+                .p_4()
+                .rounded(px(10.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(format!("Font size ({font_size:.0} px)")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("settings-font-dec")
+                                        .w(px(28.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::BG_ELEVATED))
+                                        .hover(|s| s.bg(rgb(theme::BORDER_SUBTLE)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(-1.0, cx);
+                                        }))
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-font-inc")
+                                        .w(px(28.))
+                                        .h(px(26.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::BG_ELEVATED))
+                                        .hover(|s| s.bg(rgb(theme::BORDER_SUBTLE)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(1.0, cx);
+                                        }))
+                                        .child("+"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Line height"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .children(line_heights.into_iter().enumerate().map(|(idx, lh)| {
+                                    let is_active = (lh - line_height).abs() < 0.05;
+                                    div()
+                                        .id(("settings-lh", idx))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(if is_active {
                                             rgb(theme::BG_ELEVATED)
                                         } else {
                                             rgba(0x00000000)
                                         })
-                                        .text_size(px(11.))
-                                        .text_color(if is_selected {
+                                        .text_xs()
+                                        .text_color(if is_active {
                                             rgb(theme::TEXT_PRIMARY)
                                         } else {
                                             rgb(theme::TEXT_MUTED)
                                         })
-                                        .hover(|s| {
-                                            s.bg(rgb(theme::BG_SURFACE))
-                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .when(!is_active, |el| {
+                                            el.hover(|s| {
+                                                s.bg(rgb(theme::BG_ELEVATED))
+                                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                            })
                                         })
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_provider(agent, cx);
+                                            this.set_line_height(lh, cx);
                                         }))
-                                        .child(theme::provider_short(agent))
+                                        .child(format!("{lh:.2}"))
                                 })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Cursor style"),
+                        )
+                        .child(
+                            div().flex().flex_row().gap_1().children(
+                                CursorStyle::all().iter().copied().enumerate().map(
+                                    |(idx, style)| {
+                                        let is_active = style == cursor_style;
+                                        div()
+                                            .id(("settings-cursor", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(if is_active {
+                                                rgb(theme::BG_ELEVATED)
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_xs()
+                                            .text_color(if is_active {
+                                                rgb(theme::TEXT_PRIMARY)
+                                            } else {
+                                                rgb(theme::TEXT_MUTED)
+                                            })
+                                            .when(!is_active, |el| {
+                                                el.hover(|s| {
+                                                    s.bg(rgb(theme::BG_ELEVATED))
+                                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                                })
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_cursor_style(style, cx);
+                                            }))
+                                            .child(style.label())
+                                    },
+                                ),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-bold-bright")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_bold_as_bright(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Draw bold text in bright ANSI colors"),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(20.))
+                                .p(px(2.))
+                                .rounded_full()
+                                .bg(if bold_as_bright {
+                                    rgb(theme::ACCENT_BLUE)
+                                } else {
+                                    rgb(theme::BG_ELEVATED)
+                                })
+                                .border_1()
+                                .border_color(if bold_as_bright {
+                                    rgb(theme::ACCENT_BLUE)
+                                } else {
+                                    rgb(theme::BORDER_SUBTLE)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .map(|el| {
+                                    if bold_as_bright {
+                                        el.justify_end()
+                                    } else {
+                                        el.justify_start()
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .rounded_full()
+                                        .bg(rgb(theme::TEXT_PRIMARY)),
+                                ),
                         ),
                 ),
         )
@@ -1721,7 +3651,7 @@ fn render_assistant_markdown(
 }
 
 // ---------------------------------------------------------------------------
-// Minimalist Floating Composer (Codex / Claude Code style)
+// Minimalist Floating Composer with Real Model & Effort Popover Menu
 // ---------------------------------------------------------------------------
 
 fn render_composer_card(
@@ -1737,6 +3667,20 @@ fn render_composer_card(
         .unwrap_or_else(|| app.preferred_gui_agent());
     let installed = app.is_provider_installed(active_agent);
 
+    let model_label = if let Some(sess) = session {
+        sess.model
+            .clone()
+            .unwrap_or_else(|| theme::provider_short(sess.agent).to_string())
+    } else if let Some(opt) = app.state.selected_model_option() {
+        if opt.supports_effort {
+            format!("{} · {}", opt.label, app.state.selected_effort.label())
+        } else {
+            opt.label.clone()
+        }
+    } else {
+        theme::provider_short(active_agent).to_string()
+    };
+
     let telemetry_note = session.and_then(|s| {
         let total = s.telemetry.input_tokens + s.telemetry.output_tokens;
         if total == 0 && s.telemetry.estimated_cost_usd <= 0.0 {
@@ -1750,7 +3694,6 @@ fn render_composer_card(
         }
     });
 
-    // Split text at valid UTF-8 cursor offset for visible caret rendering
     let (before, after) = if text.is_char_boundary(cursor) {
         (&text[..cursor], &text[cursor..])
     } else {
@@ -1758,94 +3701,111 @@ fn render_composer_card(
     };
 
     div()
-        .id("composer-card")
+        .id("composer-wrapper")
         .w_full()
-        .rounded(px(12.))
-        .bg(rgb(theme::BG_ELEVATED))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .px_3p5()
-        .pt_3()
-        .pb_2p5()
-        .flex()
-        .flex_col()
-        .gap_2p5()
+        .relative()
         .child(
-            // Input field with real visible cursor caret
             div()
-                .id("composer-input")
-                .min_h(px(42.))
-                .max_h(px(160.))
-                .overflow_y_scroll()
-                .text_size(px(13.5))
-                .line_height(relative(1.45))
-                .child(if text.is_empty() {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(16.))
-                                .bg(rgb(theme::ACCENT_BLUE))
-                                .mr(px(1.)),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Ask anything, or press ⌘T for a terminal…"),
-                        )
-                        .into_any_element()
-                } else if app.state.composer_selected_all {
-                    div()
-                        .px_1()
-                        .rounded(px(3.))
-                        .bg(rgba(0x4c8bf540))
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(text.clone())
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .when(!before.is_empty(), |el| el.child(before.to_string()))
-                        .child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(16.))
-                                .bg(rgb(theme::ACCENT_BLUE)),
-                        )
-                        .when(!after.is_empty(), |el| el.child(after.to_string()))
-                        .into_any_element()
-                }),
-        )
-        .child(
-            // Quiet bottom control bar
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .id("composer-card")
+                .w_full()
+                .rounded(px(12.))
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .px_4()
+                .pt_3p5()
+                .pb_2p5()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .flex_col()
+                .gap_2p5()
                 .child(
+                    // Input field with visible cursor caret
                     div()
+                        .id("composer-input")
+                        .min_h(px(46.))
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .text_size(px(13.5))
+                        .line_height(relative(1.45))
+                        .child(if text.is_empty() {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(1.5))
+                                        .h(px(16.))
+                                        .bg(rgb(theme::ACCENT_BLUE))
+                                        .mr(px(1.)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(match session.map(|s| s.role) {
+                                            Some(SessionRole::Orchestrator) => {
+                                                "Direct the orchestrator, delegate tasks, or say \"emergency meeting\"…"
+                                            }
+                                            Some(SessionRole::Meeting) => {
+                                                "Ask status, blockers, or reassign tasks across the swarm…"
+                                            }
+                                            _ if session.is_none()
+                                                && app.state.launch_as_orchestrator =>
+                                            {
+                                                "Describe a mission for the root orchestrator and its parallel child swarm…"
+                                            }
+                                            _ => "Describe a task or ask a question…",
+                                        }),
+                                )
+                                .into_any_element()
+                        } else if app.state.composer_selected_all {
+                            div()
+                                .px_1()
+                                .rounded(px(3.))
+                                .bg(rgba(0x4c8bf540))
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(text.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .when(!before.is_empty(), |el| el.child(before.to_string()))
+                                .child(
+                                    div()
+                                        .w(px(1.5))
+                                        .h(px(16.))
+                                        .bg(rgb(theme::ACCENT_BLUE)),
+                                )
+                                .when(!after.is_empty(), |el| el.child(after.to_string()))
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    // Quiet bottom control bar: Model & Effort popover button + Send
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
                         .flex()
                         .flex_row()
                         .items_center()
+                        .justify_between()
                         .gap_2()
                         .child(
                             div()
-                                .id("btn-composer-provider")
+                                .id("btn-composer-model")
+                                .h(px(28.))
                                 .px_2()
-                                .py_1()
                                 .rounded(px(6.))
+                                .bg(if app.state.model_menu_open {
+                                    rgb(theme::BG_SURFACE)
+                                } else {
+                                    rgba(0x00000000)
+                                })
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -1858,7 +3818,7 @@ fn render_composer_card(
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cycle_provider(cx);
+                                    this.toggle_model_menu(cx);
                                 }))
                                 .child(
                                     div()
@@ -1871,63 +3831,279 @@ fn render_composer_card(
                                             theme::STATUS_IDLE
                                         })),
                                 )
-                                .child(if installed {
-                                    format!("{} ▾", theme::provider_short(active_agent))
-                                } else {
-                                    format!(
-                                        "{} (not installed) ▾",
-                                        theme::provider_short(active_agent)
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(model_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("▾"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2p5()
+                                .when_some(telemetry_note, |el, note| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(note),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("btn-composer-send")
+                                        .w(px(28.))
+                                        .h(px(28.))
+                                        .rounded_full()
+                                        .bg(if has_text {
+                                            rgb(theme::BTN_PRIMARY_BG)
+                                        } else {
+                                            rgb(theme::BG_SURFACE)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if has_text {
+                                            rgb(theme::BTN_PRIMARY_FG)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_composer(cx);
+                                        }))
+                                        .child("↑"),
+                                ),
+                        ),
+                ),
+        )
+        .when(app.state.model_menu_open, |el| {
+            el.child(deferred(render_model_effort_popover(app, cx)).with_priority(1))
+        })
+}
+
+fn render_model_effort_popover(
+    app: &XqcodeApp,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let state = &app.state;
+    let active_provider = state.selected_provider;
+    let active_model_id = state.selected_model_id.as_str();
+    let active_effort = state.selected_effort;
+
+    let provider_order = [
+        AgentKind::Agy,
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::OpenCode,
+    ];
+
+    div()
+        .id("model-effort-popover")
+        .absolute()
+        .bottom(px(46.))
+        .left(px(12.))
+        .w(px(360.))
+        .rounded(px(10.))
+        .bg(rgb(theme::BG_ELEVATED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .shadow_lg()
+        .occlude()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popovers(cx)))
+        .flex()
+        .flex_col()
+        .child(
+            // Model list grouped by provider
+            div()
+                .id("model-popover-list")
+                .max_h(px(310.))
+                .overflow_y_scroll()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(provider_order.into_iter().enumerate().map(|(p_idx, provider)| {
+                    let installed = app.is_provider_installed(provider);
+                    let models = state.models_for_provider(provider);
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(rgb(if installed {
+                                                    theme::provider_color(provider)
+                                                } else {
+                                                    theme::STATUS_IDLE
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child(provider.display_name()),
+                                        ),
+                                )
+                                .when(!installed, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("not installed"),
                                     )
                                 }),
-                        ),
+                        )
+                        .children(models.into_iter().enumerate().map(|(m_idx, m)| {
+                            let is_sel =
+                                provider == active_provider && m.id == active_model_id;
+                            let mid = m.id.clone();
+                            div()
+                                .id(("model-opt", p_idx * 100 + m_idx))
+                                .h(px(28.))
+                                .px_2p5()
+                                .rounded(px(6.))
+                                .bg(if is_sel {
+                                    rgb(theme::BG_SURFACE)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(if installed {
+                                    rgb(theme::TEXT_PRIMARY)
+                                } else {
+                                    rgb(theme::TEXT_MUTED)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_model(provider, mid.clone(), cx);
+                                }))
+                                .child(m.label.clone())
+                                .when(is_sel, |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(rgb(theme::ACCENT_BLUE))
+                                            .child("✓"),
+                                    )
+                                })
+                        }))
+                })),
+        )
+        .child(
+            // Effort level selector bar
+            div()
+                .p_2p5()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .bg(rgb(theme::BG_CHROME))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("REASONING EFFORT"),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .items_center()
-                        .gap_2p5()
-                        .when_some(telemetry_note, |el, note| {
-                            el.child(
+                        .gap_1()
+                        .children(EffortLevel::all().iter().copied().enumerate().map(
+                            |(idx, level)| {
+                                let is_sel = level == active_effort;
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(note),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("btn-composer-send")
-                                .w(px(28.))
-                                .h(px(28.))
-                                .rounded_full()
-                                .bg(if has_text {
-                                    rgb(theme::BTN_PRIMARY_BG)
-                                } else {
-                                    rgb(theme::BG_SURFACE)
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if has_text {
-                                    rgb(theme::BTN_PRIMARY_FG)
-                                } else {
-                                    rgb(theme::TEXT_MUTED)
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.submit_composer(cx);
-                                }))
-                                .child("↑"),
-                        ),
+                                    .id(("effort-opt", idx))
+                                    .flex_1()
+                                    .h(px(26.))
+                                    .rounded(px(6.))
+                                    .bg(if is_sel {
+                                        rgb(theme::BG_ELEVATED)
+                                    } else {
+                                        rgb(theme::BG_SURFACE)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_sel {
+                                        rgb(theme::BORDER_FOCUS)
+                                    } else {
+                                        rgb(theme::BORDER_HAIRLINE)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_sel {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_sel {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    } else {
+                                        rgb(theme::TEXT_SECONDARY)
+                                    })
+                                    .when(!is_sel, |el| {
+                                        el.hover(|s| {
+                                            s.bg(rgb(theme::BG_ELEVATED))
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                        })
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_effort(level, cx);
+                                    }))
+                                    .child(match level {
+                                        EffortLevel::XHigh => "XHigh",
+                                        other => other.label(),
+                                    })
+                            },
+                        )),
                 ),
         )
 }
 
 // ---------------------------------------------------------------------------
-// Native Real ANSI Terminal Pane (Herdr-inspired 32px pane chrome + truecolor)
+// Native Full-Color ANSI / TrueColor / NerdFont Terminal Pane
 // ---------------------------------------------------------------------------
 
 fn render_terminal_pane(
@@ -1965,7 +4141,7 @@ fn render_terminal_pane(
         .overflow_hidden()
         .relative()
         .child(
-            // 32px Herdr-style slim terminal header
+            // 32px Herdr/iTerm-style slim terminal header
             div()
                 .h(px(32.))
                 .px_3p5()
@@ -1987,9 +4163,14 @@ fn render_terminal_pane(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(rgb(theme::BG_SURFACE))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(format!(">_ {}", session.agent.as_str())),
+                                .child(session.agent.as_str()),
                         )
                         .when_some(osc_title, |el, title| {
                             el.child(
@@ -2145,9 +4326,9 @@ fn render_right_drawer(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Int
         .flex_col()
         .overflow_hidden()
         .child(
-            // 44px tab bar
+            // 46px tab bar
             div()
-                .h(px(44.))
+                .h(px(46.))
                 .px_3()
                 .border_b_1()
                 .border_color(rgb(theme::BORDER_HAIRLINE))
@@ -2186,9 +4367,11 @@ fn render_right_drawer(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Int
                                 } else {
                                     rgb(theme::TEXT_MUTED)
                                 })
-                                .hover(|s| {
-                                    s.bg(rgb(theme::BG_SURFACE))
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                .when(!is_active, |el| {
+                                    el.hover(|s| {
+                                        s.bg(rgb(theme::BG_SURFACE))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                    })
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2208,7 +4391,7 @@ fn render_right_drawer(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Int
                                 .id("btn-drawer-refresh")
                                 .w(px(24.))
                                 .h(px(24.))
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2229,7 +4412,7 @@ fn render_right_drawer(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Int
                                 .id("btn-drawer-close")
                                 .w(px(24.))
                                 .h(px(24.))
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2290,7 +4473,6 @@ fn render_changes_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
         .flex_col()
         .overflow_hidden()
         .child(
-            // Summary header
             div()
                 .px_3()
                 .py_2()
@@ -2374,7 +4556,6 @@ fn render_changes_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                 .flex_col()
                 .overflow_hidden()
                 .child(
-                    // Changed files list
                     div()
                         .id("git-files-list")
                         .max_h(px(210.))
@@ -2425,13 +4606,15 @@ fn render_git_file_row(
         .id(("git-file", idx))
         .h(px(26.))
         .px_2()
-        .rounded(px(5.))
+        .rounded(px(6.))
         .bg(if is_selected {
             rgb(theme::BG_ELEVATED)
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+        .when(!is_selected, |el| {
+            el.hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -2487,11 +4670,7 @@ fn render_git_file_row(
                 .gap_1()
                 .text_size(px(10.5))
                 .when(file.staged, |el| {
-                    el.child(
-                        div()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("staged"),
-                    )
+                    el.child(div().text_color(rgb(theme::TEXT_MUTED)).child("staged"))
                 })
                 .when(file.additions > 0, |el| {
                     el.child(
@@ -2547,7 +4726,10 @@ fn render_unified_diff_viewer(app: &XqcodeApp) -> impl IntoElement {
                     .flex()
                     .flex_col()
                     .children(res.diff.lines().take(600).map(|line| {
-                        let (bg, fg, bold) = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff --git") {
+                        let (bg, fg, bold) = if line.starts_with("+++")
+                            || line.starts_with("---")
+                            || line.starts_with("diff --git")
+                        {
                             (None, theme::TEXT_SECONDARY, true)
                         } else if line.starts_with("@@") {
                             (Some(theme::DIFF_HUNK_BG), theme::DIFF_HUNK_TEXT, false)
@@ -2601,10 +4783,6 @@ fn render_unified_diff_viewer(app: &XqcodeApp) -> impl IntoElement {
         })
 }
 
-// ---------------------------------------------------------------------------
-// Swarm Tab (Real Git-Worktree Swarms Only)
-// ---------------------------------------------------------------------------
-
 fn render_swarm_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
     let installed: Vec<&str> = app
         .state
@@ -2635,10 +4813,26 @@ fn render_swarm_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEl
                 .gap_2()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child("Parallel worktree swarm"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Parallel worktree swarm"),
+                        )
+                        .when(app.state.general_prefs.mega_mode, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT_BLUE))
+                                    .child("Mega Mode ON"),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -2649,7 +4843,7 @@ fn render_swarm_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEl
                                 .to_string()
                         } else {
                             format!(
-                                "Runs isolated git worktrees using installed CLIs ({}). Type a mission in the composer first.",
+                                "Runs isolated git worktrees using installed CLIs ({}).",
                                 installed.join(", ")
                             )
                         }),
@@ -2719,7 +4913,7 @@ fn render_swarm_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEl
                                 .id(("btn-rollback", idx))
                                 .px_2()
                                 .py_0p5()
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .bg(rgb(theme::BG_ELEVATED))
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::DIFF_DEL_TEXT))
@@ -2779,10 +4973,6 @@ fn render_swarm_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEl
         }))
 }
 
-// ---------------------------------------------------------------------------
-// Info Tab (Real Installed Providers, Skills, and Non-Zero Telemetry)
-// ---------------------------------------------------------------------------
-
 fn render_info_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
     let state = &app.state;
 
@@ -2796,7 +4986,6 @@ fn render_info_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEle
         .flex_col()
         .gap_4()
         .child(
-            // Real Providers section
             div()
                 .flex()
                 .flex_col()
@@ -2808,14 +4997,6 @@ fn render_info_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEle
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child("PROVIDERS"),
                 )
-                .when(state.providers.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Probing local CLI binaries…"),
-                    )
-                })
                 .children(state.providers.iter().map(|p| {
                     div()
                         .px_2p5()
@@ -2884,372 +5065,27 @@ fn render_info_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEle
                 })),
         )
         .child(
-            // Real Workspace Skills section
             div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!("WORKSPACE SKILLS ({})", state.skills.len())),
-                        )
-                        .child(
-                            div()
-                                .id("btn-info-sync-skills")
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(5.))
-                                .bg(rgb(theme::BG_SURFACE))
-                                .text_size(px(11.))
-                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                .hover(|s| {
-                                    s.bg(rgb(theme::BG_ELEVATED))
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.sync_hub(cx)))
-                                .child("Sync"),
-                        ),
-                )
-                .when(state.skills.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("No .agents/skills found in this workspace."),
-                    )
-                })
-                .children(state.skills.iter().map(|sk| {
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .bg(rgb(theme::BG_SURFACE))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(sk.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child(truncate_chars(&sk.description, 120)),
-                        )
-                })),
-        )
-        .when_some(state.selected_session(), |el, sess| {
-            let tel = &sess.telemetry;
-            let total_tok = tel.input_tokens + tel.output_tokens;
-            if total_tok == 0 && tel.estimated_cost_usd <= 0.0 {
-                return el;
-            }
-            el.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("SESSION USAGE"),
-                    )
-                    .child(
-                        div()
-                            .p_2p5()
-                            .rounded(px(6.))
-                            .bg(rgb(theme::BG_SURFACE))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("Input / Output"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(format!(
-                                                "{} / {}",
-                                                format_compact_tokens(tel.input_tokens),
-                                                format_compact_tokens(tel.output_tokens)
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("Estimated cost"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(format!("${:.4}", tel.estimated_cost_usd)),
-                                    ),
-                            ),
-                    ),
-            )
-        })
-        .child(render_terminal_appearance_section(app, cx))
-}
-
-fn render_terminal_appearance_section(
-    app: &XqcodeApp,
-    cx: &mut Context<XqcodeApp>,
-) -> impl IntoElement {
-    let prefs = &app.state.terminal_prefs;
-    let active_theme_id = prefs.theme_id.as_str();
-    let active_font = prefs.font_family.as_str();
-    let font_size = prefs.font_size_px;
-    let cursor_style = prefs.cursor_style;
-    let bold_as_bright = prefs.bold_as_bright;
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child("TERMINAL APPEARANCE"),
-        )
-        .child(
-            // 9 Terminal Themes
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap_1()
-                .children(theme::all_terminal_themes().iter().enumerate().map(|(idx, t)| {
-                    let is_active = t.id == active_theme_id;
-                    let tid = t.id;
-                    div()
-                        .id(("pref-theme", idx))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(5.))
-                        .bg(if is_active {
-                            rgb(theme::BG_ELEVATED)
-                        } else {
-                            rgb(theme::BG_SURFACE)
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            rgb(theme::BORDER_FOCUS)
-                        } else {
-                            rgb(theme::BORDER_HAIRLINE)
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .text_size(px(11.))
-                        .text_color(if is_active {
-                            rgb(theme::TEXT_PRIMARY)
-                        } else {
-                            rgb(theme::TEXT_SECONDARY)
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_terminal_theme(tid, cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(8.))
-                                .h(px(8.))
-                                .rounded_full()
-                                .bg(rgb(t.bg))
-                                .border_1()
-                                .border_color(rgb(t.ansi[4])),
-                        )
-                        .child(t.name)
-                })),
-        )
-        .child(
-            // Nerd Font presets
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap_1()
-                .children(theme::FONT_PRESETS.iter().enumerate().map(|(idx, &font)| {
-                    let is_active = font == active_font;
-                    div()
-                        .id(("pref-font", idx))
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(5.))
-                        .bg(if is_active {
-                            rgb(theme::BG_ELEVATED)
-                        } else {
-                            rgb(theme::BG_SURFACE)
-                        })
-                        .text_size(px(10.5))
-                        .text_color(if is_active {
-                            rgb(theme::TEXT_PRIMARY)
-                        } else {
-                            rgb(theme::TEXT_MUTED)
-                        })
-                        .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_terminal_font(font, cx);
-                        }))
-                        .child(font)
-                })),
-        )
-        .child(
-            // Font size + Cursor style + Bold as bright
-            div()
-                .p_2()
-                .rounded(px(6.))
+                .id("btn-info-open-settings")
+                .h(px(30.))
+                .px_3()
+                .rounded(px(8.))
                 .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
                 .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!("Font size ({font_size:.0}px)")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id("pref-font-dec")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(rgb(theme::BG_ELEVATED))
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_font_size(-1.0, cx);
-                                        }))
-                                        .child("−"),
-                                )
-                                .child(
-                                    div()
-                                        .id("pref-font-inc")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(rgb(theme::BG_ELEVATED))
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_font_size(1.0, cx);
-                                        }))
-                                        .child("+"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child("Cursor"))
-                        .child(
-                            div().flex().flex_row().gap_1().children(
-                                CursorStyle::all().iter().copied().enumerate().map(
-                                    |(idx, style)| {
-                                        let is_active = style == cursor_style;
-                                        div()
-                                            .id(("pref-cursor", idx))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded(px(4.))
-                                            .bg(if is_active {
-                                                rgb(theme::BG_ELEVATED)
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_size(px(11.))
-                                            .text_color(if is_active {
-                                                rgb(theme::TEXT_PRIMARY)
-                                            } else {
-                                                rgb(theme::TEXT_MUTED)
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_cursor_style(style, cx);
-                                            }))
-                                            .child(style.label())
-                                    },
-                                ),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("pref-bold-bright")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_bold_as_bright(cx);
-                        }))
-                        .child(
-                            div()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Bold as bright"),
-                        )
-                        .child(
-                            div()
-                                .text_color(if bold_as_bright {
-                                    rgb(theme::STATUS_DONE)
-                                } else {
-                                    rgb(theme::TEXT_MUTED)
-                                })
-                                .child(if bold_as_bright { "On" } else { "Off" }),
-                        ),
-                ),
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings(SettingsTab::Terminal, cx);
+                }))
+                .child("Open Terminal & Mega Mode Settings")
+                .child(div().text_color(rgb(theme::TEXT_MUTED)).child("⌘,")),
         )
 }
 
@@ -3283,9 +5119,12 @@ fn render_command_palette(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl 
                 .bg(rgb(theme::BG_ELEVATED))
                 .border_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
+                .shadow_lg()
+                .occlude()
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -3334,7 +5173,7 @@ fn render_command_palette(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl 
                                 .id(("cmd-row", idx))
                                 .px_3()
                                 .py_2()
-                                .rounded(px(7.))
+                                .rounded(px(6.))
                                 .bg(if is_sel {
                                     rgb(theme::BG_SURFACE)
                                 } else {

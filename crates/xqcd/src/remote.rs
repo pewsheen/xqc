@@ -17,15 +17,53 @@ fn tailscale_cache() -> &'static Mutex<Option<TailscaleCacheEntry>> {
     TAILSCALE_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Build SSH command arguments to proxy `xqcd` NDJSON RPC over stdio (`ssh -T <target> xqcd serve-stdio`).
-pub fn build_ssh_stdio_args(target: &str) -> Vec<String> {
-    vec![
+/// Validate an SSH destination (`user@host`, `host`, IPv4, or bracketed/plain IPv6)
+/// to prevent OpenSSH option injection (e.g. `-oProxyCommand=...` or `user@-evil`).
+pub fn validate_ssh_target(target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err("SSH target cannot be empty".to_string());
+    }
+    if target.starts_with('-') {
+        return Err("SSH target cannot start with '-'".to_string());
+    }
+    for ch in target.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            return Err("SSH target cannot contain whitespace or control characters".to_string());
+        }
+        if !(ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '_' | '@' | ':' | '[' | ']' | '-'))
+        {
+            return Err(format!("SSH target contains disallowed character `{ch}`"));
+        }
+    }
+    if let Some((user, host)) = target.split_once('@') {
+        if user.is_empty() {
+            return Err("SSH target username before '@' cannot be empty".to_string());
+        }
+        if host.is_empty() {
+            return Err("SSH target host after '@' cannot be empty".to_string());
+        }
+        if host.contains('@') {
+            return Err("SSH target cannot contain multiple '@' characters".to_string());
+        }
+        if host.starts_with('-') {
+            return Err("SSH target host after '@' cannot start with '-'".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Build SSH command arguments to proxy `xqcd` NDJSON RPC over stdio (`ssh -T -- <target> xqcd serve-stdio`).
+pub fn build_ssh_stdio_args(target: &str) -> Result<Vec<String>, String> {
+    validate_ssh_target(target)?;
+    Ok(vec![
         "ssh".to_string(),
         "-T".to_string(),
+        "--".to_string(),
         target.to_string(),
         "xqcd".to_string(),
         "serve-stdio".to_string(),
-    ]
+    ])
 }
 
 /// Discover online/offline Tailscale peers via `tailscale status --json` if `tailscale` is on PATH.
@@ -146,6 +184,10 @@ pub fn parse_tailscale_status_json(raw: &str) -> Vec<RemoteHostConfig> {
             .unwrap_or_else(|| "tailscale-peer".to_string());
 
         let target = dns_name.or(first_ip).unwrap_or_else(|| name.clone());
+        if validate_ssh_target(&target).is_err() {
+            tracing::warn!(target = %target, "skipping Tailscale peer with invalid SSH target");
+            continue;
+        }
 
         let online = peer
             .get("Online")
@@ -171,9 +213,78 @@ mod tests {
     #[test]
     fn ssh_stdio_args_match_expected_format() {
         assert_eq!(
-            build_ssh_stdio_args("dev@gpu-box"),
-            vec!["ssh", "-T", "dev@gpu-box", "xqcd", "serve-stdio"]
+            build_ssh_stdio_args("dev@gpu-box").unwrap(),
+            vec!["ssh", "-T", "--", "dev@gpu-box", "xqcd", "serve-stdio"]
         );
+    }
+
+    #[test]
+    fn ssh_target_validation_rejects_option_injection_and_malformed_targets() {
+        for valid in [
+            "dev@gpu-box",
+            "alpha-gpu.tailnet.ts.net",
+            "100.64.0.10",
+            "user_1@[fd7a:115c:a1e0::1]",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert!(
+                validate_ssh_target(valid).is_ok(),
+                "expected valid SSH target `{valid}`"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-oProxyCommand=id",
+            "-Jjump",
+            "user@-evil",
+            "@host",
+            "user@",
+            "a@b@c",
+            "host name",
+            "host\n-oProxyCommand=id",
+            "host;id",
+            "host`id`",
+            "host$(id)",
+        ] {
+            assert!(
+                validate_ssh_target(invalid).is_err(),
+                "expected invalid SSH target `{invalid}` to be rejected"
+            );
+            assert!(
+                build_ssh_stdio_args(invalid).is_err(),
+                "expected build_ssh_stdio_args to reject `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_tailscale_status_json_skips_invalid_ssh_targets() {
+        let json = r#"{
+            "Peer": {
+                "nodekey:evil1": {
+                    "HostName": "evil-flag",
+                    "DNSName": "-oProxyCommand=id.",
+                    "TailscaleIPs": ["100.64.0.99"],
+                    "Online": true
+                },
+                "nodekey:evil2": {
+                    "HostName": "evil-space",
+                    "DNSName": "bad host;id",
+                    "Online": true
+                },
+                "nodekey:good": {
+                    "HostName": "good-node",
+                    "DNSName": "good-node.tailnet.ts.net.",
+                    "TailscaleIPs": ["100.64.0.10"],
+                    "Online": true
+                }
+            }
+        }"#;
+        let peers = parse_tailscale_status_json(json);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, "good-node");
+        assert_eq!(peers[0].target, "good-node.tailnet.ts.net");
     }
 
     #[test]

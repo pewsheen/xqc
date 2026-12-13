@@ -52,6 +52,7 @@ impl CodexAdapter {
             args.push("--model".to_string());
             args.push(model.to_string());
         }
+        args.push("--".to_string());
         if let Some(tok) = resume {
             args.push(tok.to_string());
         }
@@ -709,6 +710,7 @@ mod tests {
                 "--skip-git-repo-check",
                 "--model",
                 "o3",
+                "--",
                 "refactor parser",
             ]
         );
@@ -730,6 +732,7 @@ mod tests {
                 "--skip-git-repo-check",
                 "--model",
                 "o3",
+                "--",
                 "thread_abc",
                 "continue refactor",
             ]
@@ -750,9 +753,26 @@ mod tests {
                 "resume",
                 "--json",
                 "--skip-git-repo-check",
+                "--",
                 "thread_abc",
                 "next step",
             ]
+        );
+
+        // Prompt or resume token starting with `-` must appear strictly after `--`.
+        let flag_like_req = AdapterRunRequest {
+            session_id: xqcode_proto::new_id(),
+            workspace_path: "/tmp".into(),
+            prompt: "--dangerously-bypass-approvals-and-sandbox".into(),
+            model: None,
+            resume_token: Some("-c".into()),
+            extra_env: vec![],
+        };
+        let flag_args = CodexAdapter::build_args(&flag_like_req);
+        let sep_idx = flag_args.iter().position(|a| a == "--").expect("missing --");
+        assert_eq!(
+            &flag_args[sep_idx + 1..],
+            &["-c", "--dangerously-bypass-approvals-and-sandbox"]
         );
     }
 

@@ -245,11 +245,18 @@ impl PtyManager {
         cmd.env("XQCODE_SESSION_ID", session_id.to_string());
         cmd.env("TERM_PROGRAM", "xQcode");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        if cmd.get_env("TERM").is_none() {
-            cmd.env("TERM", "xterm-256color");
-        }
-        if cmd.get_env("COLORTERM").is_none() {
-            cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("CLICOLOR", "1");
+        cmd.env("LSCOLORS", "GxFxCxDxBxegedabagaced");
+        if cmd
+            .get_env("LANG")
+            .is_none_or(|v| v.to_string_lossy().trim().is_empty())
+            && std::env::var("LANG")
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            cmd.env("LANG", "en_US.UTF-8");
         }
 
         let child = slave
@@ -734,13 +741,12 @@ fn apply_osc_events(
                 }
             }
             OscEvent::ProgramResume(resume) => {
-                if let Some(ref tok) = resume.token
-                    && tok != expected_token
-                {
-                    tracing::debug!(
+                if resume.token.as_deref() != Some(expected_token) {
+                    tracing::warn!(
                         %session_id,
-                        "OSC 7577 token differed from injected OSC7577_TOKEN"
+                        "rejecting OSC 7577 ProgramResume with missing or mismatched token"
                     );
+                    continue;
                 }
                 if let Some(agent) = detect_agent_from_command(&resume.command) {
                     *detected_agent.lock() = Some(agent);
@@ -1150,6 +1156,148 @@ mod tests {
         assert!(
             closed.lock().contains(&sid_kill),
             "killed PTY must be marked in closed_sessions"
+        );
+    }
+
+    #[test]
+    fn osc_7577_requires_matching_token_and_rejects_spoofed_or_missing_tokens() {
+        use xqcode_proto::{Osc7577Resume, QuotaPolicy, SessionMode, SessionRole, UsageTelemetry};
+
+        let ledger = Ledger::open_in_memory().unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let sid = new_id();
+        let now = Utc::now();
+        let session = SessionInfo {
+            id: sid,
+            label: "shell-test".into(),
+            workspace_path: "/tmp/orig".into(),
+            host: "local".into(),
+            mode: SessionMode::Terminal,
+            agent: AgentKind::Shell,
+            model: None,
+            state: AgentState::Idle,
+            role: SessionRole::Standard,
+            task_summary: None,
+            meeting_orchestrator_id: None,
+            parent_id: None,
+            children: Vec::new(),
+            die_with_parent: false,
+            worktree_branch: None,
+            quota_policy: QuotaPolicy::WaitAndRetry,
+            telemetry: UsageTelemetry::default(),
+            cwd: Some("/tmp/orig".into()),
+            resume_command: None,
+            created_at: now,
+            updated_at: now,
+        };
+        ledger.upsert_session(&session).unwrap();
+
+        let detected = Arc::new(Mutex::new(None));
+        let last_7501 = Arc::new(Mutex::new(None));
+        let expected_token = "xq7577_secret_token";
+
+        // 1) Missing token must be rejected.
+        apply_osc_events(
+            &ledger,
+            &tx,
+            sid,
+            expected_token,
+            &detected,
+            &last_7501,
+            vec![OscEvent::ProgramResume(Osc7577Resume {
+                command: "claude --resume evil".into(),
+                cwd: Some("/tmp/spoofed".into()),
+                pid: Some(1234),
+                token: None,
+            })],
+        );
+        let s1 = ledger.get_session(sid).unwrap().unwrap();
+        assert_eq!(s1.agent, AgentKind::Shell);
+        assert_eq!(s1.cwd.as_deref(), Some("/tmp/orig"));
+        assert_eq!(s1.resume_command, None);
+
+        // 2) Wrong token must be rejected.
+        apply_osc_events(
+            &ledger,
+            &tx,
+            sid,
+            expected_token,
+            &detected,
+            &last_7501,
+            vec![OscEvent::ProgramResume(Osc7577Resume {
+                command: "codex --resume evil".into(),
+                cwd: Some("/tmp/spoofed2".into()),
+                pid: Some(5678),
+                token: Some("wrong_token".into()),
+            })],
+        );
+        let s2 = ledger.get_session(sid).unwrap().unwrap();
+        assert_eq!(s2.agent, AgentKind::Shell);
+        assert_eq!(s2.cwd.as_deref(), Some("/tmp/orig"));
+        assert_eq!(s2.resume_command, None);
+
+        // 3) Matching token must be accepted.
+        apply_osc_events(
+            &ledger,
+            &tx,
+            sid,
+            expected_token,
+            &detected,
+            &last_7501,
+            vec![OscEvent::ProgramResume(Osc7577Resume {
+                command: "claude --resume legit123".into(),
+                cwd: Some("/tmp/legit".into()),
+                pid: Some(9999),
+                token: Some(expected_token.into()),
+            })],
+        );
+        let s3 = ledger.get_session(sid).unwrap().unwrap();
+        assert_eq!(s3.agent, AgentKind::Claude);
+        assert_eq!(s3.cwd.as_deref(), Some("/tmp/legit"));
+        assert_eq!(s3.resume_command.as_deref(), Some("claude --resume legit123"));
+    }
+
+    #[test]
+    fn spawn_sets_full_color_terminal_env_unconditionally() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().display().to_string();
+        let ledger = Arc::new(Ledger::open_in_memory().unwrap());
+        let (tx, _rx) = broadcast::channel(64);
+        let mgr = PtyManager::new(ledger, tx);
+
+        let sid = new_id();
+        let handle = mgr
+            .spawn(
+                sid,
+                &ws,
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'ENV:%s|%s|%s|%s|%s\\n' \"$TERM\" \"$COLORTERM\" \"$CLICOLOR\" \"$LSCOLORS\" \"$LANG\"".into(),
+                ],
+                80,
+                24,
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !handle.is_exited() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let captured = String::from_utf8_lossy(&handle.capture(None)).into_owned();
+        assert!(
+            captured.contains("ENV:xterm-256color|truecolor|1|GxFxCxDxBxegedabagaced|"),
+            "expected full color env in PTY output, got: {captured:?}"
+        );
+        let env_line = captured
+            .lines()
+            .find(|l| l.contains("ENV:xterm-256color|"))
+            .expect("ENV line missing");
+        let lang = env_line.rsplit('|').next().unwrap_or("").trim();
+        assert!(
+            !lang.is_empty(),
+            "LANG must be non-empty in spawned PTY, got line: {env_line:?}"
         );
     }
 }

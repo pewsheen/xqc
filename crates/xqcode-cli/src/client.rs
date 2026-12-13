@@ -20,6 +20,54 @@ pub fn default_socket_path() -> PathBuf {
         .join("xqcd.sock")
 }
 
+/// Validate an SSH destination (`user@host`, `host`, IPv4, or IPv6) to prevent
+/// OpenSSH option injection (e.g. `-oProxyCommand=...` or `user@-evil`).
+pub fn validate_ssh_target(target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err("SSH target cannot be empty".to_string());
+    }
+    if target.starts_with('-') {
+        return Err("SSH target cannot start with '-'".to_string());
+    }
+    for ch in target.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            return Err("SSH target cannot contain whitespace or control characters".to_string());
+        }
+        if !(ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '_' | '@' | ':' | '[' | ']' | '-'))
+        {
+            return Err(format!("SSH target contains disallowed character `{ch}`"));
+        }
+    }
+    if let Some((user, host)) = target.split_once('@') {
+        if user.is_empty() {
+            return Err("SSH target username before '@' cannot be empty".to_string());
+        }
+        if host.is_empty() {
+            return Err("SSH target host after '@' cannot be empty".to_string());
+        }
+        if host.contains('@') {
+            return Err("SSH target cannot contain multiple '@' characters".to_string());
+        }
+        if host.starts_with('-') {
+            return Err("SSH target host after '@' cannot start with '-'".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Build validated `ssh` arguments (`["-T", "--", target, "xqcd", "serve-stdio"]`).
+fn build_ssh_args(target: &str) -> Result<Vec<String>> {
+    validate_ssh_target(target).map_err(|msg| anyhow::anyhow!(msg))?;
+    Ok(vec![
+        "-T".to_string(),
+        "--".to_string(),
+        target.to_string(),
+        "xqcd".to_string(),
+        "serve-stdio".to_string(),
+    ])
+}
+
 /// Asynchronous NDJSON RPC client for `xqcd` over a local Unix socket or SSH stdio tunnel.
 pub struct XqClient {
     reader: BufReader<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
@@ -43,18 +91,12 @@ impl XqClient {
         })
     }
 
-    /// Connects to a remote `xqcd` daemon by spawning `ssh -T <target> xqcd serve-stdio`.
+    /// Connects to a remote `xqcd` daemon by spawning `ssh -T -- <target> xqcd serve-stdio`.
     pub async fn connect_ssh(target: &str) -> Result<Self> {
-        let target = target.trim();
-        if target.is_empty() {
-            bail!("SSH target cannot be empty");
-        }
+        let args = build_ssh_args(target)?;
 
         let mut child = Command::new("ssh")
-            .arg("-T")
-            .arg(target)
-            .arg("xqcd")
-            .arg("serve-stdio")
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -248,5 +290,33 @@ mod tests {
 
         server_task.await.unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn ssh_args_use_double_dash_separator_and_reject_option_injection() {
+        assert_eq!(
+            build_ssh_args("dev@gpu-box").unwrap(),
+            vec!["-T", "--", "dev@gpu-box", "xqcd", "serve-stdio"]
+        );
+        assert!(validate_ssh_target("-oProxyCommand=id").is_err());
+        assert!(validate_ssh_target("user@-evil").is_err());
+        assert!(validate_ssh_target("host with space").is_err());
+        assert!(validate_ssh_target("host;id").is_err());
+        assert!(build_ssh_args("-oProxyCommand=id").is_err());
+        assert!(build_ssh_args("user@-evil").is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_ssh_rejects_option_injection_before_spawning() {
+        for bad in ["", "-oProxyCommand=id", "user@-evil", "host\nid"] {
+            let err = XqClient::connect_ssh(bad)
+                .await
+                .err()
+                .expect("expected connect_ssh to reject invalid target");
+            assert!(
+                !err.to_string().contains("failed to spawn ssh"),
+                "target `{bad}` should fail validation before spawning ssh: {err}"
+            );
+        }
     }
 }

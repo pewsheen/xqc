@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use xqcode_proto::{AgentKind, AgentState, BlockedKind, WorkerState};
+use xqcode_proto::{AgentKind, AgentState, BlockedKind, SessionRole, WorkerState};
 
 // Restrained macOS-native neutral dark palette (modeled on Codex, Claude Code Desktop, and Herdr).
 // Four-step neutral charcoal luminance hierarchy + 1px hairlines, zero neon glow.
@@ -96,6 +96,24 @@ pub fn provider_short(agent: AgentKind) -> &'static str {
     }
 }
 
+/// Compact `(glyph, bg_hex, fg_hex)` for the sidebar thread agent-type icon badge.
+/// Meeting rooms get a distinct amber meeting icon (`◎`); all other threads display
+/// their provider glyph (`A` Agy, `C` Claude, `X` Codex, `π` Pi, `O` OpenCode, `>` Shell).
+pub fn thread_agent_badge(agent: AgentKind, role: SessionRole) -> (&'static str, u32, u32) {
+    if role == SessionRole::Meeting {
+        return ("◎", 0x332818, 0xf0a84b);
+    }
+    match agent {
+        AgentKind::Agy => ("A", 0x1a2738, 0x62a8f5),
+        AgentKind::Claude => ("C", 0x33221a, 0xe68a5c),
+        AgentKind::Codex => ("X", 0x182e26, 0x52c99a),
+        AgentKind::Pi => ("π", 0x281e38, 0xb38cf5),
+        AgentKind::OpenCode => ("O", 0x331d28, 0xe678a8),
+        AgentKind::Shell => (">", 0x25262b, 0xa8aab2),
+        AgentKind::Mock => ("M", 0x25262b, 0x8b8d94),
+    }
+}
+
 pub fn worker_state_color(state: WorkerState) -> u32 {
     match state {
         WorkerState::Queued => STATUS_IDLE,
@@ -155,13 +173,13 @@ const TERMINAL_THEMES: [TerminalTheme; 9] = [
         id: "midnight",
         name: "xQcode Midnight",
         is_light: false,
-        bg: 0x070a0f,
-        fg: 0xe6edf3,
-        cursor: 0x38bdf8,
-        selection_bg: 0x1e3a5f,
+        bg: 0x111216,
+        fg: 0xededf0,
+        cursor: 0x58a6ff,
+        selection_bg: 0x264166,
         ansi: [
-            0x161b22, 0xf85149, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4,
-            0x484f58, 0xff7b72, 0x56d364, 0xf59e0b, 0x38bdf8, 0xa855f7, 0x56d4dd, 0xf0f6fc,
+            0x1c1e26, 0xff5c57, 0x5af78e, 0xf3f99d, 0x57c7ff, 0xff6ac1, 0x9aedfe, 0xd8dce6,
+            0x5c6370, 0xff7b72, 0x69ff94, 0xfbbf24, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xf8fafc,
         ],
     },
     TerminalTheme {
@@ -307,6 +325,19 @@ pub const NERD_FONT_FALLBACKS: &[&str] = &[
     "monospace",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralPreferences {
+    /// Mega Mode: swarm and spawn agents in parallel as aggressively as possible.
+    pub mega_mode: bool,
+}
+
+impl Default for GeneralPreferences {
+    fn default() -> Self {
+        Self { mega_mode: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalPreferences {
@@ -339,12 +370,31 @@ impl TerminalPreferences {
             .join("preferences.json")
     }
 
-    pub fn load_or_default() -> Self {
-        let path = Self::preferences_path();
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        self.font_size_px = if self.font_size_px.is_finite() {
+            self.font_size_px.clamp(10.0, 24.0)
+        } else {
+            defaults.font_size_px
+        };
+        self.line_height = if self.line_height.is_finite() {
+            self.line_height.clamp(1.0, 2.0)
+        } else {
+            defaults.line_height
+        };
+        self
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .map(Self::sanitized)
             .unwrap_or_default()
+    }
+
+    pub fn load_or_default() -> Self {
+        Self::load_from_path(&Self::preferences_path())
     }
 
     pub fn save(&self) {
@@ -368,6 +418,60 @@ impl TerminalPreferences {
             .position(|theme| theme.id == self.theme_id)
             .unwrap_or(0);
         themes[(idx + 1) % themes.len()].id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppPreferences {
+    #[serde(flatten)]
+    pub terminal: TerminalPreferences,
+    #[serde(flatten)]
+    pub general: GeneralPreferences,
+}
+
+impl AppPreferences {
+    pub fn new(terminal: TerminalPreferences, general: GeneralPreferences) -> Self {
+        Self {
+            terminal: terminal.sanitized(),
+            general,
+        }
+    }
+
+    pub fn preferences_path() -> PathBuf {
+        TerminalPreferences::preferences_path()
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.terminal = self.terminal.sanitized();
+        self
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn load_or_default() -> Self {
+        Self::load_from_path(&Self::preferences_path())
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn save(&self) {
+        self.save_to_path(&Self::preferences_path());
     }
 }
 
@@ -535,5 +639,103 @@ mod tests {
         let decoded: TerminalPreferences =
             serde_json::from_str(&encoded).expect("deserialize prefs");
         assert_eq!(decoded, prefs);
+    }
+
+    #[test]
+    fn preferences_sanitize_non_finite_and_out_of_range_floats() {
+        let defaults = TerminalPreferences::default();
+
+        // Direct non-finite floats fall back to defaults.
+        let non_finite = TerminalPreferences {
+            font_size_px: f32::NAN,
+            line_height: f32::INFINITY,
+            ..defaults.clone()
+        }
+        .sanitized();
+        assert_eq!(non_finite.font_size_px, defaults.font_size_px);
+        assert_eq!(non_finite.line_height, defaults.line_height);
+
+        let neg_inf = TerminalPreferences {
+            font_size_px: f32::NEG_INFINITY,
+            line_height: f32::NAN,
+            ..defaults.clone()
+        }
+        .sanitized();
+        assert_eq!(neg_inf.font_size_px, defaults.font_size_px);
+        assert_eq!(neg_inf.line_height, defaults.line_height);
+
+        // Out-of-range values loaded from disk are clamped to safe bounds.
+        let dir = std::env::temp_dir().join(format!(
+            "xqcode-prefs-sanitize-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let low_path = dir.join("low.json");
+        std::fs::write(&low_path, r#"{"font_size_px": -5.0, "line_height": 0.0}"#).unwrap();
+        let loaded_low = TerminalPreferences::load_from_path(&low_path);
+        assert_eq!(loaded_low.font_size_px, 10.0);
+        assert_eq!(loaded_low.line_height, 1.0);
+
+        let high_path = dir.join("high.json");
+        std::fs::write(&high_path, r#"{"font_size_px": 999.0, "line_height": 12.5}"#).unwrap();
+        let loaded_high = TerminalPreferences::load_from_path(&high_path);
+        assert_eq!(loaded_high.font_size_px, 24.0);
+        assert_eq!(loaded_high.line_height, 2.0);
+
+        let inf_path = dir.join("inf.json");
+        std::fs::write(&inf_path, r#"{"font_size_px": 1e39, "line_height": -1e39}"#).unwrap();
+        let loaded_inf = TerminalPreferences::load_from_path(&inf_path);
+        assert_eq!(loaded_inf.font_size_px, defaults.font_size_px);
+        assert_eq!(loaded_inf.line_height, defaults.line_height);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn general_and_app_preferences_default_mega_mode_true_and_stay_backward_compatible() {
+        assert!(GeneralPreferences::default().mega_mode);
+        let default_app = AppPreferences::default();
+        assert!(default_app.general.mega_mode);
+        assert_eq!(default_app.terminal, TerminalPreferences::default());
+
+        let dir = std::env::temp_dir().join(format!(
+            "xqcode-app-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Legacy preferences.json containing only TerminalPreferences fields defaults mega_mode to true.
+        let legacy_path = dir.join("legacy.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"theme_id": "dracula", "font_size_px": 15.0, "bold_as_bright": false}"#,
+        )
+        .unwrap();
+        let from_legacy = AppPreferences::load_from_path(&legacy_path);
+        assert_eq!(from_legacy.terminal.theme_id, "dracula");
+        assert_eq!(from_legacy.terminal.font_size_px, 15.0);
+        assert!(!from_legacy.terminal.bold_as_bright);
+        assert!(from_legacy.general.mega_mode);
+
+        // Saving and reloading preserves mega_mode = false and remains readable by TerminalPreferences.
+        let custom = AppPreferences::new(
+            TerminalPreferences {
+                theme_id: "midnight".into(),
+                font_size_px: 16.0,
+                ..TerminalPreferences::default()
+            },
+            GeneralPreferences { mega_mode: false },
+        );
+        let roundtrip_path = dir.join("prefs.json");
+        custom.save_to_path(&roundtrip_path);
+
+        let reloaded = AppPreferences::load_from_path(&roundtrip_path);
+        assert_eq!(reloaded, custom);
+        assert!(!reloaded.general.mega_mode);
+
+        let reloaded_terminal = TerminalPreferences::load_from_path(&roundtrip_path);
+        assert_eq!(reloaded_terminal, custom.terminal);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

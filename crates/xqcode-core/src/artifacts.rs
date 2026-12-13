@@ -2,9 +2,10 @@ use crate::error::CoreResult;
 use axum::{
     Router,
     body::Body,
-    extract::{Path as AxumPath, State},
-    http::{StatusCode, header},
-    response::{Html, IntoResponse, Response},
+    extract::{Path as AxumPath, Request, State},
+    http::{HeaderName, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use parking_lot::{Mutex, RwLock};
@@ -16,6 +17,18 @@ use std::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use xqcode_proto::{ArtifactKind, ArtifactRef, new_id};
+
+const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_MARKDOWN_BYTES: u64 = 8 * 1024 * 1024;
+
+const CSP_MARKDOWN: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+const CSP_MEDIA: &str = "default-src 'none'; sandbox; img-src 'self' data:";
+const CSP_HTML_SANDBOX: &str = "sandbox allow-scripts; base-uri 'self'";
+
+const HEADER_CSP: HeaderName = header::CONTENT_SECURITY_POLICY;
+const HEADER_REFERRER_POLICY: HeaderName = header::REFERRER_POLICY;
+const HEADER_X_FRAME_OPTIONS: HeaderName = header::X_FRAME_OPTIONS;
 
 #[derive(Debug, Clone)]
 struct RegisteredArtifact {
@@ -46,7 +59,8 @@ impl ArtifactServer {
             .route("/artifacts/{id}", get(serve_root))
             .route("/artifacts/{id}/", get(serve_root))
             .route("/artifacts/{id}/{*rest}", get(serve_subpath))
-            .with_state(entries.clone());
+            .with_state(entries.clone())
+            .layer(middleware::from_fn_with_state(port, validate_host_header));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -130,6 +144,28 @@ impl ArtifactServer {
     }
 }
 
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == format!("127.0.0.1:{port}")
+        || lower == format!("localhost:{port}")
+        || lower == "127.0.0.1"
+        || lower == "localhost"
+}
+
+async fn validate_host_header(State(port): State<u16>, req: Request, next: Next) -> Response {
+    let hosts: Vec<&header::HeaderValue> = req.headers().get_all(header::HOST).iter().collect();
+    if hosts.len() != 1 {
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    }
+    let Ok(host_str) = hosts[0].to_str() else {
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    };
+    if !is_allowed_host(host_str, port) {
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    }
+    next.run(req).await
+}
+
 async fn serve_root(
     State(registry): State<ArtifactRegistry>,
     AxumPath(id): AxumPath<String>,
@@ -147,14 +183,19 @@ async fn serve_root(
 
     match entry.kind {
         ArtifactKind::HtmlSingleFile => {
-            serve_single_file(&entry.root_path, "text/html; charset=utf-8").await
+            serve_single_file(
+                &entry.root_path,
+                "text/html; charset=utf-8",
+                CSP_HTML_SANDBOX,
+            )
+            .await
         }
         ArtifactKind::Markdown | ArtifactKind::Diff | ArtifactKind::ReplaySeed => {
             serve_markdown_dark(&entry.root_path, &entry.title).await
         }
         ArtifactKind::Screenshot => {
             let mime = mime_for_path(&entry.root_path);
-            serve_single_file(&entry.root_path, mime).await
+            serve_single_file(&entry.root_path, mime, CSP_MEDIA).await
         }
         ArtifactKind::WebAppDir => serve_webapp_path(&entry.root_path, "index.html").await,
     }
@@ -245,10 +286,24 @@ async fn serve_webapp_path(root_dir: &Path, rel: &str) -> Response {
     };
 
     let mime = mime_for_path(&final_path);
-    serve_single_file(&final_path, mime).await
+    let csp = if mime == "image/svg+xml" {
+        CSP_MEDIA
+    } else {
+        CSP_HTML_SANDBOX
+    };
+    serve_single_file(&final_path, mime, csp).await
 }
 
-async fn serve_single_file(path: &Path, content_type: &str) -> Response {
+async fn serve_single_file(path: &Path, content_type: &str, csp: &'static str) -> Response {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return (StatusCode::NOT_FOUND, "file not found").into_response();
+    };
+    if !meta.is_file() {
+        return (StatusCode::NOT_FOUND, "file not found").into_response();
+    }
+    if meta.len() > MAX_ASSET_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "artifact exceeds size limit").into_response();
+    }
     let Ok(bytes) = tokio::fs::read(path).await else {
         return (StatusCode::NOT_FOUND, "file not found").into_response();
     };
@@ -256,16 +311,37 @@ async fn serve_single_file(path: &Path, content_type: &str) -> Response {
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(HEADER_REFERRER_POLICY, "no-referrer")
+        .header(HEADER_X_FRAME_OPTIONS, "SAMEORIGIN")
+        .header(HEADER_CSP, csp)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_markdown_dark(path: &Path, title: &str) -> Response {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return (StatusCode::NOT_FOUND, "markdown artifact not found").into_response();
+    };
+    if !meta.is_file() {
+        return (StatusCode::NOT_FOUND, "markdown artifact not found").into_response();
+    }
+    if meta.len() > MAX_MARKDOWN_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "markdown artifact exceeds size limit")
+            .into_response();
+    }
     let Ok(raw) = tokio::fs::read_to_string(path).await else {
         return (StatusCode::NOT_FOUND, "markdown artifact not found").into_response();
     };
     let html = render_dark_markdown_html(title, &raw);
-    Html(html).into_response()
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(HEADER_REFERRER_POLICY, "no-referrer")
+        .header(HEADER_X_FRAME_OPTIONS, "SAMEORIGIN")
+        .header(HEADER_CSP, CSP_MARKDOWN)
+        .body(Body::from(html))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub fn render_dark_markdown_html(title: &str, markdown: &str) -> String {
@@ -368,10 +444,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    async fn http_get(port: u16, path: &str) -> (u16, String) {
+    async fn http_get_with_host(port: u16, path: &str, host: &str) -> (u16, String, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let req =
-            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await.unwrap();
@@ -383,7 +458,25 @@ mod tests {
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        (code, body.to_string())
+        (code, head.to_string(), body.to_string())
+    }
+
+    async fn http_get(port: u16, path: &str) -> (u16, String) {
+        let host = format!("127.0.0.1:{port}");
+        let (code, _head, body) = http_get_with_host(port, path, &host).await;
+        (code, body)
+    }
+
+    fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        let needle = name.to_ascii_lowercase();
+        head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().to_ascii_lowercase() == needle {
+                Some(v.trim())
+            } else {
+                None
+            }
+        })
     }
 
     #[tokio::test]
@@ -472,6 +565,104 @@ mod tests {
         .await;
         assert!(code == 403 || code == 404);
         assert!(!body.contains("TOP_SECRET"));
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rejects_dns_rebinding_hosts_sets_security_headers_and_enforces_size_caps() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let html_file = root.join("widget.html");
+        tokio::fs::write(&html_file, "<h1>Widget</h1>").await.unwrap();
+
+        let md_file = root.join("notes.md");
+        tokio::fs::write(&md_file, "# Hello").await.unwrap();
+
+        let svg_file = root.join("shot.svg");
+        tokio::fs::write(&svg_file, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+            .await
+            .unwrap();
+
+        let huge_md = root.join("huge.md");
+        tokio::fs::write(&huge_md, vec![b'a'; (MAX_MARKDOWN_BYTES as usize) + 1])
+            .await
+            .unwrap();
+
+        let server = ArtifactServer::start().await.unwrap();
+        let port = server.port();
+
+        let (html_id, _) = server
+            .register_new(ArtifactKind::HtmlSingleFile, &html_file, None)
+            .unwrap();
+        let (md_id, _) = server
+            .register_new(ArtifactKind::Markdown, &md_file, None)
+            .unwrap();
+        let (svg_id, _) = server
+            .register_new(ArtifactKind::Screenshot, &svg_file, None)
+            .unwrap();
+        let (huge_md_id, _) = server
+            .register_new(ArtifactKind::Markdown, &huge_md, None)
+            .unwrap();
+
+        // DNS rebinding / unexpected Host headers must be rejected with 403.
+        for bad_host in [
+            "evil.example.com".to_string(),
+            format!("evil.example.com:{port}"),
+            format!("127.0.0.1:{}", port.wrapping_add(1)),
+        ] {
+            let (code, _head, body) =
+                http_get_with_host(port, &format!("/artifacts/{html_id}"), &bad_host).await;
+            assert_eq!(code, 403, "expected 403 for Host: {bad_host}");
+            assert!(!body.contains("Widget"));
+        }
+
+        // localhost:<port> is allowed and includes security headers + sandbox CSP without allow-same-origin.
+        let (code, head, _body) = http_get_with_host(
+            port,
+            &format!("/artifacts/{html_id}"),
+            &format!("localhost:{port}"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(header_value(&head, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header_value(&head, "referrer-policy"), Some("no-referrer"));
+        assert_eq!(header_value(&head, "x-frame-options"), Some("SAMEORIGIN"));
+        let html_csp = header_value(&head, "content-security-policy").unwrap();
+        assert_eq!(html_csp, CSP_HTML_SANDBOX);
+        assert!(!html_csp.contains("allow-same-origin"));
+
+        // Markdown artifact receives strict Markdown CSP + nosniff.
+        let (code, head, _body) = http_get_with_host(
+            port,
+            &format!("/artifacts/{md_id}"),
+            &format!("127.0.0.1:{port}"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(header_value(&head, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header_value(&head, "content-security-policy"), Some(CSP_MARKDOWN));
+
+        // Screenshot / SVG receives media sandbox CSP.
+        let (code, head, _body) = http_get_with_host(
+            port,
+            &format!("/artifacts/{svg_id}"),
+            &format!("127.0.0.1:{port}"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(header_value(&head, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header_value(&head, "content-security-policy"), Some(CSP_MEDIA));
+
+        // Oversized markdown file (> 8 MB) returns 413 Payload Too Large.
+        let (code, _head, _body) = http_get_with_host(
+            port,
+            &format!("/artifacts/{huge_md_id}"),
+            &format!("127.0.0.1:{port}"),
+        )
+        .await;
+        assert_eq!(code, 413);
 
         server.shutdown();
     }

@@ -1,17 +1,20 @@
 use crate::daemon_bridge::{BridgeNotification, DaemonBridge};
-use crate::state::{RightTab, WorkspaceState};
+use crate::state::{
+    CenterView, ContextMenuTarget, EffortLevel, RightTab, SettingsTab, WorkspaceState,
+};
 use crate::terminal::TerminalPaneState;
 use crate::theme::CursorStyle;
 use crate::views;
 use gpui::{
     App, ClipboardItem, Context, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    PathPromptOptions, Render, ScrollEvent, ScrollHandle, Subscription, Task, Window,
+    MouseDownEvent, PathPromptOptions, Render, ScrollEvent, ScrollHandle, Subscription, Task,
+    Window,
 };
 use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
 use xqcode_proto::{
-    AgentKind, AgentState, DaemonEvent, SessionId, SessionMode, SwarmId, SwarmPattern,
+    AgentKind, AgentState, DaemonEvent, SessionId, SessionMode, SessionRole, SwarmId, SwarmPattern,
 };
 
 pub struct XqcodeApp {
@@ -22,6 +25,7 @@ pub struct XqcodeApp {
     pub diff_scroll: ScrollHandle,
     pub sidebar_scroll: ScrollHandle,
     pub last_terminal_size: (u16, u16),
+    pub last_viewport_size: (f32, f32),
     pending_initial_prompt: Option<String>,
     poll_task: Option<Task<()>>,
     _quit_sub: Subscription,
@@ -126,6 +130,7 @@ impl XqcodeApp {
             diff_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             last_terminal_size: (100, 30),
+            last_viewport_size: (1380.0, 880.0),
             pending_initial_prompt: None,
             poll_task,
             _quit_sub: quit_sub,
@@ -136,6 +141,9 @@ impl XqcodeApp {
         let vp = window.viewport_size();
         let total_w: f32 = vp.width.into();
         let total_h: f32 = vp.height.into();
+        if total_w > 0.0 && total_h > 0.0 {
+            self.last_viewport_size = (total_w, total_h);
+        }
         let sidebar_w = if self.state.sidebar_open { 260.0 } else { 0.0 };
         let drawer_w = if self.state.right_panel_open { 368.0 } else { 0.0 };
         let usable_w = (total_w - sidebar_w - drawer_w - 44.0).max(320.0);
@@ -188,8 +196,17 @@ impl XqcodeApp {
                     newly_selected_session = Some((sess.id, sess.mode));
                 }
                 BridgeNotification::Event(DaemonEvent::SessionCreated { session }) => {
-                    if self.pending_initial_prompt.is_some() && session.mode == SessionMode::Gui {
+                    if self.pending_initial_prompt.is_some()
+                        && session.mode == SessionMode::Gui
+                        && session.parent_id.is_none()
+                    {
                         created_session_for_prompt = Some(session.id);
+                    }
+                    if session.role == SessionRole::Meeting
+                        && session.meeting_orchestrator_id.is_some()
+                        && self.state.selected_session_id == session.meeting_orchestrator_id
+                    {
+                        newly_selected_session = Some((session.id, session.mode));
                     }
                 }
                 BridgeNotification::Event(DaemonEvent::ChatMessageAdded { .. })
@@ -266,7 +283,9 @@ impl XqcodeApp {
 
     pub fn select_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.state.select_session(id);
-        if let Some(session) = self.state.selected_session().cloned() {
+        if self.state.center_view == CenterView::Session
+            && let Some(session) = self.state.selected_session().cloned()
+        {
             // Sync active project folder with the session's workspace.
             if !session.workspace_path.is_empty()
                 && session.workspace_path != "/"
@@ -300,22 +319,152 @@ impl XqcodeApp {
     }
 
     pub fn start_new_thread_view(&mut self, cx: &mut Context<Self>) {
-        self.state.selected_session_id = None;
-        self.state.new_session_mode = SessionMode::Gui;
+        let project = if self.state.workspace_path.is_empty() || self.state.workspace_path == "/" {
+            None
+        } else {
+            Some(self.state.workspace_path.clone())
+        };
+        self.state.open_new_agent(project, SessionMode::Gui);
+        self.state.status_banner = None;
+        cx.notify();
+    }
+
+    pub fn open_new_agent(
+        &mut self,
+        project: Option<String>,
+        mode: SessionMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = &project {
+            self.state.add_or_select_project(path.clone());
+            self.state.clear_diff_selection();
+            if self.state.daemon_connected {
+                self.bridge.get_git_status(None, Some(path.clone()));
+                self.bridge.list_skills(path.clone());
+            }
+        }
+        self.state.open_new_agent(project, mode);
         self.state.status_banner = None;
         cx.notify();
     }
 
     pub fn start_new_thread_in_project(&mut self, path: String, cx: &mut Context<Self>) {
-        self.state.add_or_select_project(path.clone());
-        self.state.selected_session_id = None;
+        self.open_new_agent(Some(path), SessionMode::Gui, cx);
+    }
+
+    pub fn set_new_agent_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
+        self.state.new_session_mode = mode;
+        if mode == SessionMode::Terminal {
+            self.state.launch_as_orchestrator = false;
+        }
+        self.state.close_popovers();
+        cx.notify();
+    }
+
+    pub fn set_new_agent_orchestrator(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.new_session_mode = SessionMode::Gui;
-        self.state.clear_diff_selection();
-        if self.state.daemon_connected {
-            self.bridge.get_git_status(None, Some(path.clone()));
-            self.bridge.list_skills(path);
+        self.state.launch_as_orchestrator = enabled;
+        self.state.close_popovers();
+        cx.notify();
+    }
+
+    pub fn open_new_orchestrator_in_project(&mut self, path: String, cx: &mut Context<Self>) {
+        self.open_new_agent(Some(path), SessionMode::Gui, cx);
+        self.state.launch_as_orchestrator = true;
+        cx.notify();
+    }
+
+    pub fn toggle_parent_collapsed(&mut self, parent_id: SessionId, cx: &mut Context<Self>) {
+        self.state.toggle_parent_collapsed(parent_id);
+        cx.notify();
+    }
+
+    pub fn set_new_agent_project(&mut self, project: Option<String>, cx: &mut Context<Self>) {
+        self.state.set_new_agent_project(project.clone());
+        if let Some(path) = project {
+            self.state.clear_diff_selection();
+            if self.state.daemon_connected {
+                self.bridge.get_git_status(None, Some(path.clone()));
+                self.bridge.list_skills(path);
+            }
         }
         cx.notify();
+    }
+
+    pub fn toggle_project_menu(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.project_menu_open;
+        self.state.close_popovers();
+        self.state.project_menu_open = next;
+        cx.notify();
+    }
+
+    pub fn toggle_model_menu(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.model_menu_open;
+        self.state.close_popovers();
+        self.state.model_menu_open = next;
+        cx.notify();
+    }
+
+    pub fn select_model(&mut self, provider: AgentKind, model_id: String, cx: &mut Context<Self>) {
+        self.state.select_model(provider, model_id);
+        cx.notify();
+    }
+
+    pub fn set_effort(&mut self, effort: EffortLevel, cx: &mut Context<Self>) {
+        self.state.set_effort(effort);
+        cx.notify();
+    }
+
+    pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.state.open_settings(tab);
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.state.close_settings();
+        cx.notify();
+    }
+
+    pub fn toggle_mega_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_mega_mode();
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        target: ContextMenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let x: f32 = event.position.x.into();
+        let y: f32 = event.position.y.into();
+        self.state.open_context_menu(x, y, target);
+        cx.notify();
+    }
+
+    pub fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        cx.notify();
+    }
+
+    pub fn remove_project_from_sidebar(&mut self, path: String, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        self.state.remove_project(&path);
+        cx.notify();
+    }
+
+    pub fn reveal_path_in_finder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let target = Path::new(&path);
+        if target.is_dir() {
+            cx.reveal_path(target);
+        } else {
+            self.state.status_banner = Some(format!(
+                "Cannot reveal path: directory does not exist ({path})."
+            ));
+            cx.notify();
+        }
     }
 
     pub fn select_project(&mut self, path: String, cx: &mut Context<Self>) {
@@ -333,6 +482,12 @@ impl XqcodeApp {
                 .first()
                 .map(|s| s.id);
         }
+        self.state.center_view = if self.state.selected_session_id.is_some() {
+            CenterView::Session
+        } else {
+            CenterView::NewAgent
+        };
+        self.state.new_agent_project = Some(path.clone());
         if self.state.daemon_connected {
             self.bridge
                 .get_git_status(self.state.selected_session_id, Some(path.clone()));
@@ -371,31 +526,62 @@ impl XqcodeApp {
 
     pub fn reveal_workspace_in_finder(&mut self, cx: &mut Context<Self>) {
         let path = self.active_workspace_dir();
-        cx.reveal_path(Path::new(&path));
+        let target = Path::new(&path);
+        if target.is_dir() {
+            cx.reveal_path(target);
+        } else {
+            self.state.status_banner = Some(format!(
+                "Cannot reveal workspace: directory does not exist ({path})."
+            ));
+            cx.notify();
+        }
     }
 
     pub fn create_session(&mut self, mode: SessionMode, agent: AgentKind, cx: &mut Context<Self>) {
+        let workspace = if self.state.center_view == CenterView::NewAgent {
+            self.state.resolved_new_agent_workspace()
+        } else {
+            self.active_workspace_dir()
+        };
+        self.create_session_in_workspace(workspace, mode, agent, cx);
+    }
+
+    pub fn create_session_in_workspace(
+        &mut self,
+        workspace: String,
+        mode: SessionMode,
+        agent: AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
         let effective_agent = if mode == SessionMode::Gui && agent == AgentKind::Shell {
             self.preferred_gui_agent()
         } else {
             agent
         };
         let (cols, rows) = self.last_terminal_size;
-        let workspace = self.active_workspace_dir();
         let label = match mode {
             SessionMode::Terminal => Some(if effective_agent == AgentKind::Shell {
                 format!("shell ({})", project_basename(&workspace))
             } else {
-                format!("{} terminal", effective_agent.as_str())
+                format!("{} ({})", effective_agent.as_str(), project_basename(&workspace))
             }),
             SessionMode::Gui => None,
         };
+        let model = if effective_agent == AgentKind::Shell {
+            None
+        } else if effective_agent == self.state.selected_provider {
+            self.state.resolve_model_arg()
+        } else {
+            None
+        };
 
-        self.bridge.create_session(
+        self.bridge.create_session_with_model(
             label,
             workspace,
             mode,
             effective_agent,
+            model,
             Some(cols),
             Some(rows),
         );
@@ -418,7 +604,9 @@ impl XqcodeApp {
             return;
         }
 
-        if let Some(session) = self.state.selected_session().cloned() {
+        if self.state.center_view == CenterView::Session
+            && let Some(session) = self.state.selected_session().cloned()
+        {
             if session.mode == SessionMode::Terminal {
                 let mut bytes = trimmed.into_bytes();
                 bytes.push(b'\r');
@@ -430,6 +618,13 @@ impl XqcodeApp {
                         Some("Connecting to xqcd daemon — prompt queued...".to_string());
                 }
             }
+        } else if self.state.launch_as_orchestrator {
+            self.start_orchestrated_swarm_with_mission(
+                trimmed,
+                self.state.resolved_new_agent_workspace(),
+                cx,
+            );
+            return;
         } else {
             // Codex/Claude flow: submitting from the New Thread view creates a real session and immediately sends the prompt.
             let agent = self.preferred_gui_agent();
@@ -443,14 +638,16 @@ impl XqcodeApp {
                 return;
             }
             let title = summarize_thread_title(&trimmed);
-            let workspace = self.active_workspace_dir();
+            let workspace = self.state.resolved_new_agent_workspace();
+            let model = self.state.resolve_model_arg();
             let (cols, rows) = self.last_terminal_size;
             self.pending_initial_prompt = Some(trimmed);
-            self.bridge.create_session(
+            self.bridge.create_session_with_model(
                 Some(title),
                 workspace,
                 SessionMode::Gui,
                 agent,
+                model,
                 Some(cols),
                 Some(rows),
             );
@@ -499,19 +696,9 @@ impl XqcodeApp {
     }
 
     pub fn kill_session(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        self.state.close_popovers();
         self.bridge.kill_session(sid);
-        self.state.sessions.retain(|s| s.id != sid);
-        self.state.terminals.remove(&sid);
-        self.state.messages.remove(&sid);
-        self.state.streaming_reply.remove(&sid);
-        self.state.streaming_thought.remove(&sid);
-        if self.state.selected_session_id == Some(sid) {
-            self.state.selected_session_id = self
-                .state
-                .sessions_for_project(&self.state.workspace_path)
-                .first()
-                .map(|s| s.id);
-        }
+        self.state.remove_session(sid);
         cx.notify();
     }
 
@@ -519,6 +706,89 @@ impl XqcodeApp {
         if let Some(sid) = self.state.selected_session_id {
             self.kill_session(sid, cx);
         }
+    }
+
+    pub fn start_orchestrated_swarm_with_mission(
+        &mut self,
+        mission: String,
+        workspace: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
+        let root_agent = self.preferred_gui_agent();
+        let root_model = self.state.resolve_model_arg();
+        let installed: Vec<AgentKind> = self
+            .state
+            .providers
+            .iter()
+            .filter(|p| p.installed && p.agent != AgentKind::Shell)
+            .map(|p| p.agent)
+            .collect();
+
+        let worker_agents: Vec<AgentKind> = if installed.is_empty() {
+            vec![root_agent, root_agent]
+        } else if self.state.general_prefs.mega_mode {
+            // Mega Mode: fan out across all installed providers (minimum 2 parallel workers).
+            let mut pool: Vec<AgentKind> = installed.into_iter().take(4).collect();
+            if pool.len() == 1 {
+                pool.push(pool[0]);
+            }
+            pool
+        } else {
+            let mut pool: Vec<AgentKind> = installed.into_iter().take(2).collect();
+            if pool.len() == 1 {
+                pool.push(pool[0]);
+            }
+            pool
+        };
+
+        self.bridge.start_orchestrated_swarm(
+            mission,
+            workspace,
+            root_agent,
+            root_model,
+            worker_agents,
+            SwarmPattern::ParallelFanOut,
+        );
+        self.state.launch_as_orchestrator = false;
+        self.state.status_banner = Some("Launching orchestrated agent swarm…".to_string());
+        cx.notify();
+    }
+
+    pub fn create_emergency_meeting(
+        &mut self,
+        orchestrator_id: SessionId,
+        topic: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
+        self.bridge.create_meeting(orchestrator_id, topic);
+        self.state.status_banner = Some("Opening emergency meeting with swarm…".to_string());
+        cx.notify();
+    }
+
+    pub fn spawn_child_worker(&mut self, orchestrator_id: SessionId, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let Some(parent) = self.state.session_by_id(orchestrator_id).cloned() else {
+            return;
+        };
+        let child_index = self.state.child_sessions_of(orchestrator_id).len() + 1;
+        let agent = self.preferred_gui_agent();
+        let model = if agent == self.state.selected_provider {
+            self.state.resolve_model_arg()
+        } else {
+            None
+        };
+        let label = format!("worker-{child_index} ({})", agent.as_str());
+        self.bridge.create_child_session(
+            orchestrator_id,
+            Some(label),
+            parent.workspace_path,
+            agent,
+            model,
+        );
+        self.state.collapsed_parents.remove(&orchestrator_id);
+        cx.notify();
     }
 
     pub fn start_installed_swarm(&mut self, cx: &mut Context<Self>) {
@@ -545,13 +815,7 @@ impl XqcodeApp {
                 project_basename(&self.active_workspace_dir())
             )
         };
-        let agents: Vec<AgentKind> = installed.into_iter().take(3).collect();
-        self.bridge.start_swarm(
-            mission,
-            self.active_workspace_dir(),
-            SwarmPattern::ParallelFanOut,
-            agents,
-        );
+        self.start_orchestrated_swarm_with_mission(mission, self.active_workspace_dir(), cx);
         self.state.right_panel_open = true;
         self.state.select_right_tab(RightTab::Swarm);
         cx.notify();
@@ -731,7 +995,7 @@ impl XqcodeApp {
     fn persist_terminal_prefs(&self) {
         #[cfg(not(test))]
         {
-            self.state.terminal_prefs.save();
+            self.state.save_preferences();
         }
     }
 
@@ -802,10 +1066,9 @@ impl XqcodeApp {
             "sync_hub" => self.sync_hub(cx),
             "start_swarm" => self.start_installed_swarm(cx),
             "kill_session" => self.kill_selected_session(cx),
-            "tab_prefs" => {
-                self.state.right_panel_open = true;
-                self.select_right_tab(RightTab::Info, cx);
-            }
+            "tab_prefs" => self.open_settings(SettingsTab::Terminal, cx),
+            "open_settings" => self.open_settings(SettingsTab::General, cx),
+            "toggle_mega_mode" => self.toggle_mega_mode(cx),
             "cycle_theme" => self.cycle_terminal_theme(cx),
             "zoom_in" => self.adjust_font_size(1.0, cx),
             "zoom_out" => self.adjust_font_size(-1.0, cx),
@@ -855,6 +1118,10 @@ impl XqcodeApp {
                 }
                 "=" | "+" => {
                     self.adjust_font_size(1.0, cx);
+                    return;
+                }
+                "," => {
+                    self.open_settings(SettingsTab::General, cx);
                     return;
                 }
                 "-" => {
@@ -908,8 +1175,55 @@ impl XqcodeApp {
             return;
         }
 
+        // Settings page: Escape dismisses popovers or closes Settings; never mutate composer or PTY in background.
+        if self.state.center_view == CenterView::Settings {
+            if matches!(key_lower.as_str(), "escape" | "esc") {
+                if self.state.context_menu.is_some()
+                    || self.state.model_menu_open
+                    || self.state.project_menu_open
+                {
+                    self.state.close_popovers();
+                } else {
+                    self.state.close_settings();
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        // New Agent page in Terminal mode: Enter launches default Login Shell (zsh) immediately.
+        if self.state.center_view == CenterView::NewAgent
+            && self.state.new_session_mode == SessionMode::Terminal
+        {
+            match key_lower.as_str() {
+                "escape" | "esc" => {
+                    if self.state.context_menu.is_some()
+                        || self.state.model_menu_open
+                        || self.state.project_menu_open
+                    {
+                        self.state.close_popovers();
+                    } else {
+                        self.state.status_banner = None;
+                    }
+                    cx.notify();
+                }
+                "enter" | "return" => {
+                    let workspace = self.state.resolved_new_agent_workspace();
+                    self.create_session_in_workspace(
+                        workspace,
+                        SessionMode::Terminal,
+                        AgentKind::Shell,
+                        cx,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Active Terminal session routes keys directly to the real PTY.
-        if let Some(session) = self.state.selected_session()
+        if self.state.center_view == CenterView::Session
+            && let Some(session) = self.state.selected_session()
             && session.mode == SessionMode::Terminal
         {
             let sid = session.id;
@@ -1013,8 +1327,17 @@ impl XqcodeApp {
 
         match key_lower.as_str() {
             "escape" | "esc" => {
-                self.state.status_banner = None;
-                self.state.composer_selected_all = false;
+                if self.state.context_menu.is_some()
+                    || self.state.model_menu_open
+                    || self.state.project_menu_open
+                {
+                    self.state.close_popovers();
+                } else if self.state.center_view == CenterView::Settings {
+                    self.state.close_settings();
+                } else {
+                    self.state.status_banner = None;
+                    self.state.composer_selected_all = false;
+                }
                 cx.notify();
             }
             "enter" | "return" => {
@@ -1200,6 +1523,9 @@ mod tests {
             agent,
             model: None,
             state: AgentState::Idle,
+            role: xqcode_proto::SessionRole::default(),
+            task_summary: None,
+            meeting_orchestrator_id: None,
             parent_id: None,
             children: Vec::new(),
             die_with_parent: false,
@@ -1395,5 +1721,382 @@ mod tests {
         vcx.simulate_keystrokes("t e r m");
         vcx.simulate_keystrokes("enter");
         app.read_with(vcx, |app, _| assert!(!app.state.command_palette_open));
+    }
+
+    #[gpui::test]
+    fn renders_new_agent_settings_live_preview_and_context_menus_cleanly(cx: &mut TestAppContext) {
+        let (app, cx) = cx.add_window_view(XqcodeApp::new_headless_test);
+        let ws = app.read_with(cx, |app, _| app.state.workspace_path.clone());
+        let second_ws = format!("{ws}/subproject");
+
+        // 1. Seed providers, a second project, and both GUI + Terminal sessions.
+        let gui_sess = make_session(&ws, SessionMode::Gui, AgentKind::Agy, "Polish desktop UI");
+        let term_sess = make_session(&ws, SessionMode::Terminal, AgentKind::Shell, "zsh (xqc)");
+        let gui_id = gui_sess.id;
+        let term_id = term_sess.id;
+
+        app.update(cx, |app, cx| {
+            app.state.add_or_select_project(second_ws.clone());
+            app.state.add_or_select_project(ws.clone());
+            app.bridge
+                .push_local_notification(BridgeNotification::ConnectionChanged(true));
+            app.bridge
+                .push_local_notification(BridgeNotification::ProvidersLoaded(vec![
+                    ProviderStatus {
+                        agent: AgentKind::Agy,
+                        binary_name: "agy".to_string(),
+                        installed: true,
+                        binary_path: Some("/usr/local/bin/agy".to_string()),
+                        version: Some("1.5.30".to_string()),
+                    },
+                    ProviderStatus {
+                        agent: AgentKind::Claude,
+                        binary_name: "claude".to_string(),
+                        installed: true,
+                        binary_path: Some("/usr/local/bin/claude".to_string()),
+                        version: Some("2.1.0".to_string()),
+                    },
+                ]));
+            app.bridge
+                .push_local_notification(BridgeNotification::SessionsLoaded(vec![
+                    gui_sess.clone(),
+                    term_sess.clone(),
+                ]));
+            assert!(app.drain_bridge_notifications());
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+
+        // 2. NewAgent page in Chat mode + Project dropdown + Model/Effort popover.
+        app.update(cx, |app, cx| {
+            app.open_new_agent(Some(ws.clone()), SessionMode::Gui, cx);
+            app.toggle_project_menu(cx);
+            assert!(app.state.project_menu_open);
+            assert!(!app.state.model_menu_open);
+        });
+        cx.refresh().unwrap();
+
+        app.update(cx, |app, cx| {
+            app.set_new_agent_project(Some(second_ws.clone()), cx);
+            assert!(!app.state.project_menu_open);
+            assert_eq!(app.state.new_agent_project.as_deref(), Some(second_ws.as_str()));
+
+            app.toggle_model_menu(cx);
+            assert!(app.state.model_menu_open);
+        });
+        cx.refresh().unwrap();
+
+        app.update(cx, |app, cx| {
+            app.set_effort(EffortLevel::Max, cx);
+            app.select_model(AgentKind::Claude, "claude-opus-5-5".to_string(), cx);
+            assert!(!app.state.model_menu_open);
+            assert_eq!(app.state.selected_provider, AgentKind::Claude);
+            assert_eq!(app.state.selected_model_id, "claude-opus-5-5");
+            assert_eq!(app.state.selected_effort, EffortLevel::Max);
+        });
+        cx.refresh().unwrap();
+
+        // 3. NewAgent page in Terminal mode: Enter launches default Login Shell (zsh) immediately
+        //    in resolved_new_agent_workspace(), and typing does not mutate hidden composer_text.
+        app.update(cx, |app, cx| {
+            app.state.composer_clear();
+            app.set_new_agent_mode(SessionMode::Terminal, cx);
+            let _ = app.bridge.take_recorded_requests();
+        });
+        cx.refresh().unwrap();
+
+        let vcx: &mut VisualTestContext = cx;
+        vcx.simulate_keystrokes("a b c");
+        app.read_with(vcx, |app, _| {
+            assert!(
+                app.state.composer_text.is_empty(),
+                "typing on NewAgent Terminal mode must not mutate hidden composer_text"
+            );
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.refresh().unwrap();
+
+        let term_requests = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        assert!(term_requests.iter().any(|r| matches!(
+            r,
+            DaemonRequest::CreateSession {
+                workspace_path,
+                mode: SessionMode::Terminal,
+                agent: AgentKind::Shell,
+                ..
+            } if workspace_path == &second_ws
+        )));
+
+        // 4. Settings page: General (Mega Mode toggle + typing doesn't mutate composer)
+        //    and Terminal (theme/font/size/line-height/cursor/bold-as-bright + live preview).
+        app.update(vcx, |app, cx| {
+            app.state.composer_clear();
+            app.open_settings(SettingsTab::General, cx);
+            assert_eq!(app.state.center_view, CenterView::Settings);
+            assert_eq!(app.state.settings_tab, SettingsTab::General);
+            assert!(app.state.general_prefs.mega_mode);
+        });
+        vcx.refresh().unwrap();
+
+        // Typing while in Settings must not mutate composer_text in the background.
+        vcx.simulate_keystrokes("x y z");
+        app.read_with(vcx, |app, _| {
+            assert!(
+                app.state.composer_text.is_empty(),
+                "typing in Settings must not mutate composer_text"
+            );
+        });
+
+        app.update(vcx, |app, cx| {
+            app.toggle_mega_mode(cx);
+            assert!(!app.state.general_prefs.mega_mode);
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.open_settings(SettingsTab::Terminal, cx);
+            assert_eq!(app.state.settings_tab, SettingsTab::Terminal);
+            app.set_terminal_theme("dracula", cx);
+            app.set_terminal_font("FiraCode Nerd Font", cx);
+            app.adjust_font_size(2.0, cx);
+            app.set_line_height(1.45, cx);
+            app.set_cursor_style(CursorStyle::Bar, cx);
+            app.toggle_bold_as_bright(cx);
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.set_cursor_style(CursorStyle::Underline, cx);
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.terminal_prefs.theme_id, "dracula");
+            assert_eq!(app.state.terminal_prefs.font_family, "FiraCode Nerd Font");
+            assert_eq!(app.state.terminal_prefs.cursor_style, CursorStyle::Underline);
+            assert!(!app.state.terminal_prefs.bold_as_bright);
+            assert!(app.last_viewport_size.0 > 0.0 && app.last_viewport_size.1 > 0.0);
+        });
+
+        // Escape closes Settings cleanly.
+        vcx.simulate_keystrokes("escape");
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert_ne!(app.state.center_view, CenterView::Settings);
+        });
+
+        // 5. Right-click SidebarContextMenu rendering for both Thread and Project targets,
+        //    including extreme coordinates near viewport edge (dynamic clamping without panic).
+        app.update(vcx, |app, cx| {
+            app.state
+                .open_context_menu(9999.0, 9999.0, ContextMenuTarget::Thread(gui_id));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.state
+                .open_context_menu(9999.0, 9999.0, ContextMenuTarget::Thread(term_id));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.state
+                .open_context_menu(12.0, 9999.0, ContextMenuTarget::Project(ws.clone()));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.close_popovers(cx);
+            assert!(app.state.context_menu.is_none());
+        });
+        vcx.refresh().unwrap();
+
+        // 6. Verify click-outside dismissal on both project-dropdown-menu and model-effort-popover.
+        app.update(vcx, |app, cx| {
+            app.open_new_agent(Some(ws.clone()), SessionMode::Gui, cx);
+            app.toggle_project_menu(cx);
+            assert!(app.state.project_menu_open);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_click(gpui::point(gpui::px(10.0), gpui::px(10.0)), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert!(
+                !app.state.project_menu_open,
+                "clicking outside project-dropdown-menu must close it"
+            );
+        });
+
+        app.update(vcx, |app, cx| {
+            app.toggle_model_menu(cx);
+            assert!(app.state.model_menu_open);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_click(gpui::point(gpui::px(10.0), gpui::px(10.0)), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert!(
+                !app.state.model_menu_open,
+                "clicking outside model-effort-popover must close it"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn renders_hierarchical_orchestrator_children_agent_icons_and_meetings(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = "/tmp/xqcode-swarm-tree".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            );
+            app.state.providers = vec![
+                xqcode_proto::ProviderStatus {
+                    agent: AgentKind::Agy,
+                    binary_name: "agy".into(),
+                    installed: true,
+                    binary_path: Some("/usr/local/bin/agy".into()),
+                    version: Some("1.5.30".into()),
+                },
+                xqcode_proto::ProviderStatus {
+                    agent: AgentKind::Claude,
+                    binary_name: "claude".into(),
+                    installed: true,
+                    binary_path: Some("/usr/local/bin/claude".into()),
+                    version: Some("1.0".into()),
+                },
+                xqcode_proto::ProviderStatus {
+                    agent: AgentKind::Codex,
+                    binary_name: "codex".into(),
+                    installed: true,
+                    binary_path: Some("/usr/local/bin/codex".into()),
+                    version: Some("1.0".into()),
+                },
+            ];
+            app
+        });
+
+        let mut orch = make_session(&ws, SessionMode::Gui, AgentKind::Agy, "swarm-root");
+        orch.role = SessionRole::Orchestrator;
+        let orch_id = orch.id;
+
+        let mut w1 = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "worker-1 (claude)");
+        w1.role = SessionRole::Worker;
+        w1.parent_id = Some(orch_id);
+        let w1_id = w1.id;
+
+        let mut w2 = make_session(&ws, SessionMode::Gui, AgentKind::Codex, "worker-2 (codex)");
+        w2.role = SessionRole::Worker;
+        w2.parent_id = Some(orch_id);
+
+        let mut meeting = make_session(
+            &ws,
+            SessionMode::Gui,
+            AgentKind::Agy,
+            "Emergency Meeting: blockers",
+        );
+        meeting.role = SessionRole::Meeting;
+        meeting.meeting_orchestrator_id = Some(orch_id);
+        let meeting_id = meeting.id;
+
+        app.update(vcx, |app, cx| {
+            app.state
+                .apply_bridge_notification(BridgeNotification::SessionsLoaded(vec![
+                    orch.clone(),
+                    w1.clone(),
+                    w2.clone(),
+                ]));
+            app.select_session(orch_id, cx);
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            let roots = app.state.root_sessions_for_project(&ws);
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].id, orch_id);
+            let children = app.state.child_sessions_of(orch_id);
+            assert_eq!(children.len(), 2);
+            assert_eq!(
+                crate::theme::thread_agent_badge(AgentKind::Claude, SessionRole::Worker).0,
+                "C"
+            );
+            assert_eq!(
+                crate::theme::thread_agent_badge(AgentKind::Codex, SessionRole::Worker).0,
+                "X"
+            );
+            assert_eq!(
+                crate::theme::thread_agent_badge(AgentKind::Agy, SessionRole::Meeting).0,
+                "◎"
+            );
+        });
+
+        // Collapse and expand parent orchestrator cleanly.
+        app.update(vcx, |app, cx| {
+            app.toggle_parent_collapsed(orch_id, cx);
+            assert!(app.state.is_parent_collapsed(orch_id));
+        });
+        vcx.refresh().unwrap();
+        app.update(vcx, |app, cx| {
+            app.toggle_parent_collapsed(orch_id, cx);
+            assert!(!app.state.is_parent_collapsed(orch_id));
+        });
+        vcx.refresh().unwrap();
+
+        // Select child worker to verify breadcrumb rendering.
+        app.update(vcx, |app, cx| {
+            app.select_session(w1_id, cx);
+        });
+        vcx.refresh().unwrap();
+
+        // Back to orchestrator -> trigger Emergency Meeting RPC & simulate daemon SessionCreated.
+        app.update(vcx, |app, cx| {
+            app.select_session(orch_id, cx);
+            app.create_emergency_meeting(orch_id, Some("blocker triage".into()), cx);
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(reqs.iter().any(|r| matches!(
+                r,
+                DaemonRequest::CreateMeeting {
+                    orchestrator_id,
+                    ..
+                } if orchestrator_id == &orch_id
+            )));
+            app.state
+                .apply_bridge_notification(BridgeNotification::Event(
+                    DaemonEvent::SessionCreated {
+                        session: meeting.clone(),
+                    },
+                ));
+            // Sibling meeting sits at root level under the project and auto-focuses!
+            assert_eq!(app.state.selected_session_id, Some(meeting_id));
+            assert_eq!(app.state.root_sessions_for_project(&ws).len(), 2);
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // Launch orchestrated swarm from New Agent Swarm mode.
+        app.update(vcx, |app, cx| {
+            app.open_new_orchestrator_in_project(ws.clone(), cx);
+            assert!(app.state.launch_as_orchestrator);
+            app.state.composer_insert("ship v2 release");
+            app.submit_composer(cx);
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(reqs.iter().any(|r| matches!(
+                r,
+                DaemonRequest::StartOrchestratedSwarm {
+                    mission,
+                    worker_agents,
+                    ..
+                } if mission == "ship v2 release" && worker_agents.len() >= 2
+            )));
+        });
+        vcx.refresh().unwrap();
     }
 }
