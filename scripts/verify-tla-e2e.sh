@@ -105,6 +105,7 @@ echo "Workspace: $WS"
 
 wait_for_daemon
 wait_for_gui_connected
+gui_cmd "hide_right_panel"
 log_ok "Daemon & live xqcode-desktop GUI connected"
 
 # Register workspace project & verify doctor + Shepherd
@@ -223,7 +224,7 @@ log_case "TLA+ CASE 4: Split Panes, Mixed Chat+Terminal, Resize & SettingsPreser
 
 # Open Shepherd assistant & create a real interactive Terminal PTY session
 "$XQC" --socket "$SOCK" assistant --agent mock --workspace "$WS" --wait "Shepherd ready for TLA+ split proof" >/dev/null
-TERM_ID=$("$XQC" --socket "$SOCK" new --mode terminal --workspace "$WS" --label "TLA Split Terminal" --json | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+TERM_ID=$("$XQC" --socket "$SOCK" new --mode terminal --agent shell --workspace "$WS" --label "TLA Split Terminal" --json | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
 # Send colored output to live PTY via xqc-mcp
 printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xqcode_send_terminal_input","arguments":{"session_id":"%s","input":"printf \"\\\\033[1;32m[xQcode TLA+] Live ANSI Terminal Pane Active\\\\033[0m\\\\n\" && ls -la\\n"}}}\n' "$TERM_ID" | XQCODE_SOCKET="$SOCK" "$XQC_MCP" >/dev/null
 

@@ -2396,6 +2396,11 @@ impl XqcodeApp {
                 self.open_settings(tab, cx);
             }
             "close_settings" => self.close_settings(cx),
+            "hide_right_panel" => {
+                self.state.right_panel_open = false;
+                self.resize_visible_terminals();
+                cx.notify();
+            }
             "quit" => return true,
             _ => {}
         }

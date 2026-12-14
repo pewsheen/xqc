@@ -63,7 +63,7 @@ jobs:
           export XQCODE_WORKSPACE=/tmp/xqcode-tla-e2e/workspace
           export XQCODE_TLA_CMD_FILE=/tmp/xqcode-tla-e2e/gui_cmds.txt
           export XQCODE_TLA_STATE_FILE=/tmp/xqcode-tla-e2e/gui_state.json
-          export XQCODE_WINDOW_BOUNDS="0,0,1000,900"
+          export XQCODE_WINDOW_BOUNDS="0,0,1040,900"
           export XQCODE_BIN_DIR="$(pwd)/target/debug"
           export XQCODE_TLA_STEP_DELAY="1.5"
           : > "$XQCODE_TLA_CMD_FILE"
@@ -95,7 +95,7 @@ jobs:
             WIN_ID=$(xdotool search --name "xQcode" 2>/dev/null | head -n 1 || true)
             if [[ -n "$WIN_ID" ]]; then
               xdotool windowmove "$WIN_ID" 0 0 || true
-              xdotool windowsize "$WIN_ID" 1000 900 || true
+              xdotool windowsize "$WIN_ID" 1040 900 || true
               break
             fi
             sleep 0.3
@@ -111,7 +111,7 @@ jobs:
           # Run live TLA+ E2E verification visibly inside xterm on right (1004,0 436x900)
           set +e
           xterm -fa "DejaVu Sans Mono" -fs 9.5 -bg "#0d1017" -fg "#e2e8f0" \
-            -geometry 62x56+1004+0 -T "xQcode Live TLA+ CLI Verification" \
+            -geometry 54x56+1044+0 -T "xQcode Live TLA+ CLI Verification" \
             -e bash -lc "
               echo '=== Official TLC Model Checker Summary ===';
               grep -E 'Model checking completed|states generated|No error' /tmp/tlc_output.log || true;
