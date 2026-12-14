@@ -35,12 +35,13 @@ VARIABLES
     redeemCount,        \* [Tickets -> Nat] (must never exceed 1)
     deviceState,        \* [Devices -> DeviceStates]
     deviceTicket,       \* [Devices -> Tickets \cup {"None"}]
-    lastAuthSucceeded,  \* BOOLEAN outcome of last RPC auth attempt
-    lastAuthDevice      \* Devices \cup {"None"}
+    lastAuthSucceeded,  \* BOOLEAN outcome of last RPC auth attempt (cleared on RevokeDevice)
+    lastAuthDevice,     \* Devices \cup {"None"}
+    unauthorizedAuth    \* Monotonic flag: TRUE iff a non-Active device EVER authenticated an RPC
 
 vars == <<
     now, ticketState, ticketExpiry, redeemCount,
-    deviceState, deviceTicket, lastAuthSucceeded, lastAuthDevice
+    deviceState, deviceTicket, lastAuthSucceeded, lastAuthDevice, unauthorizedAuth
 >>
 
 Symmetry == Permutations(Tickets) \cup Permutations(Devices)
@@ -57,6 +58,7 @@ Init ==
     /\ deviceTicket = [d \in Devices |-> "None"]
     /\ lastAuthSucceeded = FALSE
     /\ lastAuthDevice = "None"
+    /\ unauthorizedAuth = FALSE
 
 -----------------------------------------------------------------------------
 (* Actions *)
@@ -69,7 +71,7 @@ Tick ==
            IF ticketState[t] = "Active" /\ ticketExpiry[t] <= now + 1
            THEN "Expired"
            ELSE ticketState[t]]
-    /\ UNCHANGED <<ticketExpiry, redeemCount, deviceState, deviceTicket, lastAuthSucceeded, lastAuthDevice>>
+    /\ UNCHANGED <<ticketExpiry, redeemCount, deviceState, deviceTicket, lastAuthSucceeded, lastAuthDevice, unauthorizedAuth>>
 
 \* Create a new single-use pairing ticket with future expiry.
 CreateTicket(t, exp) ==
@@ -78,7 +80,7 @@ CreateTicket(t, exp) ==
     /\ exp \in (now + 1)..MaxTime
     /\ ticketState' = [ticketState EXCEPT ![t] = "Active"]
     /\ ticketExpiry' = [ticketExpiry EXCEPT ![t] = exp]
-    /\ UNCHANGED <<now, redeemCount, deviceState, deviceTicket, lastAuthSucceeded, lastAuthDevice>>
+    /\ UNCHANGED <<now, redeemCount, deviceState, deviceTicket, lastAuthSucceeded, lastAuthDevice, unauthorizedAuth>>
 
 \* Redeem a valid, unexpired, unredeemed ticket -> atomically marks Redeemed & pairs device.
 RedeemTicketSuccess(t, d) ==
@@ -91,7 +93,7 @@ RedeemTicketSuccess(t, d) ==
     /\ redeemCount' = [redeemCount EXCEPT ![t] = redeemCount[t] + 1]
     /\ deviceState' = [deviceState EXCEPT ![d] = "Active"]
     /\ deviceTicket' = [deviceTicket EXCEPT ![d] = t]
-    /\ UNCHANGED <<now, ticketExpiry, lastAuthSucceeded, lastAuthDevice>>
+    /\ UNCHANGED <<now, ticketExpiry, lastAuthSucceeded, lastAuthDevice, unauthorizedAuth>>
 
 \* Attempt to replay a Redeemed/Expired/Unused ticket -> rejected, state unchanged.
 RedeemTicketRejected(t, d) ==
@@ -100,18 +102,22 @@ RedeemTicketRejected(t, d) ==
     /\ (ticketState[t] /= "Active" \/ now >= ticketExpiry[t])
     /\ UNCHANGED vars
 
-\* Revoke an active paired device immediately.
+\* Revoke an active paired device immediately (invalidates any prior active auth session).
 RevokeDevice(d) ==
     /\ d \in Devices
     /\ deviceState[d] = "Active"
     /\ deviceState' = [deviceState EXCEPT ![d] = "Revoked"]
-    /\ UNCHANGED <<now, ticketState, ticketExpiry, redeemCount, deviceTicket, lastAuthSucceeded, lastAuthDevice>>
+    /\ lastAuthSucceeded' = IF lastAuthDevice = d THEN FALSE ELSE lastAuthSucceeded
+    /\ UNCHANGED <<now, ticketState, ticketExpiry, redeemCount, deviceTicket, lastAuthDevice, unauthorizedAuth>>
 
 \* Device sends an authenticated HTTP RPC; succeeds ONLY iff deviceState[d] = "Active".
 AuthenticateRpc(d) ==
     /\ d \in Devices
-    /\ lastAuthDevice' = d
-    /\ lastAuthSucceeded' = (deviceState[d] = "Active")
+    /\ LET ok == (deviceState[d] = "Active")
+       IN
+        /\ lastAuthDevice' = d
+        /\ lastAuthSucceeded' = ok
+        /\ unauthorizedAuth' = (unauthorizedAuth \/ (ok /\ deviceState[d] /= "Active"))
     /\ UNCHANGED <<now, ticketState, ticketExpiry, redeemCount, deviceState, deviceTicket>>
 
 -----------------------------------------------------------------------------
@@ -139,6 +145,7 @@ TypeOK ==
     /\ deviceTicket \in [Devices -> Tickets \cup {"None"}]
     /\ lastAuthSucceeded \in BOOLEAN
     /\ lastAuthDevice \in Devices \cup {"None"}
+    /\ unauthorizedAuth \in BOOLEAN
 
 \* Invariant 1: Every pairing ticket can be redeemed AT MOST ONCE.
 PairingSingleUse ==
@@ -164,7 +171,8 @@ PairedDeviceHasRedeemedTicket ==
 
 \* Invariant 5: Revoked or unpaired devices can NEVER authenticate an RPC.
 RevokedDeviceDenied ==
-    lastAuthSucceeded =>
-        (lastAuthDevice \in Devices /\ deviceState[lastAuthDevice] = "Active")
+    /\ ~unauthorizedAuth
+    /\ (lastAuthSucceeded =>
+            (lastAuthDevice \in Devices /\ deviceState[lastAuthDevice] = "Active"))
 
 =============================================================================
