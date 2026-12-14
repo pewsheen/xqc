@@ -50,7 +50,7 @@ jobs:
 
       - name: Build xqcd, xqc, xqc-mcp, and xqcode-desktop (Linux X11/Vulkan)
         run: |
-          cargo build --locked --bin xqcd --bin xqc --bin xqc-mcp --bin xqcode-desktop
+          cargo build --bin xqcd --bin xqc --bin xqc-mcp --bin xqcode-desktop
 
       - name: Run Live Desktop App + CLI TLA+ Cases & Record Video
         run: |
