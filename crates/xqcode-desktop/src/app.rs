@@ -2292,6 +2292,115 @@ impl XqcodeApp {
         }
         AgentKind::Agy
     }
+
+    /// JSON state snapshot used by live TLA+ end-to-end verification harnesses.
+    pub fn tla_state_snapshot(&self) -> serde_json::Value {
+        let leaf_ids = self.state.leaf_pane_ids();
+        let focused = self.state.focused_pane_id;
+        let focused_valid = leaf_ids.contains(&focused);
+        let active_ids: std::collections::HashSet<SessionId> =
+            self.state.sessions.iter().map(|s| s.id).collect();
+        let mut pane_sessions = serde_json::Map::new();
+        let mut dangling = Vec::new();
+        let mut area_sum = 0.0_f64;
+        for pane_id in &leaf_ids {
+            let (wf, hf) = self.state.pane_width_height_fraction(*pane_id);
+            area_sum += f64::from(wf) * f64::from(hf);
+            if let Some(sess) = self.state.pane_session(*pane_id) {
+                pane_sessions.insert(
+                    pane_id.0.to_string(),
+                    serde_json::Value::String(sess.id.to_string()),
+                );
+                if !active_ids.contains(&sess.id) {
+                    dangling.push(sess.id.to_string());
+                }
+            } else {
+                pane_sessions.insert(pane_id.0.to_string(), serde_json::Value::Null);
+            }
+        }
+        let mut raw_ratios = Vec::new();
+        self.state.split_root.split_ratios(&mut raw_ratios);
+        let split_ratios: Vec<f32> = raw_ratios.into_iter().map(|(_, r)| r).collect();
+        serde_json::json!({
+            "connected": self.state.daemon_connected,
+            "session_count": self.state.sessions.len(),
+            "session_ids": self.state.sessions.iter().map(|s| s.id.to_string()).collect::<Vec<_>>(),
+            "pane_count": leaf_ids.len(),
+            "leaf_pane_ids": leaf_ids.iter().map(|p| p.0.to_string()).collect::<Vec<_>>(),
+            "focused_pane_id": focused.0.to_string(),
+            "focused_pane_valid": focused_valid,
+            "pane_sessions": pane_sessions,
+            "dangling_pane_sessions": dangling,
+            "split_ratios": split_ratios,
+            "area_fraction_sum": area_sum,
+            "settings_open": self.state.center_view == CenterView::Settings,
+            "settings_tab": format!("{:?}", self.state.settings_tab),
+            "one_for_all_enabled": self.state.one_for_all.enabled,
+            "shared_memories_count": self.state.shared_memories.len(),
+            "assistant_label": self.state.assistant_session().map(|s| s.label.clone()),
+        })
+    }
+
+    /// Execute one opt-in verification driver line (only invoked when `XQCODE_TLA_CMD_FILE` is set).
+    /// Returns `true` if the driver requested app exit.
+    pub fn apply_tla_driver_command(&mut self, line: &str, cx: &mut Context<Self>) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        let mut parts = trimmed.splitn(2, ' ');
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().map(str::trim).unwrap_or("");
+        match cmd {
+            "snapshot" => {}
+            "banner" => {
+                self.state.status_banner = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                cx.notify();
+            }
+            "open_assistant" => self.open_assistant(cx),
+            "select_session" => {
+                if let Ok(uuid) = Uuid::parse_str(arg) {
+                    self.select_session(uuid, cx);
+                }
+            }
+            "split_right" => {
+                let sid = Uuid::parse_str(arg).ok();
+                self.split_focused_pane(SplitAxis::Horizontal, sid, cx);
+            }
+            "split_down" => {
+                let sid = Uuid::parse_str(arg).ok();
+                self.split_focused_pane(SplitAxis::Vertical, sid, cx);
+            }
+            "resize_first_split" => {
+                if let Ok(ratio) = arg.parse::<f32>()
+                    && let Some(split_id) = self.state.split_node_ids().first().copied()
+                {
+                    self.set_split_ratio(split_id, ratio, cx);
+                }
+            }
+            "equalize_splits" => self.equalize_splits(cx),
+            "close_focused_pane" => {
+                self.close_focused_pane(cx);
+            }
+            "focus_next_pane" => self.cycle_focus_pane(true, cx),
+            "open_settings" => {
+                let tab = match arg.to_ascii_lowercase().as_str() {
+                    "models" => SettingsTab::Models,
+                    "terminal" => SettingsTab::Terminal,
+                    _ => SettingsTab::General,
+                };
+                self.open_settings(tab, cx);
+            }
+            "close_settings" => self.close_settings(cx),
+            "quit" => return true,
+            _ => {}
+        }
+        false
+    }
 }
 
 fn extract_printable_input(event: &KeyDownEvent) -> Option<String> {

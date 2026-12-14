@@ -1,0 +1,150 @@
+name: TLA+ Formal & Live App Video Verification
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tla-tlc-and-live-app-video:
+    name: TLC Model Check + Live xQcode Desktop & CLI Video Proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository (SHA-pinned)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Run Official TLA+ TLC Model Checker
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "==> [TLC 1/2] Joint Part 1 + Part 2 (XqcodeStateMachine.cfg)" | tee /tmp/tlc_output.log
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config verification/tla/XqcodeStateMachine.cfg \
+            verification/tla/XqcodeStateMachine.tla | tee -a /tmp/tlc_output.log
+          echo "==> [TLC 2/2] 3-Session Transitive Cascade (XqcodeCascade3.cfg)" | tee -a /tmp/tlc_output.log
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config verification/tla/XqcodeCascade3.cfg \
+            verification/tla/XqcodeStateMachine.tla | tee -a /tmp/tlc_output.log
+
+      - name: Install Linux X11, Vulkan software driver (lavapipe), Xvfb, and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libasound2-dev pkg-config \
+            mesa-vulkan-drivers vulkan-tools \
+            xvfb openbox x11-xserver-utils wmctrl xdotool xterm ffmpeg fonts-dejavu-core
+
+      - name: Install Rust stable toolchain
+        run: rustup update stable && rustup default stable
+
+      - name: Build xqcd, xqc, xqc-mcp, and xqcode-desktop (Linux X11/Vulkan)
+        run: |
+          cargo build --locked --bin xqcd --bin xqc --bin xqc-mcp --bin xqcode-desktop
+
+      - name: Run Live Desktop App + CLI TLA+ Cases & Record Video
+        run: |
+          set -euo pipefail
+          chmod +x scripts/verify-tla-e2e.sh
+          mkdir -p /tmp/xqcode-tla-e2e/workspace
+          export DISPLAY=:99
+          export XQCODE_SOCKET=/tmp/xqcode-tla-e2e/xqcd.sock
+          export XQCODE_DB=/tmp/xqcode-tla-e2e/ledger.db
+          export XQCODE_WORKSPACE=/tmp/xqcode-tla-e2e/workspace
+          export XQCODE_TLA_CMD_FILE=/tmp/xqcode-tla-e2e/gui_cmds.txt
+          export XQCODE_TLA_STATE_FILE=/tmp/xqcode-tla-e2e/gui_state.json
+          export XQCODE_WINDOW_BOUNDS="0,0,1000,900"
+          export XQCODE_BIN_DIR="$(pwd)/target/debug"
+          export XQCODE_TLA_STEP_DELAY="1.5"
+          : > "$XQCODE_TLA_CMD_FILE"
+
+          if [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          fi
+
+          Xvfb :99 -screen 0 1440x900x24 -ac +extension GLX +render -noreset >/tmp/xqcode-tla-e2e/xvfb.log 2>&1 &
+          XVFB_PID=$!
+          sleep 1.2
+          xsetroot -solid "#0b0e14"
+          openbox >/tmp/xqcode-tla-e2e/openbox.log 2>&1 &
+          WM_PID=$!
+          sleep 0.8
+
+          # Start persistent xqcd daemon
+          "$XQCODE_BIN_DIR/xqcd" serve --socket "$XQCODE_SOCKET" --db "$XQCODE_DB" --workspace "$XQCODE_WORKSPACE" >/tmp/xqcode-tla-e2e/xqcd.log 2>&1 &
+          echo $! > /tmp/xqcode-tla-e2e/xqcd.pid
+          sleep 0.8
+
+          # Start real xQcode GPUI desktop app on left (0,0 1000x900)
+          "$XQCODE_BIN_DIR/xqcode-desktop" >/tmp/xqcode-tla-e2e/desktop.log 2>&1 &
+          DESKTOP_PID=$!
+          sleep 2.5
+
+          # Pin desktop window cleanly to left side (0,0 1000x900)
+          for _ in $(seq 1 20); do
+            WIN_ID=$(xdotool search --name "xQcode" 2>/dev/null | head -n 1 || true)
+            if [[ -n "$WIN_ID" ]]; then
+              xdotool windowmove "$WIN_ID" 0 0 || true
+              xdotool windowsize "$WIN_ID" 1000 900 || true
+              break
+            fi
+            sleep 0.3
+          done
+
+          # Start ffmpeg x11grab recording of the full 1440x900 live desktop + CLI display
+          ffmpeg -y -f x11grab -framerate 20 -video_size 1440x900 -i :99 \
+            -c:v libx264 -preset fast -crf 22 -pix_fmt yuv420p \
+            /tmp/tla_app_verification.mp4 >/tmp/xqcode-tla-e2e/ffmpeg.log 2>&1 &
+          FFMPEG_PID=$!
+          sleep 1.0
+
+          # Run live TLA+ E2E verification visibly inside xterm on right (1004,0 436x900)
+          set +e
+          xterm -fa "DejaVu Sans Mono" -fs 9.5 -bg "#0d1017" -fg "#e2e8f0" \
+            -geometry 62x56+1004+0 -T "xQcode Live TLA+ CLI Verification" \
+            -e bash -lc "
+              echo '=== Official TLC Model Checker Summary ===';
+              grep -E 'Model checking completed|states generated|No error' /tmp/tlc_output.log || true;
+              echo '';
+              ./scripts/verify-tla-e2e.sh 2>&1 | tee /tmp/tla_e2e.log;
+              RC=\${PIPESTATUS[0]};
+              echo \$RC > /tmp/xqcode-tla-e2e/e2e_rc;
+              sleep 2.0;
+              exit \$RC
+            "
+          XTERM_RC=$?
+          set -e
+
+          sleep 1.0
+          kill -INT "$FFMPEG_PID" 2>/dev/null || true
+          wait "$FFMPEG_PID" 2>/dev/null || true
+          kill "$DESKTOP_PID" "$WM_PID" "$XVFB_PID" 2>/dev/null || true
+
+          ls -lh /tmp/tla_app_verification.mp4
+          cat /tmp/tla_e2e.log || true
+          echo "=== desktop.log ==="
+          tail -n 40 /tmp/xqcode-tla-e2e/desktop.log || true
+          E2E_RC=$(cat /tmp/xqcode-tla-e2e/e2e_rc 2>/dev/null || echo "$XTERM_RC")
+          exit "$E2E_RC"
+
+      - name: Upload Live Verification Video & TLC Logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tla-live-app-video-proof
+          path: |
+            /tmp/tla_app_verification.mp4
+            /tmp/tlc_output.log
+            /tmp/tla_e2e.log
+            /tmp/xqcode-tla-e2e/desktop.log
+            /tmp/xqcode-tla-e2e/xqcd.log

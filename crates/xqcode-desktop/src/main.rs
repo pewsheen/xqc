@@ -48,7 +48,8 @@ fn open_or_focus_main_window(cx: &mut App, open_settings_after: bool) {
         return;
     }
 
-    let bounds = Bounds::centered(None, size(px(1380.0), px(880.0)), cx);
+    let bounds = parse_env_window_bounds()
+        .unwrap_or_else(|| Bounds::centered(None, size(px(1380.0), px(880.0)), cx));
     let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -74,10 +75,72 @@ fn open_or_focus_main_window(cx: &mut App, open_settings_after: bool) {
             let _ = cx.update(|cx| {
                 cx.set_global(GlobalMainWindow(Some(handle)));
             });
+            if let Ok(cmd_path) = std::env::var("XQCODE_TLA_CMD_FILE")
+                && !cmd_path.trim().is_empty()
+            {
+                let state_path = std::env::var("XQCODE_TLA_STATE_FILE").ok();
+                let mut processed_lines: usize = 0;
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(80))
+                        .await;
+                    let content = std::fs::read_to_string(&cmd_path).unwrap_or_default();
+                    let all_lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+                    let mut should_quit = false;
+                    let mut ran_any = false;
+                    if all_lines.len() > processed_lines {
+                        let pending = all_lines[processed_lines..].to_vec();
+                        processed_lines = all_lines.len();
+                        let _ = handle.update(cx, |app, _, cx| {
+                            for line in &pending {
+                                if app.apply_tla_driver_command(line, cx) {
+                                    should_quit = true;
+                                }
+                                ran_any = true;
+                            }
+                        });
+                    }
+                    if let Some(ref sp) = state_path
+                        && (ran_any || !std::path::Path::new(sp).exists())
+                    {
+                        let snap = handle
+                            .read_with(cx, |app, _| app.tla_state_snapshot())
+                            .ok();
+                        if let Some(val) = snap
+                            && let Ok(text) = serde_json::to_string_pretty(&val)
+                        {
+                            let tmp = format!("{sp}.tmp");
+                            if std::fs::write(&tmp, text).is_ok() {
+                                let _ = std::fs::rename(&tmp, sp);
+                            }
+                        }
+                    }
+                    if should_quit {
+                        let _ = cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            }
         }
     })
     .detach();
     cx.activate(true);
+}
+
+fn parse_env_window_bounds() -> Option<Bounds<gpui::Pixels>> {
+    let raw = std::env::var("XQCODE_WINDOW_BOUNDS").ok()?;
+    let nums: Vec<f32> = raw
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f32>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 100.0 && nums[3] > 100.0 {
+        Some(Bounds::new(
+            point(px(nums[0]), px(nums[1])),
+            size(px(nums[2]), px(nums[3])),
+        ))
+    } else {
+        None
+    }
 }
 
 fn open_settings_in_main_window(cx: &mut App) {
