@@ -14,7 +14,8 @@ pub use agy::{AgyAdapter, parse_agy_output_line};
 pub use claude::{ClaudeAdapter, parse_claude_ndjson_line};
 pub use codex::{CodexAdapter, parse_codex_ndjson_line};
 pub use discovery::{
-    discover_providers_fast, discover_providers_with_versions, find_binary_in_path,
+    discover_providers_fast, discover_providers_live, discover_providers_with_versions,
+    find_binary_in_path,
 };
 pub use handoff::build_handoff_packet;
 pub use mock::MockAdapter;

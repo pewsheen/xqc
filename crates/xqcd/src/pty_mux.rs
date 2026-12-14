@@ -278,6 +278,7 @@ impl PtyManager {
         let initial_agent = detect_agent_from_command(&command.join(" "));
         let detected_agent = Arc::new(Mutex::new(initial_agent));
         let last_explicit_osc7501 = Arc::new(Mutex::new(None));
+        let last_working_at = Arc::new(Mutex::new(None));
 
         let handle = Arc::new(PtySessionHandle {
             session_id,
@@ -301,6 +302,7 @@ impl PtyManager {
         let events_tx = self.events_tx.clone();
         let reader_detected = detected_agent.clone();
         let reader_osc7501 = last_explicit_osc7501.clone();
+        let reader_working_at = last_working_at.clone();
         let sessions = self.sessions.clone();
         let closed_sessions = self.closed_sessions.clone();
         let handle_weak = Arc::downgrade(&handle);
@@ -317,6 +319,7 @@ impl PtyManager {
                     closed_emitted,
                     reader_detected,
                     reader_osc7501,
+                    reader_working_at,
                     ledger,
                     events_tx,
                     sessions,
@@ -330,6 +333,7 @@ impl PtyManager {
             let watch_exited = handle.exited.clone();
             let watch_detected = detected_agent;
             let watch_osc7501 = last_explicit_osc7501;
+            let watch_working_at = last_working_at;
             let watch_ledger = self.ledger.clone();
             let watch_events = self.events_tx.clone();
             let _ = std::thread::Builder::new()
@@ -341,6 +345,7 @@ impl PtyManager {
                         watch_exited,
                         watch_detected,
                         watch_osc7501,
+                        watch_working_at,
                         watch_ledger,
                         watch_events,
                     );
@@ -425,6 +430,7 @@ fn run_pty_reader_loop(
     closed_emitted: Arc<AtomicBool>,
     detected_agent: Arc<Mutex<Option<AgentKind>>>,
     last_explicit_osc7501: Arc<Mutex<Option<Instant>>>,
+    last_working_at: Arc<Mutex<Option<Instant>>>,
     ledger: Arc<Ledger>,
     events_tx: broadcast::Sender<DaemonEvent>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<PtySessionHandle>>>>,
@@ -433,6 +439,7 @@ fn run_pty_reader_loop(
 ) {
     let mut osc_parser = OscStreamParser::new();
     let mut buf = [0u8; 8192];
+    let mut recent_plain = String::with_capacity(4096);
 
     loop {
         match reader.read(&mut buf) {
@@ -468,17 +475,35 @@ fn run_pty_reader_loop(
                 }
 
                 // When no explicit OSC 7501 arrived recently and a coding agent is active in this
-                // PTY, infer status transitions (working/blocked/quota) from stripped output.
+                // PTY, infer status transitions (working/thinking/approval/quota) from stripped output.
+                let plain_chunk = strip_ansi_sequences(chunk);
+                if !plain_chunk.trim().is_empty() {
+                    recent_plain.push(' ');
+                    recent_plain.push_str(&plain_chunk);
+                    if recent_plain.len() > 2048 {
+                        let mut cut = recent_plain.len() - 2048;
+                        while cut < recent_plain.len() && !recent_plain.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        recent_plain.drain(..cut);
+                    }
+                }
+
                 if !had_explicit_osc7501 {
                     let explicit_recent = last_explicit_osc7501
                         .lock()
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
                     if !explicit_recent {
                         let active_agent = *detected_agent.lock();
-                        if active_agent.is_some()
-                            && let Some(inferred) = infer_heuristic_state(chunk)
-                        {
-                            apply_inferred_state(&ledger, &events_tx, session_id, inferred);
+                        if active_agent.is_some() {
+                            let inferred = infer_heuristic_state_from_plain(&plain_chunk)
+                                .or_else(|| infer_heuristic_state_from_plain(&recent_plain));
+                            if let Some(state) = inferred {
+                                if matches!(state, AgentState::Working { .. }) {
+                                    *last_working_at.lock() = Some(Instant::now());
+                                }
+                                apply_inferred_state(&ledger, &events_tx, session_id, state);
+                            }
                         }
                     }
                 }
@@ -512,23 +537,11 @@ fn run_pty_reader_loop(
     });
 
     if !closed_emitted.swap(true, Ordering::SeqCst) {
-        if let Ok(Some(mut session)) = ledger.get_session(session_id)
-            && matches!(session.state, AgentState::Idle | AgentState::Working { .. })
+        if let Ok(Some(session)) = ledger.get_session(session_id)
+            && session.mode == xqcode_proto::SessionMode::Terminal
         {
-            session.state = if exit_code == Some(0) {
-                AgentState::Done {
-                    summary: Some("Process exited with status 0".to_string()),
-                }
-            } else {
-                let msg = status_opt
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "PTY process exited".to_string());
-                AgentState::Error { message: msg }
-            };
-            session.updated_at = Utc::now();
-            let _ = ledger.upsert_session(&session);
-            let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
+            // Remove exited terminal sessions from SQLite so closed shells never reappear on relaunch.
+            let _ = ledger.delete_session(session_id);
         }
 
         let _ = events_tx.send(DaemonEvent::SessionClosed {
@@ -547,6 +560,7 @@ fn run_process_tree_watcher(
     exited: Arc<AtomicBool>,
     detected_agent: Arc<Mutex<Option<AgentKind>>>,
     last_explicit_osc7501: Arc<Mutex<Option<Instant>>>,
+    last_working_at: Arc<Mutex<Option<Instant>>>,
     ledger: Arc<Ledger>,
     events_tx: broadcast::Sender<DaemonEvent>,
 ) {
@@ -567,32 +581,69 @@ fn run_process_tree_watcher(
         );
 
         let found = find_descendant_agent(&sys, root);
+        let explicit_recent = last_explicit_osc7501
+            .lock()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+
         if found != prev_proc_agent {
             prev_proc_agent = found;
-            let explicit_recent = last_explicit_osc7501
-                .lock()
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
 
             if let Some(agent) = found {
                 *detected_agent.lock() = Some(agent);
+                *last_working_at.lock() = Some(Instant::now());
                 sync_launched_agent(&ledger, &events_tx, session_id, agent);
             } else {
                 let had_agent = detected_agent.lock().take();
-                if let Some(finished_agent) = had_agent
+                *last_working_at.lock() = None;
+                if let Some(_finished_agent) = had_agent
                     && !explicit_recent
                     && let Ok(Some(mut session)) = ledger.get_session(session_id)
-                    && matches!(
+                {
+                    let mut changed = false;
+                    if session.agent != AgentKind::Shell {
+                        session.agent = AgentKind::Shell;
+                        changed = true;
+                    }
+                    let dir_name = session
+                        .cwd
+                        .as_deref()
+                        .or(Some(session.workspace_path.as_str()))
+                        .and_then(|p| Path::new(p).file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("workspace");
+                    let shell_label = format!("shell ({dir_name})");
+                    if is_auto_generated_label(&session.label) && session.label != shell_label {
+                        session.label = shell_label;
+                        changed = true;
+                    }
+                    if matches!(
                         session.state,
                         AgentState::Working { .. } | AgentState::Blocked { .. }
-                    )
-                {
-                    session.state = AgentState::Done {
-                        summary: Some(format!("{} exited back to shell", finished_agent.as_str())),
-                    };
-                    session.updated_at = Utc::now();
-                    let _ = ledger.upsert_session(&session);
-                    let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
+                    ) {
+                        session.state = AgentState::Idle;
+                        changed = true;
+                    }
+                    if changed {
+                        session.updated_at = Utc::now();
+                        let _ = ledger.upsert_session(&session);
+                        let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
+                    }
                 }
+            }
+        } else if found.is_some() && !explicit_recent {
+            // If an interactive agent TUI stops emitting working/spinner activity for 3.5s,
+            // settle cleanly from `Working` back to `Idle` (ready for user input).
+            let settled = last_working_at
+                .lock()
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(3500));
+            if settled
+                && let Ok(Some(mut session)) = ledger.get_session(session_id)
+                && matches!(session.state, AgentState::Working { .. })
+            {
+                session.state = AgentState::Idle;
+                session.updated_at = Utc::now();
+                let _ = ledger.upsert_session(&session);
+                let _ = events_tx.send(DaemonEvent::SessionUpdated { session });
             }
         }
     }
@@ -927,8 +978,13 @@ pub(crate) fn clean_osc_title_and_infer_agent(
     (agent, cleaned, looks_working)
 }
 
+#[cfg(test)]
 pub(crate) fn infer_heuristic_state(raw_chunk: &[u8]) -> Option<AgentState> {
     let plain = strip_ansi_sequences(raw_chunk);
+    infer_heuristic_state_from_plain(&plain)
+}
+
+pub(crate) fn infer_heuristic_state_from_plain(plain: &str) -> Option<AgentState> {
     let trimmed = plain.trim();
     if trimmed.is_empty() {
         return None;
@@ -939,6 +995,8 @@ pub(crate) fn infer_heuristic_state(raw_chunk: &[u8]) -> Option<AgentState> {
         || lower.contains("too many requests")
         || lower.contains("rate limit")
         || lower.contains("usage limit")
+        || lower.contains("overloaded_error")
+        || lower.contains("quota exceeded")
         || lower.contains("http 429")
     {
         return Some(AgentState::Blocked {
@@ -951,27 +1009,85 @@ pub(crate) fn infer_heuristic_state(raw_chunk: &[u8]) -> Option<AgentState> {
     if lower.contains("[y/n]")
         || lower.contains("(y/n)")
         || lower.contains("do you want to proceed")
+        || lower.contains("do you want to")
+        || lower.contains("would you like to")
         || lower.contains("allow once")
+        || lower.contains("always allow")
+        || lower.contains("allow this")
+        || lower.contains("yes, allow")
         || lower.contains("approve tool")
+        || lower.contains("approve command")
+        || lower.contains("waiting for approval")
+        || lower.contains("waiting for your approval")
+        || lower.contains("permission required")
         || lower.contains("press enter to confirm")
+        || lower.contains("esc to cancel")
+        || lower.contains("confirm action")
     {
         return Some(AgentState::Blocked {
             kind: BlockedKind::Permission,
-            message: Some(truncate_snippet(trimmed, 140)),
+            message: Some("Waiting for approval".to_string()),
             resume_at: None,
         });
     }
 
-    let braille_spinner = [
+    let spinner_chars = [
         '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷',
+        '◐', '◓', '◑', '◒', '✻', '✽', '✶', '✢', '✳',
     ];
-    if trimmed.chars().any(|c| braille_spinner.contains(&c))
-        || lower.contains("thinking...")
-        || lower.contains("working...")
+    let has_spinner = trimmed.chars().any(|c| spinner_chars.contains(&c));
+
+    if lower.contains("thinking")
+        || lower.contains("reasoning")
+        || lower.contains("pondering")
+        || lower.contains("planning")
     {
         return Some(AgentState::Working {
             progress: None,
-            message: Some(truncate_snippet(trimmed, 100)),
+            message: Some("Thinking…".to_string()),
+        });
+    }
+
+    if lower.contains("searching")
+        || lower.contains("reading ")
+        || lower.contains("inspecting")
+    {
+        return Some(AgentState::Working {
+            progress: None,
+            message: Some("Reading files…".to_string()),
+        });
+    }
+
+    if lower.contains("editing ")
+        || lower.contains("writing ")
+        || lower.contains("patching ")
+    {
+        return Some(AgentState::Working {
+            progress: None,
+            message: Some("Editing code…".to_string()),
+        });
+    }
+
+    if lower.contains("running ")
+        || lower.contains("executing ")
+        || lower.contains("building ")
+        || lower.contains("testing ")
+    {
+        return Some(AgentState::Working {
+            progress: None,
+            message: Some("Running tool…".to_string()),
+        });
+    }
+
+    if has_spinner
+        || lower.contains("esc to interrupt")
+        || lower.contains("ctrl+c to interrupt")
+        || lower.contains("working...")
+        || lower.contains("generating")
+    {
+        return Some(AgentState::Working {
+            progress: None,
+            message: Some("Thinking…".to_string()),
         });
     }
 
@@ -987,10 +1103,18 @@ fn strip_ansi_sequences(bytes: &[u8]) -> String {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
+                    let mut final_byte = '\0';
                     for ch in chars.by_ref() {
                         if ('@'..='~').contains(&ch) {
+                            final_byte = ch;
                             break;
                         }
+                    }
+                    // Preserve word boundaries when TUIs use cursor-positioning CSI instead of spaces.
+                    if matches!(final_byte, 'C' | 'H' | 'f' | 'G' | 'd' | 'E' | 'F')
+                        && !out.ends_with(' ')
+                    {
+                        out.push(' ');
                     }
                 }
                 Some(']') => {
@@ -1085,6 +1209,28 @@ mod tests {
             infer_heuristic_state("⠋ Thinking about architecture".as_bytes()),
             Some(AgentState::Working { .. })
         ));
+        // TUI CSI cursor-forward (`\x1b[1C`) must preserve word spaces so prompts match!
+        assert!(matches!(
+            infer_heuristic_state(b"Do\x1b[1Cyou\x1b[1Cwant\x1b[1Cto\x1b[1Cproceed?"),
+            Some(AgentState::Blocked {
+                kind: BlockedKind::Permission,
+                ..
+            })
+        ));
+        assert!(matches!(
+            infer_heuristic_state("✻ Reading files in crates/".as_bytes()),
+            Some(AgentState::Working {
+                message: Some(ref m),
+                ..
+            }) if m.contains("Reading")
+        ));
+        assert!(matches!(
+            infer_heuristic_state(b"Running cargo test --workspace"),
+            Some(AgentState::Working {
+                message: Some(ref m),
+                ..
+            }) if m.contains("Running")
+        ));
     }
 
     #[test]
@@ -1177,6 +1323,7 @@ mod tests {
             model: None,
             state: AgentState::Idle,
             role: SessionRole::Standard,
+            knowledge_mode: xqcode_proto::KnowledgeMode::OneForAll,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id: None,

@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use xqcode_proto::{
-    ArtifactRef, ChatMessage, RemoteHostConfig, ReplaySeed, SessionId, SessionInfo, SwarmId,
-    SwarmRun,
+    ArtifactRef, ChatMessage, MemoryEntry, OneForAllConfig, ProjectRecord, RemoteHostConfig,
+    ReplaySeed, SessionId, SessionInfo, SwarmId, SwarmRun,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +151,33 @@ impl Ledger {
                 online INTEGER NOT NULL,
                 data_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS projects (
+                path TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                data_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_projects_updated
+                ON projects (updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS memory_entries (
+                id TEXT PRIMARY KEY,
+                mem_key TEXT NOT NULL,
+                workspace_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                data_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_updated
+                ON memory_entries (updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS kv_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
         Ok(Self {
@@ -222,6 +249,10 @@ impl Ledger {
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM quota_retries WHERE session_id = ?1",
+            params![&id_str],
+        )?;
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
             params![&id_str],
         )?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", params![&id_str])?;
@@ -555,6 +586,152 @@ impl Ledger {
         }
         Ok(out)
     }
+
+    // --- Projects ---
+
+    pub fn upsert_project(&self, project: &ProjectRecord) -> CoreResult<()> {
+        let created_at = fmt_ts(project.created_at);
+        let updated_at = fmt_ts(project.updated_at);
+        let data_json = serde_json::to_string(project)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO projects (path, name, created_at, updated_at, data_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET
+                name = excluded.name,
+                updated_at = excluded.updated_at,
+                data_json = excluded.data_json",
+            params![project.path, project.name, created_at, updated_at, data_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, path: &str) -> CoreResult<bool> {
+        let conn = self.conn.lock();
+        let rows = conn.execute("DELETE FROM projects WHERE path = ?1", params![path])?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_projects(&self) -> CoreResult<Vec<ProjectRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT data_json FROM projects ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    // --- One-for-All Shared Memory ---
+
+    pub fn upsert_memory(&self, entry: &MemoryEntry) -> CoreResult<()> {
+        let id = entry.id.to_string();
+        let created_at = fmt_ts(entry.created_at);
+        let updated_at = fmt_ts(entry.updated_at);
+        let data_json = serde_json::to_string(entry)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO memory_entries (id, mem_key, workspace_path, created_at, updated_at, data_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                mem_key = excluded.mem_key,
+                workspace_path = excluded.workspace_path,
+                updated_at = excluded.updated_at,
+                data_json = excluded.data_json",
+            params![id, entry.key, entry.workspace_path, created_at, updated_at, data_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_memory(&self, id: Uuid) -> CoreResult<bool> {
+        let conn = self.conn.lock();
+        let rows = conn.execute(
+            "DELETE FROM memory_entries WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_memories(
+        &self,
+        query: Option<&str>,
+        workspace_path: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<MemoryEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT data_json FROM memory_entries ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let query_lower = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_ascii_lowercase);
+        let ws_filter = workspace_path
+            .map(str::trim)
+            .filter(|w| !w.is_empty());
+
+        let mut out = Vec::new();
+        for row in rows {
+            let entry: MemoryEntry = serde_json::from_str(&row?)?;
+            if let Some(ws) = ws_filter {
+                // Global memories (workspace_path == None) are always visible alongside matching workspace memories.
+                if let Some(ref entry_ws) = entry.workspace_path
+                    && entry_ws != ws
+                {
+                    continue;
+                }
+            }
+            if let Some(ref q) = query_lower {
+                let hay = format!(
+                    "{} {} {}",
+                    entry.key.to_ascii_lowercase(),
+                    entry.content.to_ascii_lowercase(),
+                    entry.tags.join(" ").to_ascii_lowercase()
+                );
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+            out.push(entry);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    // --- One-for-All Settings ---
+
+    pub fn get_one_for_all_config(&self) -> CoreResult<OneForAllConfig> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'one_for_all_config'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(OneForAllConfig::default()),
+        }
+    }
+
+    pub fn set_one_for_all_config(&self, config: &OneForAllConfig) -> CoreResult<()> {
+        let value_json = serde_json::to_string(config)?;
+        let updated_at = fmt_ts(Utc::now());
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at)
+             VALUES ('one_for_all_config', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at",
+            params![value_json, updated_at],
+        )?;
+        Ok(())
+    }
 }
 
 fn fmt_ts(dt: DateTime<Utc>) -> String {
@@ -571,8 +748,9 @@ mod tests {
     use chrono::Duration;
     use tempfile::TempDir;
     use xqcode_proto::{
-        AgentKind, AgentState, ArtifactKind, BlockedKind, ChatRole, QuotaPolicy, RemoteTransport,
-        SessionMode, SessionRole, SwarmPattern, UsageTelemetry, WorkerSpec, WorkerState, new_id,
+        AgentKind, AgentState, ArtifactKind, BlockedKind, ChatRole, KnowledgeMode, QuotaPolicy,
+        RemoteTransport, SessionMode, SessionRole, SwarmPattern, UsageTelemetry, WorkerSpec,
+        WorkerState, new_id,
     };
 
     fn make_session(label: &str, state: AgentState, updated_at: DateTime<Utc>) -> SessionInfo {
@@ -586,6 +764,7 @@ mod tests {
             model: Some("opus".to_string()),
             state,
             role: SessionRole::Standard,
+            knowledge_mode: KnowledgeMode::OneForAll,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id: None,

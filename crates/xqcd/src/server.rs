@@ -361,6 +361,10 @@ fn event_matches_filter(event: &DaemonEvent, filter: Option<SessionId>) -> bool 
             swarm.workers.iter().any(|w| w.session_id == Some(target))
         }
         DaemonEvent::ArtifactAdded { artifact } => artifact.session_id == Some(target),
+        DaemonEvent::MemoryUpdated { entry } => entry.source_session_id == Some(target),
+        DaemonEvent::ProjectsUpdated { .. }
+        | DaemonEvent::OneForAllUpdated { .. }
+        | DaemonEvent::MemoryDeleted { .. } => false,
     }
 }
 

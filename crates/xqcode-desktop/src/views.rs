@@ -1,18 +1,20 @@
 use crate::app::{XqcodeApp, project_basename};
+use crate::icons;
 use crate::state::{
-    CenterView, ContextMenuTarget, EffortLevel, RightTab, SettingsTab, SidebarContextMenu,
+    CenterView, ContextMenuTarget, EffortLevel, ModelOption, PaneId, RightTab, SettingsTab,
+    SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState, model_provider_group_label,
     quota_countdown_secs,
 };
-use crate::theme::{self, CursorStyle};
+use crate::theme::{self, CursorStyle, ModelGroupBy};
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, Context, FontStyle, FontWeight, MouseButton, SharedString, StyledText, deferred,
-    div, prelude::*, px, relative, rgb, rgba,
+    AnyElement, Context, FontStyle, FontWeight, MouseButton, SharedString, StyledText, canvas,
+    deferred, div, prelude::*, px, relative, rgb, rgba, svg,
 };
 use uuid::Uuid;
 use xqcode_proto::{
-    AgentKind, AgentState, BlockedKind, ChatMessage, ChatRole, GitFileChange, SessionInfo,
-    SessionMode, SessionRole,
+    AgentKind, AgentState, BlockedKind, ChatMessage, ChatRole, GitFileChange, KnowledgeMode,
+    SessionInfo, SessionMode, SessionRole,
 };
 
 pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
@@ -20,6 +22,25 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
         .id("xqcode-root")
         .track_focus(&app.focus_handle)
         .on_key_down(cx.listener(XqcodeApp::on_key_down))
+        .on_mouse_move(cx.listener(|this, ev, _window, cx| {
+            this.on_workspace_mouse_move(ev, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, ev, _window, cx| {
+                this.on_workspace_mouse_up(ev, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, ev, _window, cx| {
+                this.on_workspace_mouse_up(ev, cx);
+            }),
+        )
+        .when_some(app.resizing_split, |el, drag| match drag.axis {
+            SplitAxis::Horizontal => el.cursor_col_resize(),
+            SplitAxis::Vertical => el.cursor_row_resize(),
+        })
         .size_full()
         .flex()
         .flex_row()
@@ -37,6 +58,7 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
         .id("workspace-sheet")
         .flex_1()
         .min_w(px(0.))
+        .min_h(px(0.))
         .h_full()
         .pt(px(6.))
         .pr(px(8.))
@@ -52,6 +74,7 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
             div()
                 .flex_1()
                 .min_w(px(0.))
+                .min_h(px(0.))
                 .h_full()
                 .rounded(px(10.))
                 .bg(rgb(theme::BG_CANVAS))
@@ -120,6 +143,9 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
 
     let is_new_agent_view = state.center_view == CenterView::NewAgent;
     let is_settings_view = state.center_view == CenterView::Settings;
+    let assistant_session = state.assistant_session();
+    let is_assistant_selected = assistant_session.is_some_and(|s| selected_id == Some(s.id));
+    let assistant_state = assistant_session.map(|s| s.state.clone());
 
     div()
         .id("left-sidebar")
@@ -175,7 +201,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
         )
         .child(
             // Single combined primary CTA: + New Agent
-            div().px_3().pb_2p5().child(
+            div().px_3().pb_2().child(
                 div()
                     .id("btn-new-agent")
                     .w_full()
@@ -222,6 +248,81 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                             .text_color(rgb(theme::TEXT_MUTED))
                             .text_size(px(10.5))
                             .child("⌘N"),
+                    ),
+            ),
+        )
+        .child(
+            // Pinned app-wide root assistant: Shepherd · App Assistant
+            div().px_3().pb_2().child(
+                div()
+                    .id("btn-sidebar-shepherd")
+                    .w_full()
+                    .h(px(32.))
+                    .px_2p5()
+                    .rounded(px(8.))
+                    .bg(if is_assistant_selected {
+                        rgb(theme::BG_ELEVATED)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if is_assistant_selected {
+                        rgb(theme::BORDER_ASSISTANT)
+                    } else {
+                        rgb(theme::BORDER_HAIRLINE)
+                    })
+                    .hover(|s| {
+                        s.bg(rgb(theme::BG_SURFACE))
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_assistant(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(assistant_state, |el, st| {
+                                el.child(render_status_traffic_light(&st, app.anim_frame))
+                            })
+                            .child(
+                                svg()
+                                    .path(icons::ICON_ASSISTANT)
+                                    .size(px(15.))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(theme::ACCENT_ASSISTANT)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_assistant_selected {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    } else {
+                                        rgb(theme::TEXT_SECONDARY)
+                                    })
+                                    .child("Shepherd"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme::BG_ASSISTANT_TINT))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::ACCENT_ASSISTANT))
+                            .child("ROOT"),
                     ),
             ),
         )
@@ -436,6 +537,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                     false,
                                     child_count,
                                     is_collapsed,
+                                    app.anim_frame,
                                     cx,
                                 ));
                                 if child_count > 0 && !is_collapsed {
@@ -455,6 +557,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                             true,
                                             0,
                                             false,
+                                            app.anim_frame,
                                             cx,
                                         ));
                                     }
@@ -490,9 +593,9 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 ),
         )
         .child(
-            // Compact 38px Footer Strip: daemon status, Mega Mode pill, Settings gear, Cmd+K
+            // 42px Footer Strip: daemon status, Mega Mode pill, Settings icon, Cmd+K
             div()
-                .h(px(38.))
+                .h(px(42.))
                 .px_3()
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_HAIRLINE))
@@ -554,8 +657,8 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         .child(
                             div()
                                 .id("btn-footer-settings")
-                                .w(px(24.))
-                                .h(px(24.))
+                                .w(px(28.))
+                                .h(px(28.))
                                 .rounded(px(6.))
                                 .bg(if is_settings_view {
                                     rgb(theme::BG_ELEVATED)
@@ -565,11 +668,11 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(13.))
+                                .text_size(px(17.))
                                 .text_color(if is_settings_view {
                                     rgb(theme::TEXT_PRIMARY)
                                 } else {
-                                    rgb(theme::TEXT_MUTED)
+                                    rgb(theme::TEXT_SECONDARY)
                                 })
                                 .hover(|s| {
                                     s.bg(rgb(theme::BG_SURFACE))
@@ -583,7 +686,16 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                         this.open_settings(SettingsTab::General, cx);
                                     }
                                 }))
-                                .child("⚙"),
+                                .child(
+                                    svg()
+                                        .path(icons::ICON_SETTINGS)
+                                        .size(px(16.))
+                                        .text_color(if is_settings_view {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_SECONDARY)
+                                        }),
+                                ),
                         )
                         .child(
                             div()
@@ -622,6 +734,7 @@ fn render_orphan_sessions_section(
         .state
         .sessions
         .iter()
+        .filter(|s| s.role != SessionRole::Assistant)
         .filter(|s| !known_paths.contains(s.workspace_path.as_str()))
         .collect();
 
@@ -650,10 +763,99 @@ fn render_orphan_sessions_section(
                 false,
                 0,
                 false,
+                app.anim_frame,
                 cx,
             )
         }))
         .into_any_element()
+}
+
+fn spinner_glyph(anim_frame: u64) -> &'static str {
+    const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[(anim_frame as usize) % FRAMES.len()]
+}
+
+fn render_status_traffic_light(state: &AgentState, anim_frame: u64) -> AnyElement {
+    let core_color = theme::state_color(state);
+    match state {
+        AgentState::Working { .. } => {
+            // Smooth 8-step breathing cyan-blue halo ring around active core.
+            let pulse_alphas: [u32; 8] = [0x1c, 0x33, 0x52, 0x70, 0x52, 0x33, 0x1c, 0x10];
+            let alpha = pulse_alphas[(anim_frame as usize) % pulse_alphas.len()];
+            let halo_rgba = (core_color << 8) | alpha;
+            div()
+                .w(px(12.))
+                .h(px(12.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgba(halo_rgba))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(6.5))
+                        .h(px(6.5))
+                        .rounded_full()
+                        .bg(rgb(core_color)),
+                )
+                .into_any_element()
+        }
+        AgentState::Blocked { .. } => {
+            // High-visibility pulsing amber/violet attention beacon for waiting approval / quota.
+            let beacon_alphas: [u32; 6] = [0x22, 0x58, 0x88, 0x58, 0x22, 0x12];
+            let alpha = beacon_alphas[(anim_frame as usize) % beacon_alphas.len()];
+            let halo_rgba = (core_color << 8) | alpha;
+            div()
+                .w(px(12.))
+                .h(px(12.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgba(halo_rgba))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(rgb(core_color)),
+                )
+                .into_any_element()
+        }
+        _ => div()
+            .w(px(12.))
+            .h(px(12.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(6.5))
+                    .h(px(6.5))
+                    .rounded_full()
+                    .bg(rgb(core_color)),
+            )
+            .into_any_element(),
+    }
+}
+
+fn concise_working_label(message: Option<&str>) -> &'static str {
+    let Some(msg) = message else {
+        return "Thinking";
+    };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("read") || lower.contains("search") || lower.contains("inspect") {
+        "Reading"
+    } else if lower.contains("edit") || lower.contains("writ") || lower.contains("patch") {
+        "Editing"
+    } else if lower.contains("tool") || lower.contains("build") || lower.contains("test") || lower.contains("run") {
+        "Running"
+    } else {
+        "Thinking"
+    }
 }
 
 fn render_sidebar_thread_row(
@@ -663,33 +865,45 @@ fn render_sidebar_thread_row(
     is_child: bool,
     child_count: usize,
     is_collapsed: bool,
+    anim_frame: u64,
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
     let sid = sess.id;
     let sid_kill = sess.id;
     let sid_ctx = sess.id;
     let sid_toggle = sess.id;
-    let dot_color = theme::state_color(&sess.state);
     let is_blocked = matches!(sess.state, AgentState::Blocked { .. });
+    let is_quota = matches!(
+        sess.state,
+        AgentState::Blocked {
+            kind: BlockedKind::QuotaLimit,
+            ..
+        }
+    );
+    let working_action = match &sess.state {
+        AgentState::Working { message, .. } => Some(concise_working_label(message.as_deref())),
+        _ => None,
+    };
     let is_orchestrator = sess.role == SessionRole::Orchestrator;
     let is_meeting = sess.role == SessionRole::Meeting;
     let has_children = child_count > 0;
-    let (agent_glyph, badge_bg, badge_fg) = theme::thread_agent_badge(sess.agent, sess.role);
+    let (icon_path, icon_color) = icons::thread_icon(sess.agent, sess.role);
+    let (_, badge_bg, _) = theme::thread_agent_badge(sess.agent, sess.role);
     let rel_time = format_relative_time(sess.updated_at);
     let group_name: SharedString = format!("thread-row-{idx}").into();
 
     let left_pad = if is_child {
-        px(6.)
+        px(4.)
     } else if has_children {
-        px(12.)
+        px(10.)
     } else {
-        px(28.)
+        px(24.)
     };
 
     div()
         .id(("thread-row", idx))
         .group(group_name.clone())
-        .h(if is_child { px(27.) } else { px(29.) })
+        .h(if is_child { px(28.) } else { px(30.) })
         .pr_2()
         .pl(left_pad)
         .rounded(px(6.))
@@ -705,7 +919,7 @@ fn render_sidebar_thread_row(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_1p5()
+        .gap_1()
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| this.select_session(sid, cx)))
         .on_mouse_down(
@@ -748,19 +962,14 @@ fn render_sidebar_thread_row(
                     )
                 })
                 .child(
-                    // Status light (left of agent-type icon)
-                    div()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(rgb(dot_color)),
+                    // Animated status traffic light (left of agent/shell logo)
+                    render_status_traffic_light(&sess.state, anim_frame),
                 )
                 .child(
-                    // Agent-type icon badge (right of status light, left of session name)
+                    // Crisp SVG Shell or Agent Logo (right of status light, left of thread name)
                     div()
-                        .w(px(16.))
-                        .h(px(16.))
+                        .w(px(18.))
+                        .h(px(18.))
                         .rounded(px(4.))
                         .flex_shrink_0()
                         .bg(rgb(badge_bg))
@@ -773,10 +982,12 @@ fn render_sidebar_thread_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(badge_fg))
-                        .child(agent_glyph),
+                        .child(
+                            svg()
+                                .path(icon_path)
+                                .size(px(13.))
+                                .text_color(rgb(icon_color)),
+                        ),
                 )
                 .child(
                     div()
@@ -806,7 +1017,7 @@ fn render_sidebar_thread_row(
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .when(has_children && !is_blocked, |el| {
+                .when(has_children && !is_blocked && working_action.is_none(), |el| {
                     el.child(
                         div()
                             .px_1()
@@ -818,29 +1029,55 @@ fn render_sidebar_thread_row(
                             .child(format!("{child_count}")),
                     )
                 })
+                .when_some(working_action, |el, action| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgba(0x4c8bf522))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::STATUS_WORKING))
+                            .child(spinner_glyph(anim_frame))
+                            .child(action),
+                    )
+                })
                 .when(is_blocked, |el| {
                     el.child(
                         div()
                             .px_1p5()
                             .py(px(1.))
                             .rounded(px(4.))
-                            .bg(rgb(theme::BG_BLOCKED_TINT))
+                            .bg(if is_quota {
+                                rgba(0xa78bfa22)
+                            } else {
+                                rgb(theme::BG_BLOCKED_TINT)
+                            })
                             .text_size(px(10.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::STATUS_BLOCKED))
-                            .child("Needs you"),
+                            .text_color(rgb(if is_quota {
+                                theme::STATUS_QUOTA
+                            } else {
+                                theme::STATUS_BLOCKED
+                            }))
+                            .child(if is_quota { "Quota" } else { "Approval" }),
                     )
                 })
                 .child(
                     // Crisp fixed-width right slot: rel_time fades out on hover, (×) overlays in exact same slot
                     div()
-                        .w(px(28.))
+                        .w(px(24.))
                         .h(px(20.))
                         .relative()
                         .flex()
                         .items_center()
                         .justify_end()
-                        .when(!is_blocked && !is_selected, |el| {
+                        .when(!is_blocked && working_action.is_none() && !is_selected, |el| {
                             el.child(
                                 div()
                                     .w_full()
@@ -907,8 +1144,13 @@ fn render_sidebar_context_menu(
                 .as_ref()
                 .map(|s| s.workspace_path.clone())
                 .unwrap_or_else(|| app.state.workspace_path.clone());
-            let can_handoff = sess.as_ref().is_some_and(|s| s.mode == SessionMode::Gui)
-                && app.state.providers.iter().filter(|p| p.installed).count() > 1;
+            let is_gui = sess.as_ref().is_some_and(|s| s.mode == SessionMode::Gui);
+            let can_handoff =
+                is_gui && app.state.providers.iter().filter(|p| p.installed).count() > 1;
+            let current_knowledge_mode = sess
+                .as_ref()
+                .map(|s| s.knowledge_mode)
+                .unwrap_or(KnowledgeMode::OneForAll);
             let is_orchestrator = sess
                 .as_ref()
                 .is_some_and(|s| s.role == SessionRole::Orchestrator);
@@ -917,6 +1159,13 @@ fn render_sidebar_context_menu(
                 context_menu_item("ctx-open-thread", "Open Thread", false, cx.listener(move |this, _, _, cx| {
                     this.select_session(sid, cx);
                 })),
+                context_menu_item("ctx-open-split-right", "Open in Split Right", false, cx.listener(move |this, _, _, cx| {
+                    this.open_session_in_split(sid, SplitAxis::Horizontal, cx);
+                })),
+                context_menu_item("ctx-open-split-down", "Open in Split Down", false, cx.listener(move |this, _, _, cx| {
+                    this.open_session_in_split(sid, SplitAxis::Vertical, cx);
+                })),
+                context_menu_divider(),
             ];
 
             if is_orchestrator {
@@ -951,6 +1200,21 @@ fn render_sidebar_context_menu(
                     this.create_session_in_workspace(ws.clone(), SessionMode::Terminal, AgentKind::Shell, cx);
                 })
             }));
+
+            if is_gui {
+                let km_label = match current_knowledge_mode {
+                    KnowledgeMode::OneForAll => "Knowledge: Switch to Own",
+                    KnowledgeMode::Own => "Knowledge: Switch to One-for-All",
+                };
+                list.push(context_menu_item(
+                    "ctx-thread-knowledge-mode",
+                    km_label,
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_session_knowledge_mode(sid, cx);
+                    }),
+                ));
+            }
 
             if can_handoff {
                 list.push(context_menu_item(
@@ -1046,6 +1310,92 @@ fn render_sidebar_context_menu(
                     })
                 }),
             ]
+        }
+        ContextMenuTarget::Terminal(sid) => {
+            let sid = *sid;
+            let has_sel = app
+                .state
+                .terminals
+                .get(&sid)
+                .is_some_and(|t| t.has_selection());
+            let mouse_on = app.state.terminal_prefs.mouse_mode;
+            let mut list = Vec::new();
+            if has_sel {
+                list.push(context_menu_item(
+                    "ctx-term-copy-sel",
+                    "Copy Selection (⌘C)",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_popovers();
+                        this.copy_terminal_selection(cx);
+                    }),
+                ));
+                list.push(context_menu_item(
+                    "ctx-term-clear-sel",
+                    "Clear Selection",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.clear_terminal_selection(cx);
+                    }),
+                ));
+            }
+            list.push(context_menu_item(
+                "ctx-term-copy-all",
+                "Copy All Visible Output",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.state.close_popovers();
+                    this.copy_terminal_all_output(cx);
+                }),
+            ));
+            list.push(context_menu_item(
+                "ctx-term-select-all",
+                "Select All (⌘A)",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.select_all_terminal(cx);
+                }),
+            ));
+            list.push(context_menu_item(
+                "ctx-term-paste",
+                "Paste (⌘V)",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.state.close_popovers();
+                    this.paste_into_terminal(cx);
+                }),
+            ));
+            list.push(context_menu_divider());
+            list.push(context_menu_item(
+                "ctx-term-split-right",
+                "Split Pane Right (⌘D)",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.split_focused_pane(SplitAxis::Horizontal, None, cx);
+                }),
+            ));
+            list.push(context_menu_item(
+                "ctx-term-split-down",
+                "Split Pane Down (⇧⌘D)",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.split_focused_pane(SplitAxis::Vertical, None, cx);
+                }),
+            ));
+            list.push(context_menu_divider());
+            list.push(context_menu_item(
+                "ctx-term-mouse-mode",
+                if mouse_on {
+                    "Mouse Mode: On (Click to Disable)"
+                } else {
+                    "Mouse Mode: Off (Click to Enable)"
+                },
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_terminal_mouse_mode(cx);
+                }),
+            ));
+            list
         }
     };
 
@@ -1172,13 +1522,22 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
         .and_then(|s| s.parent_id.or(s.meeting_orchestrator_id))
         .and_then(|pid| state.session_by_id(pid))
         .map(|p| (p.id, p.label.clone()));
+    let is_assistant = selected.is_some_and(|s| s.role == SessionRole::Assistant);
     let is_meeting = selected.is_some_and(|s| s.role == SessionRole::Meeting);
     let is_worker = selected.is_some_and(|s| s.role == SessionRole::Worker);
+    let gui_knowledge_pill = selected.and_then(|s| {
+        if s.mode == SessionMode::Gui {
+            Some((s.id, state.one_for_all.effective_mode(s)))
+        } else {
+            None
+        }
+    });
 
     let mut center = div()
         .id("center-pane")
         .flex_1()
         .min_w(px(0.))
+        .min_h(px(0.))
         .h_full()
         .flex()
         .flex_col()
@@ -1187,6 +1546,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
             // Clean 46px Header Bar
             div()
                 .h(px(46.))
+                .flex_shrink_0()
                 .pl(if state.sidebar_open {
                     px(16.)
                 } else {
@@ -1231,30 +1591,76 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                     .child("◧"),
                             )
                         })
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child(proj_name),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("/"),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(
-                                    selected
-                                        .map(|s| s.label.clone())
-                                        .unwrap_or_else(|| "New Agent".to_string()),
-                                ),
-                        )
+                        .when(is_assistant, |el| {
+                            el.child(
+                                svg()
+                                    .path(icons::ICON_ASSISTANT)
+                                    .size(px(15.))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(theme::ACCENT_ASSISTANT)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(
+                                        selected
+                                            .map(|s| s.label.clone())
+                                            .unwrap_or_else(|| "Shepherd".to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::BG_ASSISTANT_TINT))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_ASSISTANT))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::ACCENT_ASSISTANT))
+                                    .child("✦ App Assistant"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::BG_SURFACE))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("All projects"),
+                            )
+                        })
+                        .when(!is_assistant, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(proj_name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("/"),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(
+                                        selected
+                                            .map(|s| s.label.clone())
+                                            .unwrap_or_else(|| "New Agent".to_string()),
+                                    ),
+                            )
+                        })
                         .when(selected_orchestrator_id.is_some(), |el| {
                             el.child(
                                 div()
@@ -1307,17 +1713,19 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                     .child(format!("{prefix}{plabel}")),
                             )
                         })
-                        .when_some(branch, |el, b| {
-                            el.child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(6.))
-                                    .bg(rgb(theme::BG_SURFACE))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(b),
-                            )
+                        .when(!is_assistant, |el| {
+                            el.when_some(branch, |el, b| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::BG_SURFACE))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(b),
+                                )
+                            })
                         }),
                 )
                 .child(
@@ -1371,6 +1779,55 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                     .child("+ Worker"),
                             )
                         })
+                        .when_some(gui_knowledge_pill, |el, (sid, mode)| {
+                            let is_ofa = mode == KnowledgeMode::OneForAll;
+                            el.child(
+                                div()
+                                    .id("btn-header-knowledge-mode")
+                                    .h(px(26.))
+                                    .px_2p5()
+                                    .rounded(px(6.))
+                                    .bg(if is_ofa {
+                                        rgb(theme::BG_ASSISTANT_TINT)
+                                    } else {
+                                        rgb(theme::BG_SURFACE)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_ofa {
+                                        rgb(theme::BORDER_ASSISTANT)
+                                    } else {
+                                        rgb(theme::BORDER_HAIRLINE)
+                                    })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_ofa {
+                                        rgb(theme::ACCENT_ASSISTANT)
+                                    } else {
+                                        rgb(theme::TEXT_SECONDARY)
+                                    })
+                                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_session_knowledge_mode(sid, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(if is_ofa {
+                                                theme::ACCENT_ASSISTANT
+                                            } else {
+                                                theme::STATUS_IDLE
+                                            })),
+                                    )
+                                    .child(mode.display_name()),
+                            )
+                        })
                         .when(show_handoff, |el| {
                             el.child(
                                 div()
@@ -1393,6 +1850,58 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                     .child("Handoff"),
                             )
                         })
+                        .child(
+                            div()
+                                .id("btn-header-split-right")
+                                .w(px(26.))
+                                .h(px(26.))
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.split_focused_pane(SplitAxis::Horizontal, None, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(icons::ICON_SPLIT_RIGHT)
+                                        .size(px(14.))
+                                        .text_color(rgb(theme::TEXT_SECONDARY)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-header-split-down")
+                                .w(px(26.))
+                                .h(px(26.))
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.split_focused_pane(SplitAxis::Vertical, None, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(icons::ICON_SPLIT_DOWN)
+                                        .size(px(14.))
+                                        .text_color(rgb(theme::TEXT_SECONDARY)),
+                                ),
+                        )
                         .child(
                             div()
                                 .id("btn-header-changes")
@@ -1479,22 +1988,439 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
         );
     }
 
-    // Center content: Dedicated New Agent page | Active GUI Chat | Active Terminal
-    match selected {
-        None => center.child(render_new_agent_page(app, cx)),
-        Some(session) if session.mode == SessionMode::Terminal => {
-            center.child(render_terminal_pane(app, session, cx))
+    // Center content: Recursive Split Tree (mixing Chat, Terminal, and New Agent panes)
+    let multi_pane = state.pane_count() > 1;
+    center
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(render_split_tree(app, &state.split_root, multi_pane, cx)),
+        )
+        .into_any_element()
+}
+
+fn render_split_tree(
+    app: &XqcodeApp,
+    node: &SplitNode,
+    multi_pane: bool,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    match node {
+        SplitNode::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let split_id = *id;
+            let split_key = split_id.as_u64();
+            let axis = *axis;
+            let clamped_ratio = ratio.clamp(
+                crate::state::MIN_SPLIT_RATIO,
+                crate::state::MAX_SPLIT_RATIO,
+            );
+            let is_dragging = app
+                .resizing_split
+                .is_some_and(|drag| drag.split_id == split_id);
+            let split_bounds_map = app.pane_split_bounds.clone();
+            let group_name: SharedString = format!("split-divider-{split_key}").into();
+
+            let mut first_slot = div()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(render_split_tree(app, first, multi_pane, cx));
+            first_slot.style().flex_grow = Some(clamped_ratio * 100.0);
+
+            let mut second_slot = div()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(render_split_tree(app, second, multi_pane, cx));
+            second_slot.style().flex_grow = Some((1.0 - clamped_ratio) * 100.0);
+
+            let bounds_tracker = canvas(
+                move |bounds, _window, _cx| {
+                    split_bounds_map.borrow_mut().insert(split_id, bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+
+            let hairline_color = if is_dragging {
+                rgb(theme::BORDER_FOCUS)
+            } else {
+                rgb(theme::BORDER_SUBTLE)
+            };
+
+            match axis {
+                SplitAxis::Horizontal => {
+                    let divider = div()
+                        .id(("split-divider-h", split_key))
+                        .group(group_name.clone())
+                        .w(px(5.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.focus_handle, cx);
+                                this.on_split_divider_mouse_down(
+                                    split_id,
+                                    SplitAxis::Horizontal,
+                                    ev,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(if is_dragging { px(2.) } else { px(1.) })
+                                .h_full()
+                                .bg(hairline_color)
+                                .group_hover(group_name, |s| {
+                                    s.w(px(2.)).bg(rgb(theme::BORDER_FOCUS))
+                                }),
+                        );
+
+                    div()
+                        .id(("split-h", split_key))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .overflow_hidden()
+                        .child(bounds_tracker)
+                        .child(first_slot)
+                        .child(divider)
+                        .child(second_slot)
+                        .into_any_element()
+                }
+                SplitAxis::Vertical => {
+                    let divider = div()
+                        .id(("split-divider-v", split_key))
+                        .group(group_name.clone())
+                        .h(px(5.))
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_row_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.focus_handle, cx);
+                                this.on_split_divider_mouse_down(
+                                    split_id,
+                                    SplitAxis::Vertical,
+                                    ev,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            div()
+                                .h(if is_dragging { px(2.) } else { px(1.) })
+                                .w_full()
+                                .bg(hairline_color)
+                                .group_hover(group_name, |s| {
+                                    s.h(px(2.)).bg(rgb(theme::BORDER_FOCUS))
+                                }),
+                        );
+
+                    div()
+                        .id(("split-v", split_key))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(bounds_tracker)
+                        .child(first_slot)
+                        .child(divider)
+                        .child(second_slot)
+                        .into_any_element()
+                }
+            }
         }
-        Some(session) => center.child(render_gui_session_pane(app, session, cx)),
+        SplitNode::Leaf { id, .. } => {
+            let pane_id = *id;
+            let pk = pane_id.as_u64();
+            let is_focused = app.state.focused_pane_id == pane_id;
+            let session = app.state.pane_session(pane_id);
+
+            let mut leaf = div()
+                .id(("split-leaf", pk))
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .when(multi_pane, |el| {
+                    el.border_1().border_color(if is_focused {
+                        rgb(theme::BORDER_FOCUS)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        this.focus_pane(pane_id, cx);
+                    }),
+                );
+
+            if multi_pane {
+                leaf = leaf.child(render_split_leaf_header(
+                    app, pane_id, session, is_focused, cx,
+                ));
+            }
+
+            let body = match session {
+                None => render_new_agent_page(app, pane_id, is_focused, cx).into_any_element(),
+                Some(sess) if sess.mode == SessionMode::Terminal => {
+                    render_terminal_pane(app, pane_id, sess, is_focused, cx).into_any_element()
+                }
+                Some(sess) => {
+                    render_gui_session_pane(app, pane_id, sess, is_focused, cx).into_any_element()
+                }
+            };
+
+            leaf.child(body).into_any_element()
+        }
     }
-    .into_any_element()
+}
+
+fn render_split_leaf_header(
+    _app: &XqcodeApp,
+    pane_id: PaneId,
+    session: Option<&SessionInfo>,
+    is_focused: bool,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let pk = pane_id.as_u64();
+    let (title, mode_badge, icon_opt) = match session {
+        Some(sess) => {
+            let mode_str = match sess.mode {
+                SessionMode::Terminal => "Terminal",
+                SessionMode::Gui => match sess.role {
+                    SessionRole::Assistant => "Shepherd",
+                    SessionRole::Meeting => "Meeting",
+                    SessionRole::Orchestrator => "Swarm",
+                    _ => "Chat",
+                },
+            };
+            let (icon_path, icon_color) = icons::thread_icon(sess.agent, sess.role);
+            (
+                sess.label.clone(),
+                mode_str,
+                Some((icon_path, icon_color)),
+            )
+        }
+        None => ("New Agent".to_string(), "New", None),
+    };
+
+    div()
+        .id(("pane-header", pk))
+        .h(px(30.))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .px_2p5()
+        .bg(if is_focused {
+            rgb(theme::BG_SURFACE)
+        } else {
+            rgb(theme::BG_CANVAS)
+        })
+        .border_b_1()
+        .border_color(if is_focused {
+            rgb(theme::BORDER_SUBTLE)
+        } else {
+            rgb(theme::BORDER_HAIRLINE)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(if is_focused {
+                            theme::ACCENT_BLUE
+                        } else {
+                            theme::STATUS_IDLE
+                        })),
+                )
+                .when_some(icon_opt, |el, (icon_path, icon_color)| {
+                    el.child(
+                        svg()
+                            .path(icon_path)
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(rgb(icon_color)),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(if is_focused {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_focused {
+                            rgb(theme::TEXT_PRIMARY)
+                        } else {
+                            rgb(theme::TEXT_MUTED)
+                        })
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(rgb(if is_focused {
+                            theme::BG_CANVAS
+                        } else {
+                            theme::BG_SURFACE
+                        }))
+                        .text_size(px(9.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(mode_badge),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    div()
+                        .id(("pane-split-right", pk))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.split_pane(pane_id, SplitAxis::Horizontal, None, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(icons::ICON_SPLIT_RIGHT)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(rgb(theme::TEXT_MUTED)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("pane-split-down", pk))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.split_pane(pane_id, SplitAxis::Vertical, None, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(icons::ICON_SPLIT_DOWN)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(rgb(theme::TEXT_MUTED)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("pane-close", pk))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgb(theme::DIFF_DEL_BG)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_pane(pane_id, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(icons::ICON_CLOSE_PANE)
+                                .size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(rgb(theme::TEXT_MUTED)),
+                        ),
+                ),
+        )
 }
 
 // ---------------------------------------------------------------------------
 // Dedicated New Agent Page (Choose Project + Chat/Terminal + Composer/Launchers)
 // ---------------------------------------------------------------------------
 
-fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+fn render_new_agent_page(
+    app: &XqcodeApp,
+    pane_id: PaneId,
+    is_focused: bool,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let pk = pane_id.as_u64();
     let state = &app.state;
     let mode = state.new_session_mode;
     let is_swarm_mode = mode == SessionMode::Gui && state.launch_as_orchestrator;
@@ -1511,16 +2437,17 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
     };
 
     div()
-        .id("new-agent-page")
+        .id(("new-agent-page", pk))
         .flex_1()
         .min_h(px(0.))
         .w_full()
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .px_6()
-        .pb_8()
+        .py_6()
         .relative()
         .child(
             div()
@@ -1563,7 +2490,7 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                         .when(state.general_prefs.mega_mode, |el| {
                                             el.child(
                                                 div()
-                                                    .id("btn-new-agent-mega-badge")
+                                                    .id(("btn-new-agent-mega-badge", pk))
                                                     .px_2()
                                                     .py_0p5()
                                                     .rounded(px(6.))
@@ -1583,7 +2510,7 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                         )
                         .child(
                             div()
-                                .id("btn-reveal-ws")
+                                .id(("btn-reveal-ws", pk))
                                 .text_xs()
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .hover(|s| s.text_color(rgb(theme::TEXT_SECONDARY)))
@@ -1613,13 +2540,13 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                 .gap_2()
                                 .child(
                                     div()
-                                        .id("btn-new-agent-project")
+                                        .id(("btn-new-agent-project", pk))
                                         .h(px(30.))
                                         .px_2p5()
                                         .rounded(px(8.))
                                         .bg(rgb(theme::BG_SURFACE))
                                         .border_1()
-                                        .border_color(if state.project_menu_open {
+                                        .border_color(if is_focused && state.project_menu_open {
                                             rgb(theme::BORDER_FOCUS)
                                         } else {
                                             rgb(theme::BORDER_HAIRLINE)
@@ -1632,7 +2559,8 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                         .text_color(rgb(theme::TEXT_PRIMARY))
                                         .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.focus_pane(pane_id, cx);
                                             this.toggle_project_menu(cx);
                                         }))
                                         .child(
@@ -1664,7 +2592,7 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                             .child(b),
                                     )
                                 })
-                                .when(state.project_menu_open, |el| {
+                                .when(is_focused && state.project_menu_open, |el| {
                                     el.child(
                                         deferred(render_project_dropdown_menu(app, cx))
                                             .with_priority(1),
@@ -1685,7 +2613,7 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .id("btn-mode-chat")
+                                        .id(("btn-mode-chat", pk))
                                         .h(px(26.))
                                         .px_3()
                                         .rounded(px(6.))
@@ -1708,14 +2636,15 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                             rgb(theme::TEXT_MUTED)
                                         })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.focus_pane(pane_id, cx);
                                             this.set_new_agent_orchestrator(false, cx);
                                         }))
                                         .child("Chat"),
                                 )
                                 .child(
                                     div()
-                                        .id("btn-mode-swarm")
+                                        .id(("btn-mode-swarm", pk))
                                         .h(px(26.))
                                         .px_3()
                                         .rounded(px(6.))
@@ -1739,14 +2668,15 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                             rgb(theme::TEXT_MUTED)
                                         })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.focus_pane(pane_id, cx);
                                             this.set_new_agent_orchestrator(true, cx);
                                         }))
                                         .child("Swarm"),
                                 )
                                 .child(
                                     div()
-                                        .id("btn-mode-terminal")
+                                        .id(("btn-mode-terminal", pk))
                                         .h(px(26.))
                                         .px_3()
                                         .rounded(px(6.))
@@ -1769,7 +2699,8 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                                             rgb(theme::TEXT_MUTED)
                                         })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.focus_pane(pane_id, cx);
                                             this.set_new_agent_mode(SessionMode::Terminal, cx);
                                         }))
                                         .child("Terminal"),
@@ -1777,9 +2708,9 @@ fn render_new_agent_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl I
                         ),
                 )
                 .child(if mode == SessionMode::Gui {
-                    render_composer_card(app, None, cx).into_any_element()
+                    render_composer_card(app, pane_id, None, is_focused, cx).into_any_element()
                 } else {
-                    render_new_terminal_launchers(app, cx).into_any_element()
+                    render_new_terminal_launchers(app, pane_id, cx).into_any_element()
                 }),
         )
 }
@@ -1888,8 +2819,10 @@ fn render_project_dropdown_menu(
 
 fn render_new_terminal_launchers(
     app: &XqcodeApp,
+    pane_id: PaneId,
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
+    let pk = pane_id.as_u64();
     let installed_clis: Vec<AgentKind> = app
         .state
         .providers
@@ -1910,7 +2843,7 @@ fn render_new_terminal_launchers(
         .gap_3()
         .child(
             div()
-                .id("btn-launch-default-shell")
+                .id(("btn-launch-default-shell", pk))
                 .px_3p5()
                 .py_3()
                 .rounded(px(8.))
@@ -1923,7 +2856,8 @@ fn render_new_terminal_launchers(
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.focus_pane(pane_id, cx);
                     this.create_session(SessionMode::Terminal, AgentKind::Shell, cx);
                 }))
                 .child(
@@ -1978,7 +2912,7 @@ fn render_new_terminal_launchers(
                             .gap_2()
                             .children(installed_clis.into_iter().map(|agent| {
                                 div()
-                                    .id(("launch-cli-term", agent as usize))
+                                    .id(("launch-cli-term", pk.wrapping_add(agent as u64)))
                                     .px_3()
                                     .py_2()
                                     .rounded(px(8.))
@@ -1994,6 +2928,7 @@ fn render_new_terminal_launchers(
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focus_pane(pane_id, cx);
                                         this.create_session(SessionMode::Terminal, agent, cx);
                                     }))
                                     .child(
@@ -2021,6 +2956,7 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
         .id("settings-page")
         .flex_1()
         .min_w(px(0.))
+        .min_h(px(0.))
         .h_full()
         .flex()
         .flex_col()
@@ -2029,6 +2965,7 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
             // Settings header bar
             div()
                 .h(px(46.))
+                .flex_shrink_0()
                 .pl(if app.state.sidebar_open {
                     px(16.)
                 } else {
@@ -2085,14 +3022,19 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
             // 2-column Settings body: left nav + right content
             div()
                 .flex_1()
+                .min_w(px(0.))
                 .min_h(px(0.))
                 .flex()
                 .flex_row()
                 .overflow_hidden()
                 .child(
                     div()
+                        .id("settings-nav-scroll")
                         .w(px(188.))
+                        .flex_shrink_0()
+                        .min_h(px(0.))
                         .h_full()
+                        .overflow_y_scroll()
                         .p_3()
                         .border_r_1()
                         .border_color(rgb(theme::BORDER_HAIRLINE))
@@ -2140,27 +3082,41 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
                         .id("settings-content-scroll")
                         .flex_1()
                         .min_w(px(0.))
+                        .min_h(px(0.))
                         .h_full()
                         .overflow_y_scroll()
-                        .p_6()
-                        .flex()
-                        .flex_col()
-                        .items_center()
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(660.))
+                                .px_6()
+                                .pt_6()
+                                .pb_12()
                                 .flex()
                                 .flex_col()
-                                .gap_5()
-                                .child(match active_tab {
-                                    SettingsTab::General => {
-                                        render_settings_general_tab(app, cx).into_any_element()
-                                    }
-                                    SettingsTab::Terminal => {
-                                        render_settings_terminal_tab(app, cx).into_any_element()
-                                    }
-                                }),
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(680.))
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_5()
+                                        .child(match active_tab {
+                                            SettingsTab::General => {
+                                                render_settings_general_tab(app, cx)
+                                                    .into_any_element()
+                                            }
+                                            SettingsTab::Models => {
+                                                render_settings_models_tab(app, cx)
+                                                    .into_any_element()
+                                            }
+                                            SettingsTab::Terminal => {
+                                                render_settings_terminal_tab(app, cx)
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                ),
                         ),
                 ),
         )
@@ -2194,6 +3150,7 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2242,6 +3199,7 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                         .h(px(22.))
                         .p(px(2.))
                         .rounded_full()
+                        .flex_shrink_0()
                         .bg(if mega {
                             rgb(theme::ACCENT_BLUE)
                         } else {
@@ -2268,6 +3226,7 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                         ),
                 ),
         )
+        .child(render_settings_one_for_all_card(app, cx))
         .child(
             // Installed CLI providers overview
             div()
@@ -2296,13 +3255,15 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded(px(6.))
+                                .bg(rgb(theme::BG_CANVAS))
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
+                                .gap_3()
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -2332,6 +3293,9 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_right()
                                         .truncate()
                                         .text_size(px(11.))
                                         .text_color(rgb(theme::TEXT_MUTED))
@@ -2356,6 +3320,7 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -2366,6 +3331,8 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                         .child(
                             div()
                                 .id("settings-sync-skills")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px_2p5()
                                 .py_1()
                                 .rounded(px(6.))
@@ -2418,8 +3385,527 @@ fn render_settings_general_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
         )
 }
 
-fn render_terminal_live_preview(prefs: &theme::TerminalPreferences) -> impl IntoElement {
+fn render_settings_one_for_all_card(
+    app: &XqcodeApp,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
+    let ofa = &app.state.one_for_all;
+    let enabled = ofa.enabled;
+    let share_mcp = ofa.share_mcp;
+    let share_skills = ofa.share_skills;
+    let share_memory = ofa.share_memory;
+    let memories = &app.state.shared_memories;
+
+    let inline_toggle = |id: &'static str, label: &'static str, active: bool| {
+        let on = enabled && active;
+        div()
+            .id(id)
+            .px_2p5()
+            .py_1()
+            .rounded(px(6.))
+            .bg(if on {
+                rgb(theme::BG_ASSISTANT_TINT)
+            } else {
+                rgb(theme::BG_ELEVATED)
+            })
+            .border_1()
+            .border_color(if on {
+                rgb(theme::BORDER_ASSISTANT)
+            } else {
+                rgb(theme::BORDER_HAIRLINE)
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if on {
+                rgb(theme::ACCENT_ASSISTANT)
+            } else {
+                rgb(theme::TEXT_MUTED)
+            })
+            .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(rgb(if on {
+                        theme::ACCENT_ASSISTANT
+                    } else {
+                        theme::STATUS_IDLE
+                    })),
+            )
+            .child(label)
+    };
+
+    div()
+        .id("settings-one-for-all-card")
+        .p_4()
+        .rounded(px(10.))
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(if enabled {
+            rgb(theme::BORDER_ASSISTANT)
+        } else {
+            rgb(theme::BORDER_HAIRLINE)
+        })
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+            // Master header + macOS switch
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    svg()
+                                        .path(icons::ICON_ASSISTANT)
+                                        .size(px(15.))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(theme::ACCENT_ASSISTANT)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child("One-for-All"),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(if enabled {
+                                            rgb(theme::BG_ASSISTANT_TINT)
+                                        } else {
+                                            rgb(theme::BG_ELEVATED)
+                                        })
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if enabled {
+                                            rgb(theme::ACCENT_ASSISTANT)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .child(if enabled { "Enabled" } else { "Off" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(relative(1.45))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child("Unify MCP servers, workspace skills, and shared memory across coding agents, or opt individual agents into their own isolated config."),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-toggle-one-for-all")
+                        .w(px(40.))
+                        .h(px(22.))
+                        .p(px(2.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(if enabled {
+                            rgb(theme::ACCENT_ASSISTANT)
+                        } else {
+                            rgb(theme::BG_ELEVATED)
+                        })
+                        .border_1()
+                        .border_color(if enabled {
+                            rgb(theme::ACCENT_ASSISTANT)
+                        } else {
+                            rgb(theme::BORDER_SUBTLE)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .map(|el| if enabled { el.justify_end() } else { el.justify_start() })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_one_for_all_master(cx)))
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded_full()
+                                .bg(rgb(theme::TEXT_PRIMARY)),
+                        ),
+                ),
+        )
+        .child(
+            // 3 inline toggles: Shared MCP, Shared Skills, Shared Memory
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    inline_toggle("settings-ofa-mcp", "Shared MCP", share_mcp)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_one_for_all_mcp(cx))),
+                )
+                .child(
+                    inline_toggle("settings-ofa-skills", "Shared Skills", share_skills)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_one_for_all_skills(cx))),
+                )
+                .child(
+                    inline_toggle("settings-ofa-memory", "Shared Memory", share_memory)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_one_for_all_memory(cx))),
+                ),
+        )
+        .child(
+            // Per-Agent Knowledge Mode rows
+            div()
+                .pt_3()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("PER-AGENT KNOWLEDGE MODE"),
+                )
+                .children(
+                    AgentKind::all_coding_agents()
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(idx, agent)| {
+                            let (icon_path, icon_color) =
+                                icons::thread_icon(agent, SessionRole::Standard);
+                            let (_, badge_bg, _) =
+                                theme::thread_agent_badge(agent, SessionRole::Standard);
+                            let effective = ofa.mode_for_agent(agent);
+                            let is_ofa = effective == KnowledgeMode::OneForAll;
+
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_CANVAS))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(20.))
+                                                .h(px(20.))
+                                                .flex_shrink_0()
+                                                .rounded(px(5.))
+                                                .bg(rgb(badge_bg))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    svg()
+                                                        .path(icon_path)
+                                                        .size(px(13.))
+                                                        .text_color(rgb(icon_color)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(agent.display_name()),
+                                        ),
+                                )
+                                .child(
+                                    // Crisp One-for-All | Own segmented toggle
+                                    div()
+                                        .flex_shrink_0()
+                                        .p(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::BG_CHROME))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .id(("settings-agent-ofa", idx))
+                                                .whitespace_nowrap()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(if is_ofa {
+                                                    rgb(theme::BG_ASSISTANT_TINT)
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .text_size(px(11.))
+                                                .font_weight(if is_ofa {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_ofa {
+                                                    rgb(theme::ACCENT_ASSISTANT)
+                                                } else {
+                                                    rgb(theme::TEXT_MUTED)
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_agent_knowledge_mode(
+                                                        agent,
+                                                        KnowledgeMode::OneForAll,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("One-for-All"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("settings-agent-own", idx))
+                                                .whitespace_nowrap()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(if !is_ofa {
+                                                    rgb(theme::BG_ELEVATED)
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .text_size(px(11.))
+                                                .font_weight(if !is_ofa {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if !is_ofa {
+                                                    rgb(theme::TEXT_PRIMARY)
+                                                } else {
+                                                    rgb(theme::TEXT_MUTED)
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_agent_knowledge_mode(
+                                                        agent,
+                                                        KnowledgeMode::Own,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Own"),
+                                        ),
+                                )
+                        }),
+                ),
+        )
+        .child(
+            // Shared Memory compact list with delete (×) per entry
+            div()
+                .pt_3()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(format!("SHARED MEMORY ({} ENTRIES)", memories.len())),
+                )
+                .when(memories.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::BG_CANVAS))
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("No shared memory entries yet. Shepherd and One-for-All agents can save cross-project notes here."),
+                    )
+                })
+                .children(memories.iter().take(12).enumerate().map(|(idx, mem)| {
+                    let mem_id = mem.id;
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .bg(rgb(theme::BG_CANVAS))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(mem.key.clone()),
+                                        )
+                                        .when_some(mem.source_agent, |el, agent| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1()
+                                                    .rounded(px(4.))
+                                                    .bg(rgb(theme::BG_SURFACE))
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(theme::TEXT_MUTED))
+                                                    .child(theme::provider_short(agent)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(truncate_chars(&mem.content, 120)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("settings-memory-del", idx))
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(5.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::DIFF_DEL_BG))
+                                        .text_color(rgb(theme::STATUS_ERROR))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_shared_memory(mem_id, cx);
+                                }))
+                                .child("×"),
+                        )
+                }))
+                .when(memories.len() > 12, |el| {
+                    el.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("+{} more entries", memories.len() - 12)),
+                    )
+                }),
+        )
+        .child(
+            // App Control MCP (xqc-mcp) row with 1-click Copy MCP Config button
+            div()
+                .pt_3()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("App Control MCP (xqc-mcp)"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Let external agents create projects, spawn/broadcast threads, and query shared memory via `xqc mcp`."),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-copy-mcp-config")
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(rgb(theme::BG_ELEVATED))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SUBTLE))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .hover(|s| s.bg(rgb(theme::BG_CANVAS)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_mcp_config_snippet(cx)))
+                        .child("Copy MCP Config"),
+                ),
+        )
+}
+
+fn render_terminal_live_preview(app: &XqcodeApp) -> impl IntoElement {
+    let prefs = &app.state.terminal_prefs;
     let term_theme = prefs.theme();
+    let preview_font = app.resolved_terminal_font();
     let bold_ansi = |idx: usize| -> u32 {
         if prefs.bold_as_bright {
             term_theme.ansi[idx + 8]
@@ -2461,8 +3947,10 @@ fn render_terminal_live_preview(prefs: &theme::TerminalPreferences) -> impl Into
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_3()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_MUTED))
@@ -2470,6 +3958,8 @@ fn render_terminal_live_preview(prefs: &theme::TerminalPreferences) -> impl Into
                 )
                 .child(
                     div()
+                        .min_w(px(0.))
+                        .truncate()
                         .text_size(px(10.5))
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(format!(
@@ -2552,9 +4042,10 @@ fn render_terminal_live_preview(prefs: &theme::TerminalPreferences) -> impl Into
                     div()
                         .px_4()
                         .py_3()
+                        .overflow_hidden()
                         .bg(rgb(term_theme.bg))
                         .text_color(rgb(term_theme.fg))
-                        .font(theme::terminal_font(prefs))
+                        .font(preview_font)
                         .text_size(px(prefs.font_size_px))
                         .line_height(relative(prefs.line_height))
                         .flex()
@@ -2567,12 +4058,21 @@ fn render_terminal_live_preview(prefs: &theme::TerminalPreferences) -> impl Into
                                 .whitespace_nowrap()
                                 .child(
                                     div()
+                                        .text_color(rgb(term_theme.fg))
+                                        .child("\u{f179} "),
+                                )
+                                .child(
+                                    div()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(bold_ansi(4)))
-                                        .child("~/projects/xqc"),
+                                        .child("\u{f07c} ~/projects/xqc"),
                                 )
                                 .child("  ")
-                                .child(div().text_color(rgb(term_theme.ansi[5])).child("main"))
+                                .child(
+                                    div()
+                                        .text_color(rgb(term_theme.ansi[2]))
+                                        .child("\u{e0a0} main !1"),
+                                )
                                 .child("  ")
                                 .child(
                                     div()
@@ -2639,6 +4139,376 @@ fn render_terminal_live_preview(prefs: &theme::TerminalPreferences) -> impl Into
         )
 }
 
+fn render_settings_models_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    let state = &app.state;
+    let group_by = state.model_prefs.group_by;
+    let total_count = state.models.len();
+    let visible_count = state.visible_models().len();
+    let hidden_count = total_count.saturating_sub(visible_count);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .child(
+            // Card 1: Model Menu Grouping
+            div()
+                .p_4()
+                .rounded(px(10.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child("Model Menu Grouping"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(relative(1.45))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child("Group available models by provider (Antigravity, Claude, OpenAI, …) or show a single flat list. Recently used models stay pinned at the top."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(2.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_CHROME))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .id("settings-model-group-provider")
+                                        .whitespace_nowrap()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(4.))
+                                        .bg(if group_by == ModelGroupBy::Provider {
+                                            rgb(theme::BG_ELEVATED)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(if group_by == ModelGroupBy::Provider {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if group_by == ModelGroupBy::Provider {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_SECONDARY)
+                                        })
+                                        .when(group_by != ModelGroupBy::Provider, |el| {
+                                            el.hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_model_group_by(ModelGroupBy::Provider, cx);
+                                        }))
+                                        .child("By Provider"),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-model-group-none")
+                                        .whitespace_nowrap()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(4.))
+                                        .bg(if group_by == ModelGroupBy::None {
+                                            rgb(theme::BG_ELEVATED)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(if group_by == ModelGroupBy::None {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if group_by == ModelGroupBy::None {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_SECONDARY)
+                                        })
+                                        .when(group_by != ModelGroupBy::None, |el| {
+                                            el.hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_model_group_by(ModelGroupBy::None, cx);
+                                        }))
+                                        .child("None (Flat)"),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            // Card 2: Available Models Visibility
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("AVAILABLE MODELS VISIBILITY"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(format!(
+                                            "{visible_count} visible · {hidden_count} hidden"
+                                        )),
+                                ),
+                        )
+                        .when(hidden_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("settings-models-show-all")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme::BG_SURFACE))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_SUBTLE))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(theme::BG_ELEVATED))
+                                            .border_color(rgb(theme::BORDER_FOCUS))
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.unhide_all_models(cx);
+                                    }))
+                                    .child("Show all"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .rounded(px(10.))
+                        .bg(rgb(theme::BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(state.models.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("No models available yet."),
+                            )
+                        })
+                        .children(state.models.iter().enumerate().map(|(idx, m)| {
+                            let provider = m.provider;
+                            let model_id = m.id.clone();
+                            let is_hidden = state.is_model_hidden(provider, &m.id);
+                            let is_visible = !is_hidden;
+                            let (icon_path, icon_color) =
+                                icons::thread_icon(provider, SessionRole::Standard);
+                            let (_, badge_bg, _) =
+                                theme::thread_agent_badge(provider, SessionRole::Standard);
+                            let provider_name = model_provider_group_label(provider);
+
+                            div()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_CANVAS))
+                                .hover(|s| s.bg(rgb(theme::BG_CHROME)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .w(px(22.))
+                                                .h(px(22.))
+                                                .flex_shrink_0()
+                                                .rounded(px(5.))
+                                                .bg(rgb(badge_bg))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    svg()
+                                                        .path(icon_path)
+                                                        .size(px(13.))
+                                                        .text_color(rgb(if is_visible {
+                                                            icon_color
+                                                        } else {
+                                                            theme::TEXT_MUTED
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .min_w(px(0.))
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if is_visible {
+                                                                    rgb(theme::TEXT_PRIMARY)
+                                                                } else {
+                                                                    rgb(theme::TEXT_MUTED)
+                                                                })
+                                                                .child(m.label.clone()),
+                                                        )
+                                                        .when(is_hidden, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(4.))
+                                                                    .bg(rgb(theme::BG_ELEVATED))
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(rgb(
+                                                                        theme::TEXT_MUTED,
+                                                                    ))
+                                                                    .child("Hidden"),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(theme::TEXT_MUTED))
+                                                        .child(format!(
+                                                            "{provider_name} · {}",
+                                                            m.id
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    // Crisp macOS switch: On = visible, Off = hidden
+                                    div()
+                                        .id(("settings-model-visibility-toggle", idx))
+                                        .flex_shrink_0()
+                                        .w(px(36.))
+                                        .h(px(20.))
+                                        .p(px(2.))
+                                        .rounded_full()
+                                        .bg(if is_visible {
+                                            rgb(theme::ACCENT_BLUE)
+                                        } else {
+                                            rgb(theme::BG_ELEVATED)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_visible {
+                                            rgb(theme::ACCENT_BLUE)
+                                        } else {
+                                            rgb(theme::BORDER_SUBTLE)
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .map(|el| {
+                                            if is_visible {
+                                                el.justify_end()
+                                            } else {
+                                                el.justify_start()
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_model_hidden(
+                                                provider,
+                                                model_id.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(14.))
+                                                .h(px(14.))
+                                                .rounded_full()
+                                                .bg(rgb(theme::TEXT_PRIMARY)),
+                                        ),
+                                )
+                        })),
+                ),
+        )
+}
+
 fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
     let prefs = &app.state.terminal_prefs;
     let active_theme_id = prefs.theme_id.as_str();
@@ -2647,13 +4517,15 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
     let line_height = prefs.line_height;
     let cursor_style = prefs.cursor_style;
     let bold_as_bright = prefs.bold_as_bright;
+    let mouse_mode = prefs.mouse_mode;
+    let copy_on_select = prefs.copy_on_select;
     let line_heights: [f32; 3] = [1.15, 1.30, 1.45];
 
     div()
         .flex()
         .flex_col()
         .gap_5()
-        .child(render_terminal_live_preview(prefs))
+        .child(render_terminal_live_preview(app))
         .child(
             // Color Themes with real ANSI swatch dots
             div()
@@ -2678,7 +4550,9 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                             let tid = t.id;
                             div()
                                 .id(("settings-theme", idx))
-                                .w(px(212.))
+                                .flex_1()
+                                .min_w(px(196.))
+                                .max_w(px(221.))
                                 .p_2p5()
                                 .rounded(px(8.))
                                 .bg(rgb(t.bg))
@@ -2738,26 +4612,54 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                 ),
         )
         .child(
-            // Font Family (Nerd Font + macOS mono presets)
+            // Real Installed Font Families on this Mac (with live Nerd Font fallbacks)
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("FONT FAMILY (WITH NERD FONT FALLBACKS)"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!(
+                                    "INSTALLED TERMINAL FONTS ({})",
+                                    app.installed_terminal_fonts.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Detected from macOS CoreText · Auto Nerd Font fallback"),
+                        ),
                 )
                 .child(
                     div()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(rgb(theme::BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
                         .flex()
                         .flex_row()
                         .flex_wrap()
                         .gap_1p5()
-                        .children(theme::FONT_PRESETS.iter().enumerate().map(|(idx, &font)| {
-                            let is_active = font == active_font;
+                        .children(app.installed_terminal_fonts.iter().enumerate().map(|(idx, font)| {
+                            let is_active = font.eq_ignore_ascii_case(active_font);
+                            let is_nf = theme::is_nerd_font(font);
+                            let font_name = font.clone();
+                            let chip_font = app.preview_font(font);
                             div()
                                 .id(("settings-font", idx))
                                 .px_3()
@@ -2774,6 +4676,10 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                 } else {
                                     rgb(theme::BORDER_HAIRLINE)
                                 })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
                                 .text_xs()
                                 .text_color(if is_active {
                                     rgb(theme::TEXT_PRIMARY)
@@ -2786,9 +4692,21 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_terminal_font(font, cx);
+                                    this.set_terminal_font(&font_name, cx);
                                 }))
-                                .child(font)
+                                .child(div().font(chip_font).child(font.clone()))
+                                .when(is_nf, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(3.))
+                                            .bg(rgb(0x1a2738))
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::ACCENT_BLUE))
+                                            .child("NF"),
+                                    )
+                                })
                         })),
                 ),
         )
@@ -2874,16 +4792,23 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .p(px(2.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_CHROME))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
                                 .flex()
                                 .flex_row()
-                                .gap_1()
+                                .items_center()
+                                .gap_0p5()
                                 .children(line_heights.into_iter().enumerate().map(|(idx, lh)| {
                                     let is_active = (lh - line_height).abs() < 0.05;
                                     div()
                                         .id(("settings-lh", idx))
                                         .px_2p5()
                                         .py_1()
-                                        .rounded(px(6.))
+                                        .rounded(px(4.))
                                         .bg(if is_active {
                                             rgb(theme::BG_ELEVATED)
                                         } else {
@@ -2897,7 +4822,7 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                         })
                                         .when(!is_active, |el| {
                                             el.hover(|s| {
-                                                s.bg(rgb(theme::BG_ELEVATED))
+                                                s.bg(rgb(theme::BG_SURFACE))
                                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                             })
                                         })
@@ -2915,6 +4840,7 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(
                             div()
                                 .text_xs()
@@ -2922,7 +4848,18 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                 .child("Cursor style"),
                         )
                         .child(
-                            div().flex().flex_row().gap_1().children(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(2.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_CHROME))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .children(
                                 CursorStyle::all().iter().copied().enumerate().map(
                                     |(idx, style)| {
                                         let is_active = style == cursor_style;
@@ -2930,7 +4867,7 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                             .id(("settings-cursor", idx))
                                             .px_2p5()
                                             .py_1()
-                                            .rounded(px(6.))
+                                            .rounded(px(4.))
                                             .bg(if is_active {
                                                 rgb(theme::BG_ELEVATED)
                                             } else {
@@ -2944,7 +4881,7 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                             })
                                             .when(!is_active, |el| {
                                                 el.hover(|s| {
-                                                    s.bg(rgb(theme::BG_ELEVATED))
+                                                    s.bg(rgb(theme::BG_SURFACE))
                                                         .text_color(rgb(theme::TEXT_PRIMARY))
                                                 })
                                             })
@@ -2961,16 +4898,22 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                 .child(
                     div()
                         .id("settings-bold-bright")
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap_4()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_bold_as_bright(cx);
                         }))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .text_xs()
                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                 .child("Draw bold text in bright ANSI colors"),
@@ -2981,6 +4924,7 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                 .h(px(20.))
                                 .p(px(2.))
                                 .rounded_full()
+                                .flex_shrink_0()
                                 .bg(if bold_as_bright {
                                     rgb(theme::ACCENT_BLUE)
                                 } else {
@@ -2997,6 +4941,146 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                 .items_center()
                                 .map(|el| {
                                     if bold_as_bright {
+                                        el.justify_end()
+                                    } else {
+                                        el.justify_start()
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .rounded_full()
+                                        .bg(rgb(theme::TEXT_PRIMARY)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-mouse-mode")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_terminal_mouse_mode(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child("Enable terminal mouse mode"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(relative(1.4))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("Click-drag selects text in shells; forwards mouse events to TUIs (hold Shift to select inside vim/tmux)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(20.))
+                                .p(px(2.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if mouse_mode {
+                                    rgb(theme::ACCENT_BLUE)
+                                } else {
+                                    rgb(theme::BG_ELEVATED)
+                                })
+                                .border_1()
+                                .border_color(if mouse_mode {
+                                    rgb(theme::ACCENT_BLUE)
+                                } else {
+                                    rgb(theme::BORDER_SUBTLE)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .map(|el| {
+                                    if mouse_mode {
+                                        el.justify_end()
+                                    } else {
+                                        el.justify_start()
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .rounded_full()
+                                        .bg(rgb(theme::TEXT_PRIMARY)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-copy-on-select")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_terminal_copy_on_select(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child("Automatically copy selected terminal text"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(relative(1.4))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("Copies highlighted text to the system clipboard on mouse release (⌘C always copies selection)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(20.))
+                                .p(px(2.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if copy_on_select {
+                                    rgb(theme::ACCENT_BLUE)
+                                } else {
+                                    rgb(theme::BG_ELEVATED)
+                                })
+                                .border_1()
+                                .border_color(if copy_on_select {
+                                    rgb(theme::ACCENT_BLUE)
+                                } else {
+                                    rgb(theme::BORDER_SUBTLE)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .map(|el| {
+                                    if copy_on_select {
                                         el.justify_end()
                                     } else {
                                         el.justify_start()
@@ -3061,9 +5145,12 @@ fn group_messages(messages: &[ChatMessage]) -> Vec<StreamBlock<'_>> {
 
 fn render_gui_session_pane(
     app: &XqcodeApp,
+    pane_id: PaneId,
     session: &SessionInfo,
+    is_focused: bool,
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
+    let pk = pane_id.as_u64();
     let messages = app
         .state
         .messages
@@ -3143,7 +5230,7 @@ fn render_gui_session_pane(
                     )
                     .child(
                         div()
-                            .id("btn-quota-retry-now")
+                            .id(("btn-quota-retry-now", pk))
                             .px_2p5()
                             .py_1()
                             .rounded(px(6.))
@@ -3152,7 +5239,8 @@ fn render_gui_session_pane(
                             .text_color(rgb(theme::TEXT_PRIMARY))
                             .hover(|s| s.bg(rgb(theme::BORDER_SUBTLE)))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_pane(pane_id, cx);
                                 this.approve_selected_session(true, cx);
                             }))
                             .child("Retry now"),
@@ -3205,7 +5293,7 @@ fn render_gui_session_pane(
                             .gap_1p5()
                             .child(
                                 div()
-                                    .id("btn-approve")
+                                    .id(("btn-approve", pk))
                                     .px_3()
                                     .py_1()
                                     .rounded(px(6.))
@@ -3214,14 +5302,15 @@ fn render_gui_session_pane(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::BTN_PRIMARY_FG))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focus_pane(pane_id, cx);
                                         this.approve_selected_session(true, cx);
                                     }))
                                     .child("Approve"),
                             )
                             .child(
                                 div()
-                                    .id("btn-deny")
+                                    .id(("btn-deny", pk))
                                     .px_3()
                                     .py_1()
                                     .rounded(px(6.))
@@ -3232,7 +5321,8 @@ fn render_gui_session_pane(
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focus_pane(pane_id, cx);
                                         this.approve_selected_session(false, cx);
                                     }))
                                     .child("Deny"),
@@ -3244,12 +5334,12 @@ fn render_gui_session_pane(
 
     // Scrollable conversation stream
     let mut feed = div()
-        .id("chat-feed")
+        .id(("chat-feed", pk))
         .flex_1()
         .min_h(px(0.))
         .w_full()
         .overflow_y_scroll()
-        .track_scroll(&app.chat_scroll)
+        .track_scroll(app.chat_scroll_for_pane(pane_id))
         .px_6()
         .py_5()
         .flex()
@@ -3273,17 +5363,21 @@ fn render_gui_session_pane(
                                 .py_8()
                                 .text_size(px(13.))
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!(
-                                    "Thread ready with {}. Send a prompt below.",
-                                    session.agent.display_name()
-                                )),
+                                .child(if session.role == SessionRole::Assistant {
+                                    "Shepherd is ready across all projects. Ask to create projects, orchestrate threads, broadcast, or recall shared memory.".to_string()
+                                } else {
+                                    format!(
+                                        "Thread ready with {}. Send a prompt below.",
+                                        session.agent.display_name()
+                                    )
+                                }),
                         )
                     },
                 )
                 .children(blocks.into_iter().enumerate().map(|(idx, block)| match block {
-                    StreamBlock::Message(msg) => render_chat_message(msg, idx, cx),
+                    StreamBlock::Message(msg) => render_chat_message(msg, pk, idx, cx),
                     StreamBlock::ToolGroup { id, items } => {
-                        render_tool_group_accordion(app, id, &items, idx, cx)
+                        render_tool_group_accordion(app, pk, id, &items, idx, cx)
                     }
                 }))
                 .when(
@@ -3313,7 +5407,12 @@ fn render_gui_session_pane(
                                     )
                                 })
                                 .when(!streaming_reply.is_empty(), |s| {
-                                    s.child(render_assistant_markdown(&streaming_reply, 999_999, cx))
+                                    s.child(render_assistant_markdown(
+                                        &streaming_reply,
+                                        pk,
+                                        999_999,
+                                        cx,
+                                    ))
                                 })
                                 .when(is_working, |s| {
                                     s.child(
@@ -3368,13 +5467,14 @@ fn render_gui_session_pane(
                 div()
                     .w_full()
                     .max_w(px(760.))
-                    .child(render_composer_card(app, Some(session), cx)),
+                    .child(render_composer_card(app, pane_id, Some(session), is_focused, cx)),
             ),
     )
 }
 
 fn render_chat_message(
     msg: &ChatMessage,
+    pane_key: u64,
     idx: usize,
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
@@ -3397,7 +5497,9 @@ fn render_chat_message(
                     .child(msg.content.clone()),
             )
             .into_any_element(),
-        ChatRole::Assistant => render_assistant_markdown(&msg.content, idx, cx).into_any_element(),
+        ChatRole::Assistant => {
+            render_assistant_markdown(&msg.content, pane_key, idx, cx).into_any_element()
+        }
         ChatRole::System => div()
             .px_3()
             .py_1p5()
@@ -3424,6 +5526,7 @@ fn render_chat_message(
 
 fn render_tool_group_accordion(
     app: &XqcodeApp,
+    pane_key: u64,
     id: Uuid,
     items: &[&ChatMessage],
     idx: usize,
@@ -3455,7 +5558,7 @@ fn render_tool_group_accordion(
 
     let mut group = div().flex().flex_col().gap_1p5().child(
         div()
-            .id(("tool-group", idx))
+            .id(("tool-group", pane_key.wrapping_add(idx as u64)))
             .flex()
             .flex_row()
             .items_center()
@@ -3569,6 +5672,7 @@ fn parse_markdown_segments(text: &str) -> Vec<MarkdownSegment> {
 
 fn render_assistant_markdown(
     content: &str,
+    pane_key: u64,
     msg_idx: usize,
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
@@ -3619,7 +5723,10 @@ fn render_assistant_markdown(
                             )
                             .child(
                                 div()
-                                    .id(("copy-code", msg_idx * 100 + s_idx))
+                                    .id((
+                                        "copy-code",
+                                        pane_key.wrapping_add((msg_idx * 100 + s_idx) as u64),
+                                    ))
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(px(4.))
@@ -3656,9 +5763,47 @@ fn render_assistant_markdown(
 
 fn render_composer_card(
     app: &XqcodeApp,
+    pane_id: PaneId,
     session: Option<&SessionInfo>,
+    is_focused: bool,
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
+    let pk = pane_id.as_u64();
+    if !is_focused {
+        let draft = session
+            .and_then(|s| app.state.composer_drafts.get(&s.id))
+            .map(String::as_str)
+            .unwrap_or("");
+        let label = if !draft.trim().is_empty() {
+            format!("Draft: {}", truncate_chars(draft, 90))
+        } else {
+            "Click to focus this pane and type a prompt…".to_string()
+        };
+        return div()
+            .id(("composer-unfocused", pk))
+            .w_full()
+            .rounded(px(10.))
+            .bg(rgb(theme::BG_SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER_HAIRLINE))
+            .px_3p5()
+            .py_2p5()
+            .text_xs()
+            .text_color(rgb(theme::TEXT_MUTED))
+            .hover(|s| {
+                s.bg(rgb(theme::BG_ELEVATED))
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.focus_pane(pane_id, cx);
+            }))
+            .child(label)
+            .into_any_element();
+    }
+
     let text = &app.state.composer_text;
     let cursor = app.state.composer_cursor.min(text.len());
     let has_text = !text.trim().is_empty();
@@ -3701,12 +5846,12 @@ fn render_composer_card(
     };
 
     div()
-        .id("composer-wrapper")
+        .id(("composer-wrapper", pk))
         .w_full()
         .relative()
         .child(
             div()
-                .id("composer-card")
+                .id(("composer-card", pk))
                 .w_full()
                 .rounded(px(12.))
                 .bg(rgb(theme::BG_ELEVATED))
@@ -3721,7 +5866,7 @@ fn render_composer_card(
                 .child(
                     // Input field with visible cursor caret
                     div()
-                        .id("composer-input")
+                        .id(("composer-input", pk))
                         .min_h(px(46.))
                         .max_h(px(160.))
                         .overflow_y_scroll()
@@ -3743,6 +5888,9 @@ fn render_composer_card(
                                     div()
                                         .text_color(rgb(theme::TEXT_MUTED))
                                         .child(match session.map(|s| s.role) {
+                                            Some(SessionRole::Assistant) => {
+                                                "Ask Shepherd to create projects, orchestrate threads, broadcast to all agents, or recall shared memory…"
+                                            }
                                             Some(SessionRole::Orchestrator) => {
                                                 "Direct the orchestrator, delegate tasks, or say \"emergency meeting\"…"
                                             }
@@ -3797,7 +5945,7 @@ fn render_composer_card(
                         .gap_2()
                         .child(
                             div()
-                                .id("btn-composer-model")
+                                .id(("btn-composer-model", pk))
                                 .h(px(28.))
                                 .px_2()
                                 .rounded(px(6.))
@@ -3860,7 +6008,7 @@ fn render_composer_card(
                                 })
                                 .child(
                                     div()
-                                        .id("btn-composer-send")
+                                        .id(("btn-composer-send", pk))
                                         .w(px(28.))
                                         .h(px(28.))
                                         .rounded_full()
@@ -3891,6 +6039,7 @@ fn render_composer_card(
         .when(app.state.model_menu_open, |el| {
             el.child(deferred(render_model_effort_popover(app, cx)).with_priority(1))
         })
+        .into_any_element()
 }
 
 fn render_model_effort_popover(
@@ -3901,6 +6050,7 @@ fn render_model_effort_popover(
     let active_provider = state.selected_provider;
     let active_model_id = state.selected_model_id.as_str();
     let active_effort = state.selected_effort;
+    let group_by = state.model_prefs.group_by;
 
     let provider_order = [
         AgentKind::Agy,
@@ -3910,12 +6060,24 @@ fn render_model_effort_popover(
         AgentKind::OpenCode,
     ];
 
+    let visible_models = state.visible_models();
+    let recent_models = state.recent_visible_models();
+    let recent_keys: std::collections::HashSet<String> = recent_models
+        .iter()
+        .map(|m| WorkspaceState::model_key(m.provider, &m.id))
+        .collect();
+    let remaining_models: Vec<&ModelOption> = visible_models
+        .iter()
+        .copied()
+        .filter(|m| !recent_keys.contains(&WorkspaceState::model_key(m.provider, &m.id)))
+        .collect();
+
     div()
         .id("model-effort-popover")
         .absolute()
         .bottom(px(46.))
         .left(px(12.))
-        .w(px(360.))
+        .w(px(368.))
         .rounded(px(10.))
         .bg(rgb(theme::BG_ELEVATED))
         .border_1()
@@ -3928,7 +6090,127 @@ fn render_model_effort_popover(
         .flex()
         .flex_col()
         .child(
-            // Model list grouped by provider
+            // Compact popover header: Group toggle + Settings -> Models shortcut
+            div()
+                .px_2p5()
+                .py_1p5()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .bg(rgb(theme::BG_CHROME))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Group"),
+                        )
+                        .child(
+                            div()
+                                .p(px(2.))
+                                .rounded(px(5.))
+                                .bg(rgb(theme::BG_CANVAS))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .id("model-popover-group-provider")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.))
+                                        .bg(if group_by == ModelGroupBy::Provider {
+                                            rgb(theme::BG_ELEVATED)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(if group_by == ModelGroupBy::Provider {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if group_by == ModelGroupBy::Provider {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_SECONDARY)
+                                        })
+                                        .when(group_by != ModelGroupBy::Provider, |el| {
+                                            el.hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_model_group_by(ModelGroupBy::Provider, cx);
+                                        }))
+                                        .child(ModelGroupBy::Provider.label()),
+                                )
+                                .child(
+                                    div()
+                                        .id("model-popover-group-none")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.))
+                                        .bg(if group_by == ModelGroupBy::None {
+                                            rgb(theme::BG_ELEVATED)
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(if group_by == ModelGroupBy::None {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if group_by == ModelGroupBy::None {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_SECONDARY)
+                                        })
+                                        .when(group_by != ModelGroupBy::None, |el| {
+                                            el.hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_model_group_by(ModelGroupBy::None, cx);
+                                        }))
+                                        .child(ModelGroupBy::None.label()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("model-popover-manage")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .hover(|s| {
+                            s.bg(rgb(theme::BG_SURFACE))
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings(SettingsTab::Models, cx);
+                        }))
+                        .child("Manage…"),
+                ),
+        )
+        .child(
+            // Available models list (Recently Used pinned on top, then grouped by Provider or Flat)
             div()
                 .id("model-popover-list")
                 .max_h(px(310.))
@@ -3937,95 +6219,374 @@ fn render_model_effort_popover(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(provider_order.into_iter().enumerate().map(|(p_idx, provider)| {
-                    let installed = app.is_provider_installed(provider);
-                    let models = state.models_for_provider(provider);
-
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
+                .map(|el| {
+                    if visible_models.is_empty() {
+                        el.child(
                             div()
-                                .px_2()
-                                .py_0p5()
+                                .py_6()
+                                .px_3()
                                 .flex()
-                                .flex_row()
+                                .flex_col()
                                 .items_center()
-                                .justify_between()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(rgb(if installed {
-                                                    theme::provider_color(provider)
-                                                } else {
-                                                    theme::STATUS_IDLE
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(theme::TEXT_MUTED))
-                                                .child(provider.display_name()),
-                                        ),
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child("All models are hidden"),
                                 )
-                                .when(!installed, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("not installed"),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("Restore models here or adjust visibility in Settings → Models."),
+                                )
+                                .child(
+                                    div()
+                                        .id("model-popover-restore-all")
+                                        .mt_1()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::BG_SURFACE))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .hover(|s| {
+                                            s.bg(rgb(theme::BG_CANVAS))
+                                                .border_color(rgb(theme::BORDER_FOCUS))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.unhide_all_models(cx);
+                                        }))
+                                        .child("Restore all models"),
+                                ),
                         )
-                        .children(models.into_iter().enumerate().map(|(m_idx, m)| {
-                            let is_sel =
-                                provider == active_provider && m.id == active_model_id;
-                            let mid = m.id.clone();
-                            div()
-                                .id(("model-opt", p_idx * 100 + m_idx))
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(6.))
-                                .bg(if is_sel {
-                                    rgb(theme::BG_SURFACE)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(if installed {
-                                    rgb(theme::TEXT_PRIMARY)
-                                } else {
-                                    rgb(theme::TEXT_MUTED)
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_model(provider, mid.clone(), cx);
-                                }))
-                                .child(m.label.clone())
-                                .when(is_sel, |el| {
-                                    el.child(
+                    } else {
+                        let has_recent = !recent_models.is_empty();
+                        let has_remaining = !remaining_models.is_empty();
+
+                        el.when(has_recent, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
                                         div()
-                                            .text_color(rgb(theme::ACCENT_BLUE))
-                                            .child("✓"),
+                                            .px_2()
+                                            .py_0p5()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("RECENTLY USED"),
                                     )
-                                })
-                        }))
-                })),
+                                    .children(recent_models.iter().enumerate().map(|(r_idx, m)| {
+                                        let provider = m.provider;
+                                        let installed = app.is_provider_installed(provider);
+                                        let is_sel =
+                                            provider == active_provider && m.id == active_model_id;
+                                        let mid = m.id.clone();
+                                        let (icon_path, icon_color) =
+                                            icons::thread_icon(provider, SessionRole::Standard);
+                                        let provider_pill = model_provider_group_label(provider);
+
+                                        div()
+                                            .id(("model-recent-opt", r_idx))
+                                            .h(px(28.))
+                                            .px_2()
+                                            .rounded(px(6.))
+                                            .bg(if is_sel {
+                                                rgb(theme::BG_SURFACE)
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .text_xs()
+                                            .text_color(if installed {
+                                                rgb(theme::TEXT_PRIMARY)
+                                            } else {
+                                                rgb(theme::TEXT_MUTED)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_model(provider, mid.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        svg()
+                                                            .path(icon_path)
+                                                            .size(px(12.))
+                                                            .text_color(rgb(if installed {
+                                                                icon_color
+                                                            } else {
+                                                                theme::TEXT_MUTED
+                                                            })),
+                                                    )
+                                                    .child(m.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(px(4.))
+                                                            .bg(rgb(theme::BG_CHROME))
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(theme::TEXT_MUTED))
+                                                            .child(provider_pill),
+                                                    )
+                                                    .when(is_sel, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(rgb(theme::ACCENT_BLUE))
+                                                                .child("✓"),
+                                                        )
+                                                    }),
+                                            )
+                                    })),
+                            )
+                        })
+                        .when(has_recent && has_remaining, |el| {
+                            el.child(div().h(px(1.)).bg(rgb(theme::BORDER_HAIRLINE)))
+                        })
+                        .when(has_remaining && group_by == ModelGroupBy::Provider, |el| {
+                            el.children(provider_order.into_iter().enumerate().filter_map(
+                                |(p_idx, provider)| {
+                                    let models: Vec<&ModelOption> = remaining_models
+                                        .iter()
+                                        .copied()
+                                        .filter(|m| m.provider == provider)
+                                        .collect();
+                                    if models.is_empty() {
+                                        return None;
+                                    }
+                                    let installed = app.is_provider_installed(provider);
+                                    let (icon_path, icon_color) =
+                                        icons::thread_icon(provider, SessionRole::Standard);
+                                    let group_label = model_provider_group_label(provider);
+
+                                    Some(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                svg()
+                                                                    .path(icon_path)
+                                                                    .size(px(12.))
+                                                                    .text_color(rgb(
+                                                                        if installed {
+                                                                            icon_color
+                                                                        } else {
+                                                                            theme::TEXT_MUTED
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgb(
+                                                                        theme::TEXT_MUTED,
+                                                                    ))
+                                                                    .child(group_label),
+                                                            ),
+                                                    )
+                                                    .when(!installed, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(10.))
+                                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                                .child("not installed"),
+                                                        )
+                                                    }),
+                                            )
+                                            .children(models.into_iter().enumerate().map(
+                                                |(m_idx, m)| {
+                                                    let is_sel = provider == active_provider
+                                                        && m.id == active_model_id;
+                                                    let mid = m.id.clone();
+                                                    div()
+                                                        .id(("model-opt", p_idx * 100 + m_idx))
+                                                        .h(px(28.))
+                                                        .px_2p5()
+                                                        .rounded(px(6.))
+                                                        .bg(if is_sel {
+                                                            rgb(theme::BG_SURFACE)
+                                                        } else {
+                                                            rgba(0x00000000)
+                                                        })
+                                                        .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_xs()
+                                                        .text_color(if installed {
+                                                            rgb(theme::TEXT_PRIMARY)
+                                                        } else {
+                                                            rgb(theme::TEXT_MUTED)
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.select_model(
+                                                                    provider,
+                                                                    mid.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(m.label.clone())
+                                                        .when(is_sel, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(rgb(
+                                                                        theme::ACCENT_BLUE,
+                                                                    ))
+                                                                    .child("✓"),
+                                                            )
+                                                        })
+                                                },
+                                            )),
+                                    )
+                                },
+                            ))
+                        })
+                        .when(has_remaining && group_by == ModelGroupBy::None, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .children(remaining_models.iter().enumerate().map(
+                                        |(f_idx, m)| {
+                                            let provider = m.provider;
+                                            let installed = app.is_provider_installed(provider);
+                                            let is_sel = provider == active_provider
+                                                && m.id == active_model_id;
+                                            let mid = m.id.clone();
+                                            let (icon_path, icon_color) =
+                                                icons::thread_icon(provider, SessionRole::Standard);
+                                            let provider_pill =
+                                                model_provider_group_label(provider);
+
+                                            div()
+                                                .id(("model-flat-opt", f_idx))
+                                                .h(px(28.))
+                                                .px_2()
+                                                .rounded(px(6.))
+                                                .bg(if is_sel {
+                                                    rgb(theme::BG_SURFACE)
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .text_xs()
+                                                .text_color(if installed {
+                                                    rgb(theme::TEXT_PRIMARY)
+                                                } else {
+                                                    rgb(theme::TEXT_MUTED)
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_model(provider, mid.clone(), cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            svg()
+                                                                .path(icon_path)
+                                                                .size(px(12.))
+                                                                .text_color(rgb(if installed {
+                                                                    icon_color
+                                                                } else {
+                                                                    theme::TEXT_MUTED
+                                                                })),
+                                                        )
+                                                        .child(m.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded(px(4.))
+                                                                .bg(rgb(theme::BG_CHROME))
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                                .child(provider_pill),
+                                                        )
+                                                        .when(is_sel, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(rgb(
+                                                                        theme::ACCENT_BLUE,
+                                                                    ))
+                                                                    .child("✓"),
+                                                            )
+                                                        }),
+                                                )
+                                        },
+                                    )),
+                            )
+                        })
+                    }
+                }),
         )
         .child(
             // Effort level selector bar
@@ -4108,9 +6669,12 @@ fn render_model_effort_popover(
 
 fn render_terminal_pane(
     app: &XqcodeApp,
+    pane_id: PaneId,
     session: &SessionInfo,
+    is_focused: bool,
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
+    let pk = pane_id.as_u64();
     let sid = session.id;
     let prefs = &app.state.terminal_prefs;
     let term_theme = prefs.theme();
@@ -4122,6 +6686,15 @@ fn render_terminal_pane(
         .map(|t| (t.cols(), t.rows()))
         .unwrap_or(app.last_terminal_size);
     let scroll_offset = term.map(|t| t.scrollback_offset()).unwrap_or(0);
+    let has_selection = term.is_some_and(|t| t.has_selection());
+    let mouse_mode = prefs.mouse_mode;
+    let resolved_font = app.resolved_terminal_font();
+    let bounds_map = app.pane_terminal_bounds.clone();
+    let focused_bounds_cell = if is_focused {
+        Some(app.terminal_grid_bounds.clone())
+    } else {
+        None
+    };
     let osc_title = term
         .and_then(|t| t.osc_title())
         .filter(|t| !t.trim().is_empty())
@@ -4144,6 +6717,8 @@ fn render_terminal_pane(
             // 32px Herdr/iTerm-style slim terminal header
             div()
                 .h(px(32.))
+                .flex_shrink_0()
+                .overflow_hidden()
                 .px_3p5()
                 .bg(rgb(theme::BG_CHROME))
                 .border_b_1()
@@ -4157,24 +6732,89 @@ fn render_terminal_pane(
                     div()
                         .flex_1()
                         .min_w(px(0.))
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(
+                        .child({
+                            let (icon_path, icon_color) =
+                                icons::thread_icon(session.agent, session.role);
                             div()
+                                .flex_shrink_0()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.))
                                 .bg(rgb(theme::BG_SURFACE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(session.agent.as_str()),
-                        )
+                                .child(
+                                    svg()
+                                        .path(icon_path)
+                                        .size(px(12.))
+                                        .text_color(rgb(icon_color)),
+                                )
+                                .child(session.agent.as_str())
+                        })
+                        .child({
+                            let status_pill_text: Option<(String, u32, u32)> = match &session.state
+                            {
+                                AgentState::Working { message, .. } => Some((
+                                    format!(
+                                        "{} {}",
+                                        spinner_glyph(app.anim_frame),
+                                        message.as_deref().unwrap_or("Thinking…")
+                                    ),
+                                    0x4c8bf522,
+                                    theme::STATUS_WORKING,
+                                )),
+                                AgentState::Blocked {
+                                    kind: BlockedKind::QuotaLimit,
+                                    ..
+                                } => Some((
+                                    "Rate limited".to_string(),
+                                    0xa78bfa24,
+                                    theme::STATUS_QUOTA,
+                                )),
+                                AgentState::Blocked { .. } => Some((
+                                    "Waiting for approval".to_string(),
+                                    0xd99b2626,
+                                    theme::STATUS_BLOCKED,
+                                )),
+                                _ => None,
+                            };
+                            if let Some((label, bg_hex, fg_hex)) = status_pill_text {
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(rgba(bg_hex))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(fg_hex))
+                                    .child(render_status_traffic_light(
+                                        &session.state,
+                                        app.anim_frame,
+                                    ))
+                                    .child(label)
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        })
                         .when_some(osc_title, |el, title| {
                             el.child(
                                 div()
+                                    .min_w(px(0.))
                                     .truncate()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
@@ -4184,6 +6824,7 @@ fn render_terminal_pane(
                         })
                         .child(
                             div()
+                                .min_w(px(0.))
                                 .truncate()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::TEXT_MUTED))
@@ -4205,7 +6846,7 @@ fn render_terminal_pane(
                         )
                         .child(
                             div()
-                                .id("btn-term-theme")
+                                .id(("btn-term-theme", pk))
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.))
@@ -4223,7 +6864,73 @@ fn render_terminal_pane(
                         )
                         .child(
                             div()
-                                .id("btn-term-paste")
+                                .id(("btn-term-mouse", pk))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(if mouse_mode {
+                                    rgb(theme::BG_SURFACE)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .text_size(px(11.))
+                                .text_color(if mouse_mode {
+                                    rgb(theme::TEXT_SECONDARY)
+                                } else {
+                                    rgb(theme::TEXT_MUTED)
+                                })
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_terminal_mouse_mode(cx);
+                                }))
+                                .child(if mouse_mode { "Mouse" } else { "Select" }),
+                        )
+                        .child(
+                            div()
+                                .id(("btn-term-copy", pk))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(if has_selection {
+                                    rgb(0x1a2738)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .text_size(px(11.))
+                                .font_weight(if has_selection {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if has_selection {
+                                    rgb(theme::ACCENT_BLUE)
+                                } else {
+                                    rgb(theme::TEXT_MUTED)
+                                })
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.focus_pane(pane_id, cx);
+                                    if !this.copy_terminal_selection(cx) {
+                                        this.copy_terminal_all_output(cx);
+                                    }
+                                }))
+                                .child(if has_selection {
+                                    "Copy Selection"
+                                } else {
+                                    "Copy"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(("btn-term-paste", pk))
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.))
@@ -4234,14 +6941,15 @@ fn render_terminal_pane(
                                         .text_color(rgb(theme::TEXT_PRIMARY))
                                 })
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.focus_pane(pane_id, cx);
                                     this.paste_into_terminal(cx);
                                 }))
                                 .child("Paste"),
                         )
                         .child(
                             div()
-                                .id("btn-term-close")
+                                .id(("btn-term-close", pk))
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.))
@@ -4260,23 +6968,79 @@ fn render_terminal_pane(
                 ),
         )
         .child(
-            // Real ANSI/TrueColor/NerdFont terminal viewport with mouse-wheel scrollback
+            // Real ANSI/TrueColor/NerdFont terminal viewport with mouse mode, drag text selection & scrollback
             div()
-                .id("terminal-grid")
+                .id(("terminal-grid", pk))
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
+                .relative()
                 .px(px(16.))
                 .py(px(10.))
                 .bg(rgb(term_theme.bg))
                 .text_color(rgb(term_theme.fg))
-                .font(theme::terminal_font(prefs))
+                .font(resolved_font)
                 .text_size(px(prefs.font_size_px))
                 .line_height(relative(prefs.line_height))
+                .cursor_text()
                 .overflow_hidden()
-                .on_scroll(cx.listener(XqcodeApp::on_terminal_scroll))
+                .on_scroll(cx.listener(move |this, ev, window, cx| {
+                    this.on_pane_terminal_scroll(pane_id, sid, ev, window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev, window, cx| {
+                        this.on_pane_terminal_mouse_down(pane_id, sid, ev, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev, window, cx| {
+                        this.on_pane_terminal_mouse_down(pane_id, sid, ev, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, ev, window, cx| {
+                        this.on_pane_terminal_mouse_down(pane_id, sid, ev, window, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev, window, cx| {
+                    this.on_pane_terminal_mouse_move(pane_id, sid, ev, window, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev, window, cx| {
+                        this.on_pane_terminal_mouse_up(pane_id, sid, ev, window, cx);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev, window, cx| {
+                        this.on_pane_terminal_mouse_up(pane_id, sid, ev, window, cx);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(move |this, ev, window, cx| {
+                        this.on_pane_terminal_mouse_up(pane_id, sid, ev, window, cx);
+                    }),
+                )
                 .flex()
                 .flex_col()
+                .child(
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            bounds_map.borrow_mut().insert(pane_id, bounds);
+                            if let Some(cell) = &focused_bounds_cell {
+                                cell.set(Some(bounds));
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .children(styled_rows.into_iter().map(|row| {
                     let styled = if row.text.is_empty() && row.highlights.is_empty() {
                         StyledText::new(" ")

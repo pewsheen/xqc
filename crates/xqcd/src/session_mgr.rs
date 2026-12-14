@@ -13,15 +13,17 @@ use xqcode_adapters::discovery::find_binary_in_path;
 use xqcode_adapters::{AdapterRegistry, AdapterRunRequest, AgentEvent, build_handoff_packet};
 use xqcode_core::{
     ArtifactServer, CustomizationHub, GovernorConfig, GovernorDecision, Ledger, QuotaConfig,
-    RetryDecision, SwarmGovernor, WorktreeHandle, WorktreeManager, evaluate_failure, get_git_diff,
-    inspect_git_status, is_usage_limit_error, normalize_prompt, parse_retry_after_seconds,
+    RetryDecision, SkillEntry, SwarmGovernor, WorktreeHandle, WorktreeManager, evaluate_failure,
+    get_git_diff, inspect_git_status, is_usage_limit_error, normalize_prompt,
+    parse_retry_after_seconds,
 };
 use xqcode_plugins::{OverlayPipeline, discover_antigravity_hooks, discover_plugins};
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactRef, BlockedKind, ChatMessage, ChatRole, DaemonEvent,
-    DaemonRequest, DaemonResponse, DaemonStatusInfo, OverlayContext, OverlayHookPoint,
-    OverlayVerdict, RemoteHostConfig, SessionId, SessionInfo, SessionMode, SessionRole,
-    SwarmPattern, SwarmRun, UsageTelemetry, WorkerSpec, WorkerState, new_id,
+    DaemonRequest, DaemonResponse, DaemonStatusInfo, GitDiffResult, GitStatusSnapshot,
+    KnowledgeMode, MemoryEntry, OverlayContext, OverlayHookPoint, OverlayVerdict, ProjectRecord,
+    RemoteHostConfig, SessionId, SessionInfo, SessionMode, SessionRole, SwarmPattern, SwarmRun,
+    UsageTelemetry, WorkerSpec, WorkerState, new_id,
 };
 
 use crate::pty_mux::PtyManager;
@@ -31,6 +33,18 @@ use crate::remote;
 pub const MAX_PTY_INPUT_BYTES: usize = 64 * 1024;
 /// Maximum number of workers allowed in a single `DaemonRequest::StartSwarm` call.
 pub const MAX_SWARM_WORKERS: usize = 32;
+/// Maximum time allowed for skill discovery during prompt context injection.
+const SKILLS_DISCOVERY_PROMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time allowed for explicit `ListSkills` / `SyncHub` RPC filesystem operations.
+const HUB_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time allowed for `GetGitStatus` / `GetGitDiff` RPCs.
+const GIT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time allowed for PATH binary / provider / remote discovery probes.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum time allowed for startup overlay/plugin discovery.
+const OVERLAY_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Canonical label for the singleton App Assistant session.
+pub const SHEPHERD_ASSISTANT_LABEL: &str = "Shepherd · App Assistant";
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -129,18 +143,40 @@ impl DaemonState {
             })?)
         };
 
-        // Reset any sessions left in `AgentState::Working` from a previous daemon crash/restart
-        // so stale spinners never persist forever.
+        // Clean up any legacy closed sessions or orphaned dead terminal sessions from a prior
+        // daemon run, and reset any GUI sessions left in `AgentState::Working` from a crash so
+        // stale spinners never persist forever.
         if let Ok(sessions) = ledger.list_sessions() {
             let now = Utc::now();
             for mut session in sessions {
+                let is_legacy_closed = matches!(
+                    &session.state,
+                    AgentState::Done { summary: Some(s) } if s == "Session closed"
+                );
+                if is_legacy_closed || session.mode == SessionMode::Terminal {
+                    if let Err(err) = ledger.delete_session(session.id) {
+                        tracing::warn!(
+                            session_id = %session.id,
+                            "failed pruning closed/dead session on startup: {err}"
+                        );
+                    }
+                    continue;
+                }
+                let mut needs_upsert = false;
+                if session.role == SessionRole::Assistant && session.label != SHEPHERD_ASSISTANT_LABEL {
+                    session.label = SHEPHERD_ASSISTANT_LABEL.to_string();
+                    needs_upsert = true;
+                }
                 if matches!(session.state, AgentState::Working { .. }) {
                     session.state = AgentState::Idle;
+                    needs_upsert = true;
+                }
+                if needs_upsert {
                     session.updated_at = now;
                     if let Err(err) = ledger.upsert_session(&session) {
                         tracing::warn!(
                             session_id = %session.id,
-                            "failed resetting stale Working session on startup: {err}"
+                            "failed migrating/resetting session on startup: {err}"
                         );
                     }
                 }
@@ -148,10 +184,32 @@ impl DaemonState {
         }
 
         let adapters = Arc::new(AdapterRegistry::new());
-        let overlays = Arc::new(load_overlay_pipeline(
-            &config.workspace_path,
-            config.trust_workspace_plugins,
-        ));
+        let ws_for_overlays = config.workspace_path.clone();
+        let trust_ws_plugins = config.trust_workspace_plugins;
+        let overlays = Arc::new(
+            match tokio::time::timeout(
+                OVERLAY_LOAD_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    load_overlay_pipeline(&ws_for_overlays, trust_ws_plugins)
+                }),
+            )
+            .await
+            {
+                Ok(Ok(pipeline)) => pipeline,
+                Ok(Err(err)) => {
+                    tracing::warn!("overlay discovery blocking task failed: {err}");
+                    OverlayPipeline::new()
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        workspace = %config.workspace_path.display(),
+                        timeout_secs = OVERLAY_LOAD_TIMEOUT.as_secs(),
+                        "overlay discovery timed out on startup; continuing with empty overlay pipeline"
+                    );
+                    OverlayPipeline::new()
+                }
+            },
+        );
         let (events_tx, _) = broadcast::channel(4096);
         let closed_sessions = Arc::new(Mutex::new(HashSet::new()));
         let pty = Arc::new(PtyManager::with_closed_sessions(
@@ -289,7 +347,23 @@ impl DaemonState {
                             .any(|w| matches!(w.state, WorkerState::Queued | WorkerState::Running))
                     })
                     .count();
-                let providers = self.adapters.discover_providers();
+                let adapters_for_probe = self.adapters.clone();
+                let providers = match tokio::time::timeout(
+                    DISCOVERY_TIMEOUT,
+                    tokio::task::spawn_blocking(move || adapters_for_probe.discover_providers()),
+                )
+                .await
+                {
+                    Ok(Ok(list)) => list,
+                    Ok(Err(err)) => {
+                        tracing::warn!("provider discovery task failed: {err}");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!("provider discovery timed out during DaemonStatus");
+                        Vec::new()
+                    }
+                };
                 let remotes = self.merged_remotes().await?;
                 let info = DaemonStatusInfo {
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -306,7 +380,7 @@ impl DaemonState {
             }
 
             DaemonRequest::ListProviders => {
-                let providers = self.adapters.discover_providers();
+                let providers = xqcode_adapters::discover_providers_live().await;
                 Ok(serde_json::to_value(providers)?)
             }
 
@@ -340,7 +414,13 @@ impl DaemonState {
             }
 
             DaemonRequest::ListSessions => {
-                let sessions = self.ledger.list_sessions()?;
+                let closed = self.closed_sessions.lock().clone();
+                let sessions: Vec<SessionInfo> = self
+                    .ledger
+                    .list_sessions()?
+                    .into_iter()
+                    .filter(|s| !closed.contains(&s.id))
+                    .collect();
                 Ok(serde_json::to_value(sessions)?)
             }
 
@@ -477,13 +557,39 @@ impl DaemonState {
 
             DaemonRequest::ListSkills { workspace_path } => {
                 let ws = self.resolve_workspace(&workspace_path);
-                let skills = CustomizationHub::new().discover_skills(&ws);
+                let skills = discover_skills_with_timeout(ws, HUB_RPC_TIMEOUT).await;
                 Ok(serde_json::to_value(skills)?)
             }
 
             DaemonRequest::SyncHub { workspace_path } => {
                 let ws = self.resolve_workspace(&workspace_path);
-                let report = CustomizationHub::new().sync_workspace_hub(&ws)?;
+                let ws_for_log = ws.clone();
+                let report = match tokio::time::timeout(
+                    HUB_RPC_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        CustomizationHub::new().sync_workspace_hub(&ws)
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(res)) => res?,
+                    Ok(Err(err)) => {
+                        return Err(RpcError::internal(format!(
+                            "sync_workspace_hub blocking task failed: {err}"
+                        )));
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            workspace = %ws_for_log.display(),
+                            timeout_secs = HUB_RPC_TIMEOUT.as_secs(),
+                            "sync_workspace_hub timed out"
+                        );
+                        return Err(RpcError::internal(format!(
+                            "sync_workspace_hub timed out after {}s",
+                            HUB_RPC_TIMEOUT.as_secs()
+                        )));
+                    }
+                };
                 Ok(serde_json::to_value(report)?)
             }
 
@@ -584,7 +690,37 @@ impl DaemonState {
                 workspace_path,
             } => {
                 let dir = self.resolve_git_target_dir(session_id, workspace_path.as_deref())?;
-                let snapshot = inspect_git_status(&dir).await;
+                let dir_for_log = dir.clone();
+                let handle = tokio::runtime::Handle::current();
+                let snapshot = match tokio::time::timeout(
+                    GIT_RPC_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        handle.block_on(async move {
+                            tokio::time::timeout(GIT_RPC_TIMEOUT, inspect_git_status(&dir))
+                                .await
+                                .unwrap_or_default()
+                        })
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(snap)) => snap,
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            dir = %dir_for_log.display(),
+                            "GetGitStatus blocking task failed: {err}"
+                        );
+                        GitStatusSnapshot::default()
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            dir = %dir_for_log.display(),
+                            timeout_secs = GIT_RPC_TIMEOUT.as_secs(),
+                            "GetGitStatus timed out"
+                        );
+                        GitStatusSnapshot::default()
+                    }
+                };
                 Ok(serde_json::to_value(snapshot)?)
             }
 
@@ -595,7 +731,56 @@ impl DaemonState {
                 staged,
             } => {
                 let dir = self.resolve_git_target_dir(session_id, workspace_path.as_deref())?;
-                let diff = get_git_diff(&dir, file_path.as_deref(), staged).await;
+                let dir_for_log = dir.clone();
+                let fallback_file_path = file_path.clone();
+                let handle = tokio::runtime::Handle::current();
+                let diff = match tokio::time::timeout(
+                    GIT_RPC_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        handle.block_on(async move {
+                            tokio::time::timeout(
+                                GIT_RPC_TIMEOUT,
+                                get_git_diff(&dir, file_path.as_deref(), staged),
+                            )
+                            .await
+                            .unwrap_or_else(|_| GitDiffResult {
+                                file_path,
+                                staged,
+                                diff: String::new(),
+                                truncated: false,
+                            })
+                        })
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(diff)) => diff,
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            dir = %dir_for_log.display(),
+                            "GetGitDiff blocking task failed: {err}"
+                        );
+                        GitDiffResult {
+                            file_path: fallback_file_path,
+                            staged,
+                            diff: String::new(),
+                            truncated: false,
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            dir = %dir_for_log.display(),
+                            timeout_secs = GIT_RPC_TIMEOUT.as_secs(),
+                            "GetGitDiff timed out"
+                        );
+                        GitDiffResult {
+                            file_path: fallback_file_path,
+                            staged,
+                            diff: String::new(),
+                            truncated: false,
+                        }
+                    }
+                };
                 Ok(serde_json::to_value(diff)?)
             }
 
@@ -660,6 +845,85 @@ impl DaemonState {
                     "cleared_sessions": clear_sessions,
                 }))
             }
+
+            DaemonRequest::ListProjects => {
+                let projects = self.ledger.list_projects()?;
+                Ok(serde_json::to_value(projects)?)
+            }
+
+            DaemonRequest::AddProject { path, name } => self.add_project(path, name),
+
+            DaemonRequest::RemoveProject { path } => self.remove_project(path),
+
+            DaemonRequest::GetOrCreateAssistant {
+                workspace_path,
+                agent,
+                model,
+            } => {
+                self.get_or_create_assistant(workspace_path, agent, model)
+                    .await
+            }
+
+            DaemonRequest::BroadcastPrompt {
+                prompt,
+                workspace_path,
+                exclude_session_id,
+            } => {
+                self.broadcast_prompt(prompt, workspace_path, exclude_session_id)
+                    .await
+            }
+
+            DaemonRequest::SetSessionKnowledgeMode { session_id, mode } => {
+                self.set_session_knowledge_mode(session_id, mode)
+            }
+
+            DaemonRequest::GetOneForAllConfig => {
+                let config = self.ledger.get_one_for_all_config()?;
+                Ok(serde_json::to_value(config)?)
+            }
+
+            DaemonRequest::SetOneForAllConfig { config } => {
+                self.ledger.set_one_for_all_config(&config)?;
+                let _ = self.events_tx.send(DaemonEvent::OneForAllUpdated {
+                    config: config.clone(),
+                });
+                Ok(serde_json::to_value(config)?)
+            }
+
+            DaemonRequest::ListMemories {
+                query,
+                workspace_path,
+                limit,
+            } => {
+                let ws_norm = workspace_path
+                    .as_deref()
+                    .and_then(normalize_optional_workspace);
+                let resolved_limit = limit.unwrap_or(100).clamp(1, 500);
+                let entries = self.ledger.list_memories(
+                    query.as_deref(),
+                    ws_norm.as_deref(),
+                    resolved_limit,
+                )?;
+                Ok(serde_json::to_value(entries)?)
+            }
+
+            DaemonRequest::PutMemory {
+                key,
+                content,
+                tags,
+                workspace_path,
+                source_session_id,
+                source_agent,
+            } => self.put_memory(
+                key,
+                content,
+                tags,
+                workspace_path,
+                source_session_id,
+                source_agent,
+            ),
+
+            DaemonRequest::DeleteMemory { id } => self.delete_memory(id),
         }
     }
 
@@ -754,6 +1018,12 @@ impl DaemonState {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{}-{}", agent.as_str(), &id.simple().to_string()[..6]));
 
+        let knowledge_mode = self
+            .ledger
+            .get_one_for_all_config()
+            .unwrap_or_default()
+            .mode_for_agent(agent);
+
         let session = SessionInfo {
             id,
             label: resolved_label,
@@ -764,6 +1034,7 @@ impl DaemonState {
             model: model.clone(),
             state: AgentState::Idle,
             role: SessionRole::Standard,
+            knowledge_mode,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id,
@@ -795,15 +1066,26 @@ impl DaemonState {
         if mode == SessionMode::Terminal {
             let resolved_cmd =
                 self.resolve_terminal_command(agent, &workspace_path, model.as_deref(), command);
-            if let Err(err) = self.pty.spawn(
-                id,
-                &workspace_path,
-                &resolved_cmd,
-                cols.unwrap_or(80),
-                rows.unwrap_or(24),
-            ) {
-                let _ = self.ledger.delete_session(id);
-                return Err(RpcError::internal(err.to_string()));
+            let pty = self.pty.clone();
+            let ws_for_pty = workspace_path.clone();
+            let pty_cols = cols.unwrap_or(80);
+            let pty_rows = rows.unwrap_or(24);
+            let spawn_res = tokio::task::spawn_blocking(move || {
+                pty.spawn(id, &ws_for_pty, &resolved_cmd, pty_cols, pty_rows)
+            })
+            .await;
+            match spawn_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    let _ = self.ledger.delete_session(id);
+                    return Err(RpcError::internal(err.to_string()));
+                }
+                Err(join_err) => {
+                    let _ = self.ledger.delete_session(id);
+                    return Err(RpcError::internal(format!(
+                        "PTY spawn blocking task failed: {join_err}"
+                    )));
+                }
             }
         }
 
@@ -995,12 +1277,27 @@ impl DaemonState {
         )?;
 
         let mut dispatched_worker_ids: Vec<SessionId> = Vec::new();
+        let ofa_block = self.build_one_for_all_context_block(&session).await;
         let adapter_prompt = match session.role {
+            SessionRole::Assistant => {
+                let shepherd_ctx = self.build_shepherd_context_block(&session)?;
+                match ofa_block {
+                    Some(ofa) => {
+                        format!("{shepherd_ctx}\n\n{ofa}\n\n[USER DIRECTIVE]\n{effective_prompt}")
+                    }
+                    None => format!("{shepherd_ctx}\n\n[USER DIRECTIVE]\n{effective_prompt}"),
+                }
+            }
             SessionRole::Orchestrator => {
                 let children = self.list_child_sessions(session_id)?;
                 let roster =
                     self.build_swarm_roster_block(&session, &children, "[SWARM STATUS ROSTER]", None);
-                format!("{roster}\n\n[USER DIRECTIVE]\n{effective_prompt}")
+                match ofa_block {
+                    Some(ofa) => {
+                        format!("{roster}\n\n{ofa}\n\n[USER DIRECTIVE]\n{effective_prompt}")
+                    }
+                    None => format!("{roster}\n\n[USER DIRECTIVE]\n{effective_prompt}"),
+                }
             }
             SessionRole::Meeting => {
                 if let Some(root_id) = session.meeting_orchestrator_id {
@@ -1009,8 +1306,9 @@ impl DaemonState {
                     let targeted = match_redirected_workers(&effective_prompt, &children);
                     let mut dispatched_labels = Vec::new();
                     for worker in targeted {
-                        if let Some((wid, wlabel)) =
-                            self.dispatch_worker_redirect(worker, &session.label, &effective_prompt)?
+                        if let Some((wid, wlabel)) = self
+                            .dispatch_worker_redirect(worker, &session.label, &effective_prompt)
+                            .await?
                         {
                             dispatched_worker_ids.push(wid);
                             dispatched_labels.push(wlabel);
@@ -1054,12 +1352,25 @@ impl DaemonState {
                             dispatch_note.as_deref(),
                         )
                     };
-                    format!("{context}\n\n[MEETING PARTICIPANT MESSAGE]\n{effective_prompt}")
+                    match ofa_block {
+                        Some(ofa) => format!(
+                            "{context}\n\n{ofa}\n\n[MEETING PARTICIPANT MESSAGE]\n{effective_prompt}"
+                        ),
+                        None => {
+                            format!("{context}\n\n[MEETING PARTICIPANT MESSAGE]\n{effective_prompt}")
+                        }
+                    }
                 } else {
-                    effective_prompt.clone()
+                    match ofa_block {
+                        Some(ofa) => format!("{ofa}\n\n{effective_prompt}"),
+                        None => effective_prompt.clone(),
+                    }
                 }
             }
-            SessionRole::Standard | SessionRole::Worker => effective_prompt.clone(),
+            SessionRole::Standard | SessionRole::Worker => match ofa_block {
+                Some(ofa) => format!("{ofa}\n\n{effective_prompt}"),
+                None => effective_prompt.clone(),
+            },
         };
 
         let _ = self.ledger.clear_retry(session_id);
@@ -1147,10 +1458,15 @@ impl DaemonState {
         };
 
         let resume_token = self.resume_tokens.lock().get(&session_id).cloned();
+        let adapter_prompt = if prompt.contains("[ONE-FOR-ALL SHARED KNOWLEDGE]") {
+            prompt.clone()
+        } else {
+            self.wrap_with_one_for_all(&session, prompt.clone()).await
+        };
         let req = AdapterRunRequest {
             session_id,
             workspace_path: session.workspace_path.clone(),
-            prompt: prompt.clone(),
+            prompt: adapter_prompt,
             model: session.model.clone(),
             resume_token,
             extra_env: Vec::new(),
@@ -1827,7 +2143,7 @@ impl DaemonState {
             if !visited.insert(sid) {
                 continue;
             }
-            let Some(mut session) = self.ledger.get_session(sid)? else {
+            let Some(session) = self.ledger.get_session(sid)? else {
                 continue;
             };
 
@@ -1837,22 +2153,32 @@ impl DaemonState {
             let _ = self.ledger.clear_retry(sid);
             self.pending_retries.lock().remove(&sid);
             self.retry_attempts.lock().remove(&sid);
+            self.last_prompts.lock().remove(&sid);
+            self.resume_tokens.lock().remove(&sid);
             self.closed_sessions.lock().insert(sid);
-
-            session.state = AgentState::Done {
-                summary: Some("Session closed".to_string()),
-            };
-            session.updated_at = Utc::now();
-            self.ledger.upsert_session(&session)?;
-            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
-                session: session.clone(),
-            });
 
             let pty = self.pty.clone();
             let killed_pty = tokio::task::spawn_blocking(move || pty.kill(sid))
                 .await
                 .map_err(|err| RpcError::internal(err.to_string()))?
                 .map_err(|err| RpcError::internal(err.to_string()))?;
+
+            // Permanently remove the closed session from SQLite so it never reappears on relaunch.
+            self.ledger.delete_session(sid)?;
+
+            // Prune `sid` from any surviving parent's `children` list.
+            if let Some(parent_id) = session.parent_id
+                && !visited.contains(&parent_id)
+                && let Ok(Some(mut parent)) = self.ledger.get_session(parent_id)
+                && parent.children.contains(&sid)
+            {
+                parent.children.retain(|c| *c != sid);
+                parent.updated_at = Utc::now();
+                let _ = self.ledger.upsert_session(&parent);
+                let _ = self
+                    .events_tx
+                    .send(DaemonEvent::SessionUpdated { session: parent });
+            }
 
             if !killed_pty {
                 let _ = self.events_tx.send(DaemonEvent::SessionClosed {
@@ -2023,6 +2349,7 @@ impl DaemonState {
         };
 
         let now = Utc::now();
+        let ofa_config = self.ledger.get_one_for_all_config().unwrap_or_default();
         let mut workers = Vec::with_capacity(worker_templates.len());
         let mut turns_to_spawn: Vec<(SessionInfo, String)> = Vec::new();
         for (idx, (role, agent, worker_prompt)) in worker_templates.into_iter().enumerate() {
@@ -2047,7 +2374,7 @@ impl DaemonState {
             let worker_ws = worktree_path.clone().unwrap_or_else(|| ws_str.clone());
             let is_runnable = agent == AgentKind::Mock
                 || (self.adapters.get(agent).is_some()
-                    && find_binary_in_path(agent.as_str()).is_some());
+                    && find_binary_in_path_async(agent.as_str()).await.is_some());
 
             let (state, session_state, failure_reason) = if idx >= max_running {
                 (WorkerState::Queued, AgentState::Idle, None)
@@ -2086,6 +2413,7 @@ impl DaemonState {
                 model: None,
                 state: session_state,
                 role: SessionRole::Worker,
+                knowledge_mode: ofa_config.mode_for_agent(agent),
                 task_summary: Some(summarize_text(&worker_prompt, 120)),
                 meeting_orchestrator_id: None,
                 parent_id: None,
@@ -2257,6 +2585,7 @@ impl DaemonState {
         };
 
         let now = Utc::now();
+        let ofa_config = self.ledger.get_one_for_all_config().unwrap_or_default();
         let mut worker_sessions: Vec<SessionInfo> = Vec::with_capacity(worker_plans.len());
         let mut worker_ids: Vec<SessionId> = Vec::with_capacity(worker_plans.len());
         let mut worker_specs: Vec<WorkerSpec> = Vec::with_capacity(worker_plans.len());
@@ -2286,7 +2615,9 @@ impl DaemonState {
             let worker_ws = worktree_path.clone().unwrap_or_else(|| ws_str.clone());
             let is_runnable = plan.agent == AgentKind::Mock
                 || (self.adapters.get(plan.agent).is_some()
-                    && find_binary_in_path(plan.agent.as_str()).is_some());
+                    && find_binary_in_path_async(plan.agent.as_str())
+                        .await
+                        .is_some());
 
             let (worker_state, session_state, failure_reason) = if idx >= max_running {
                 (WorkerState::Queued, AgentState::Idle, None)
@@ -2325,6 +2656,7 @@ impl DaemonState {
                 model: None,
                 state: session_state,
                 role: SessionRole::Worker,
+                knowledge_mode: ofa_config.mode_for_agent(plan.agent),
                 task_summary: Some(plan.task_summary.clone()),
                 meeting_orchestrator_id: None,
                 parent_id: Some(root_id),
@@ -2411,6 +2743,7 @@ impl DaemonState {
             model: root_model,
             state: AgentState::Idle,
             role: SessionRole::Orchestrator,
+            knowledge_mode: ofa_config.mode_for_agent(root_agent),
             task_summary: Some(mission.clone()),
             meeting_orchestrator_id: None,
             parent_id: None,
@@ -2515,6 +2848,11 @@ impl DaemonState {
         let children = self.list_child_sessions(orchestrator_id)?;
         let meeting_id = new_id();
         let now = Utc::now();
+        let knowledge_mode = self
+            .ledger
+            .get_one_for_all_config()
+            .unwrap_or_default()
+            .mode_for_agent(orchestrator.agent);
         let meeting = SessionInfo {
             id: meeting_id,
             label: format!("Meeting · {}", summarize_text(&clean_topic, 42)),
@@ -2525,6 +2863,7 @@ impl DaemonState {
             model: orchestrator.model.clone(),
             state: AgentState::Idle,
             role: SessionRole::Meeting,
+            knowledge_mode,
             task_summary: Some(clean_topic.clone()),
             meeting_orchestrator_id: Some(orchestrator_id),
             parent_id: None,
@@ -2667,7 +3006,7 @@ impl DaemonState {
         out.trim_end().to_string()
     }
 
-    fn dispatch_worker_redirect(
+    async fn dispatch_worker_redirect(
         self: &Arc<Self>,
         mut worker: SessionInfo,
         meeting_label: &str,
@@ -2685,7 +3024,9 @@ impl DaemonState {
 
         let is_runnable = worker.agent == AgentKind::Mock
             || (self.adapters.get(worker.agent).is_some()
-                && find_binary_in_path(worker.agent.as_str()).is_some());
+                && find_binary_in_path_async(worker.agent.as_str())
+                    .await
+                    .is_some());
 
         self.append_and_emit_message(
             worker_id,
@@ -2860,9 +3201,22 @@ impl DaemonState {
 
     async fn merged_remotes(&self) -> Result<Vec<RemoteHostConfig>, RpcError> {
         let mut persisted = self.ledger.list_remotes()?;
-        let tailscale_peers = tokio::task::spawn_blocking(remote::discover_tailscale_peers)
-            .await
-            .unwrap_or_default();
+        let tailscale_peers = match tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            tokio::task::spawn_blocking(remote::discover_tailscale_peers),
+        )
+        .await
+        {
+            Ok(Ok(peers)) => peers,
+            Ok(Err(err)) => {
+                tracing::warn!("Tailscale peer discovery task failed: {err}");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::warn!("Tailscale peer discovery timed out");
+                Vec::new()
+            }
+        };
 
         let existing_names: HashSet<String> = persisted.iter().map(|r| r.name.clone()).collect();
         for peer in tailscale_peers {
@@ -2983,6 +3337,662 @@ impl DaemonState {
         let text = std::mem::take(text_buf);
         *saw_any_assistant_text = true;
         let _ = self.append_and_emit_message(session_id, ChatRole::Assistant, text, None, None);
+    }
+
+    // --- Projects, App Assistant (Shepherd), Broadcast, and One-for-All Knowledge ---
+
+    fn add_project(
+        &self,
+        path: String,
+        name: Option<String>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let normalized = normalize_project_path(&path)?;
+        let resolved_name = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&normalized)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| normalized.clone())
+            });
+
+        let now = Utc::now();
+        let created_at = self
+            .ledger
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.path == normalized)
+            .map(|p| p.created_at)
+            .unwrap_or(now);
+
+        let record = ProjectRecord {
+            path: normalized,
+            name: resolved_name,
+            created_at,
+            updated_at: now,
+        };
+        self.ledger.upsert_project(&record)?;
+        let projects = self.ledger.list_projects()?;
+        let _ = self.events_tx.send(DaemonEvent::ProjectsUpdated {
+            projects: projects.clone(),
+        });
+        Ok(serde_json::json!({
+            "project": record,
+            "projects": projects,
+        }))
+    }
+
+    fn remove_project(&self, path: String) -> Result<serde_json::Value, RpcError> {
+        let normalized = normalize_project_path(&path)?;
+        let removed = self.ledger.delete_project(&normalized)?;
+        let projects = self.ledger.list_projects()?;
+        let _ = self.events_tx.send(DaemonEvent::ProjectsUpdated {
+            projects: projects.clone(),
+        });
+        Ok(serde_json::json!({
+            "removed": removed,
+            "projects": projects,
+        }))
+    }
+
+    async fn pick_default_assistant_agent(&self) -> AgentKind {
+        match tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            tokio::task::spawn_blocking(|| {
+                for &agent in AgentKind::all_coding_agents() {
+                    if find_binary_in_path(agent.as_str()).is_some() {
+                        return agent;
+                    }
+                }
+                AgentKind::Agy
+            }),
+        )
+        .await
+        {
+            Ok(Ok(agent)) => agent,
+            Ok(Err(err)) => {
+                tracing::warn!("default assistant agent discovery task failed: {err}");
+                AgentKind::Agy
+            }
+            Err(_) => {
+                tracing::warn!("default assistant agent discovery timed out; falling back to agy");
+                AgentKind::Agy
+            }
+        }
+    }
+
+    async fn get_or_create_assistant(
+        &self,
+        workspace_path: Option<String>,
+        agent: Option<AgentKind>,
+        model: Option<String>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let closed = self.closed_sessions.lock().clone();
+        if let Some(mut existing) = self
+            .ledger
+            .list_sessions()?
+            .into_iter()
+            .find(|s| s.role == SessionRole::Assistant && !closed.contains(&s.id))
+        {
+            let mut changed = false;
+
+            if existing.label != SHEPHERD_ASSISTANT_LABEL {
+                existing.label = SHEPHERD_ASSISTANT_LABEL.to_string();
+                changed = true;
+            }
+
+            if let Some(ws) = workspace_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                && (existing.workspace_path != ws || existing.cwd.as_deref() != Some(ws.as_str()))
+            {
+                existing.workspace_path = ws.clone();
+                existing.cwd = Some(ws);
+                self.resume_tokens.lock().remove(&existing.id);
+                changed = true;
+            }
+
+            let is_switchable_state = matches!(
+                existing.state,
+                AgentState::Idle | AgentState::Done { .. } | AgentState::Error { .. }
+            );
+            let normalized_model = model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(target_agent) = agent
+                && target_agent != existing.agent
+                && is_switchable_state
+            {
+                existing.agent = target_agent;
+                existing.resume_command = None;
+                self.resume_tokens.lock().remove(&existing.id);
+                if normalized_model.is_none() {
+                    existing.model = None;
+                }
+                if matches!(existing.state, AgentState::Error { .. }) {
+                    existing.state = AgentState::Idle;
+                }
+                changed = true;
+            }
+
+            if let Some(target_model) = normalized_model
+                && is_switchable_state
+                && existing.model.as_deref() != Some(target_model.as_str())
+            {
+                existing.model = Some(target_model);
+                changed = true;
+            }
+
+            if changed {
+                existing.updated_at = Utc::now();
+                self.ledger.upsert_session(&existing)?;
+                let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                    session: existing.clone(),
+                });
+            }
+
+            return Ok(serde_json::json!({ "session": existing }));
+        }
+
+        let resolved_agent = match agent {
+            Some(a) => a,
+            None => self.pick_default_assistant_agent().await,
+        };
+        let resolved_ws = workspace_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.config.workspace_path.display().to_string());
+        let now = Utc::now();
+        let assistant = SessionInfo {
+            id: new_id(),
+            label: SHEPHERD_ASSISTANT_LABEL.to_string(),
+            workspace_path: resolved_ws.clone(),
+            host: self.config.host_name.clone(),
+            mode: SessionMode::Gui,
+            agent: resolved_agent,
+            model,
+            state: AgentState::Idle,
+            role: SessionRole::Assistant,
+            knowledge_mode: KnowledgeMode::OneForAll,
+            task_summary: Some(
+                "App-wide orchestrator across all projects, threads, and One-for-All knowledge"
+                    .into(),
+            ),
+            meeting_orchestrator_id: None,
+            parent_id: None,
+            children: Vec::new(),
+            die_with_parent: false,
+            worktree_branch: None,
+            quota_policy: xqcode_proto::QuotaPolicy::default(),
+            telemetry: UsageTelemetry::default(),
+            cwd: Some(resolved_ws),
+            resume_command: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.ledger.upsert_session(&assistant)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+            session: assistant.clone(),
+        });
+
+        let welcome = concat!(
+            "Hi, I'm **Shepherd** — your app-wide xQcode assistant across every project and agent thread.\n\n",
+            "I can manage projects (`xqc project add/list/remove`), create or message threads (`xqc new`, `xqc send`, `xqc broadcast`), ",
+            "launch swarms and meetings (`xqc swarm`), and read/write One-for-All shared memory (`xqc memory set/list`, `xqc one-for-all`). ",
+            "Every action is available via `xqc` and `xqc-mcp`."
+        );
+        self.append_and_emit_message(
+            assistant.id,
+            ChatRole::Assistant,
+            welcome.to_string(),
+            None,
+            Some(serde_json::json!({ "assistant_intro": true })),
+        )?;
+
+        Ok(serde_json::json!({ "session": assistant }))
+    }
+
+    async fn broadcast_prompt(
+        self: &Arc<Self>,
+        prompt: String,
+        workspace_path: Option<String>,
+        exclude_session_id: Option<SessionId>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::invalid(
+                "broadcast prompt cannot be empty".to_string(),
+            ));
+        }
+
+        let ws_filter = workspace_path
+            .as_deref()
+            .and_then(normalize_optional_workspace);
+        let closed = self.closed_sessions.lock().clone();
+        let candidates: Vec<SessionInfo> = self
+            .ledger
+            .list_sessions()?
+            .into_iter()
+            .filter(|s| {
+                if closed.contains(&s.id)
+                    || s.mode != SessionMode::Gui
+                    || exclude_session_id == Some(s.id)
+                    || s.role == SessionRole::Assistant
+                    || self.adapters.get(s.agent).is_none()
+                {
+                    return false;
+                }
+                if let Some(ref target_ws) = ws_filter {
+                    let sess_ws = normalize_optional_workspace(&s.workspace_path);
+                    sess_ws.as_deref() == Some(target_ws.as_str())
+                } else {
+                    true
+                }
+            })
+            .collect();
+
+        let mut dispatched_ids = Vec::with_capacity(candidates.len());
+        let user_msg = format!("[Broadcast] {trimmed}");
+
+        for mut session in candidates {
+            let sid = session.id;
+            self.append_and_emit_message(
+                sid,
+                ChatRole::User,
+                user_msg.clone(),
+                None,
+                Some(serde_json::json!({
+                    "broadcast": true,
+                    "workspace_filter": ws_filter,
+                })),
+            )?;
+
+            let adapter_prompt = self
+                .wrap_with_one_for_all(&session, user_msg.clone())
+                .await;
+            let _ = self.ledger.clear_retry(sid);
+            self.pending_retries.lock().remove(&sid);
+            self.retry_attempts.lock().remove(&sid);
+            self.last_prompts.lock().insert(sid, adapter_prompt.clone());
+
+            session.state = AgentState::Working {
+                progress: None,
+                message: Some(format!(
+                    "Running broadcast turn ({})",
+                    session.agent.as_str()
+                )),
+            };
+            session.telemetry.rate_limit_resets_at = None;
+            session.updated_at = Utc::now();
+            self.ledger.upsert_session(&session)?;
+            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                session: session.clone(),
+            });
+
+            self.spawn_gui_turn(session, adapter_prompt, 0, 0, true);
+            dispatched_ids.push(sid);
+        }
+
+        Ok(serde_json::json!({
+            "dispatched_session_ids": dispatched_ids,
+            "count": dispatched_ids.len(),
+        }))
+    }
+
+    fn set_session_knowledge_mode(
+        &self,
+        session_id: SessionId,
+        mode: KnowledgeMode,
+    ) -> Result<serde_json::Value, RpcError> {
+        let mut session = self
+            .ledger
+            .get_session(session_id)?
+            .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
+        session.knowledge_mode = mode;
+        session.updated_at = Utc::now();
+        self.ledger.upsert_session(&session)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        Ok(serde_json::json!({ "session": session }))
+    }
+
+    fn put_memory(
+        &self,
+        key: String,
+        content: String,
+        tags: Vec<String>,
+        workspace_path: Option<String>,
+        source_session_id: Option<SessionId>,
+        source_agent: Option<AgentKind>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let key = key.trim().to_string();
+        let content = content.trim().to_string();
+        if key.is_empty() {
+            return Err(RpcError::invalid("memory key cannot be empty".to_string()));
+        }
+        if content.is_empty() {
+            return Err(RpcError::invalid(
+                "memory content cannot be empty".to_string(),
+            ));
+        }
+
+        let ws_norm = workspace_path
+            .as_deref()
+            .and_then(normalize_optional_workspace);
+        let clean_tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let now = Utc::now();
+        let existing = self
+            .ledger
+            .list_memories(None, ws_norm.as_deref(), 500)?
+            .into_iter()
+            .find(|e| e.key == key && e.workspace_path == ws_norm);
+
+        let entry = MemoryEntry {
+            id: existing.as_ref().map(|e| e.id).unwrap_or_else(new_id),
+            key,
+            content,
+            tags: clean_tags,
+            workspace_path: ws_norm,
+            source_session_id,
+            source_agent,
+            created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+
+        self.ledger.upsert_memory(&entry)?;
+        let _ = self.events_tx.send(DaemonEvent::MemoryUpdated {
+            entry: entry.clone(),
+        });
+        Ok(serde_json::to_value(entry)?)
+    }
+
+    fn delete_memory(&self, id: uuid::Uuid) -> Result<serde_json::Value, RpcError> {
+        let deleted = self.ledger.delete_memory(id)?;
+        if deleted {
+            let _ = self.events_tx.send(DaemonEvent::MemoryDeleted { id });
+        }
+        Ok(serde_json::json!({
+            "deleted": deleted,
+            "id": id,
+        }))
+    }
+
+    fn build_shepherd_context_block(&self, assistant: &SessionInfo) -> Result<String, RpcError> {
+        let projects = self.ledger.list_projects()?;
+        let closed = self.closed_sessions.lock().clone();
+        let sessions: Vec<SessionInfo> = self
+            .ledger
+            .list_sessions()?
+            .into_iter()
+            .filter(|s| !closed.contains(&s.id))
+            .collect();
+        let ofa = self.ledger.get_one_for_all_config().unwrap_or_default();
+        let memories = self.ledger.list_memories(None, None, 500).unwrap_or_default();
+
+        let mut out = String::new();
+        out.push_str("[APP ASSISTANT · SHEPHERD CONTEXT]\n");
+        out.push_str(&format!(
+            "Assistant: {} (id: {}, agent: {})\n",
+            assistant.label,
+            assistant.id,
+            assistant.agent.as_str()
+        ));
+
+        out.push_str(&format!("Projects ({}):\n", projects.len()));
+        if projects.is_empty() {
+            out.push_str("  (none registered)\n");
+        } else {
+            for p in &projects {
+                out.push_str(&format!("- {} ({})\n", p.name, p.path));
+            }
+        }
+
+        out.push_str(&format!("Active Threads ({}):\n", sessions.len()));
+        if sessions.is_empty() {
+            out.push_str("  (no active threads)\n");
+        } else {
+            for s in &sessions {
+                let (state_str, blocker) = format_state_brief(&s.state);
+                let blocker_suffix = blocker
+                    .map(|b| format!(" | blocker: {b}"))
+                    .unwrap_or_default();
+                let parent_suffix = s
+                    .parent_id
+                    .map(|pid| format!(" | parent: {pid}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- {} | id: {} | role: {:?} | agent: {} | knowledge: {} | workspace: {} | state: {}{}{}\n",
+                    s.label,
+                    s.id,
+                    s.role,
+                    s.agent.as_str(),
+                    s.knowledge_mode.as_str(),
+                    s.workspace_path,
+                    state_str,
+                    blocker_suffix,
+                    parent_suffix,
+                ));
+            }
+        }
+
+        let enabled_mcps: Vec<&str> = ofa
+            .shared_mcp_servers
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.name.as_str())
+            .collect();
+        let max_mem_keys = 12;
+        let mem_keys: Vec<&str> = memories
+            .iter()
+            .take(max_mem_keys)
+            .map(|m| m.key.as_str())
+            .collect();
+        out.push_str(&format!(
+            "One-for-All: {} (mcp={}, skills={}, memory={}, shared_mcps=[{}])\n",
+            if ofa.enabled { "ON" } else { "OFF" },
+            ofa.share_mcp,
+            ofa.share_skills,
+            ofa.share_memory,
+            enabled_mcps.join(", ")
+        ));
+        if mem_keys.is_empty() {
+            out.push_str("Shared Memory (0): (none)\n");
+        } else {
+            let more_suffix = if memories.len() > max_mem_keys {
+                format!(" (+{} more)", memories.len() - max_mem_keys)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "Shared Memory ({}): {}{}\n",
+                memories.len(),
+                mem_keys.join(", "),
+                more_suffix
+            ));
+        }
+
+        out.push_str(
+            "Available xqc CLI commands (xqc and xqc-mcp are on PATH):\n\
+             - xqc ls                                                # list active threads (IDs, titles, status, roles)\n\
+             - xqc project add <path> [--name <name>] | xqc project list | xqc project remove <path>\n\
+             - xqc new --agent <agy|claude|codex|pi|opencode> --workspace <dir> [--label <label>]\n\
+             - xqc swarm start --workspace <dir> \"<goal>\" [--agents agy,claude,codex] [--pattern fanout|tournament|rat|redteam]\n\
+             - xqc meeting <root_id> \"<topic>\"                       # open an emergency sync room for an orchestrator swarm\n\
+             - xqc send <id> \"<msg>\" --wait | xqc wait <id>          # send a prompt and await completion\n\
+             - xqc messages <id> [--tail N]                          # read a thread's chat transcript\n\
+             - xqc broadcast \"<msg>\" [--workspace <dir>]             # message all active GUI threads in parallel\n\
+             - xqc memory set <key> \"<content>\" [--tag <t>] | xqc memory list [--query <q>] | xqc memory search <q>\n\
+             - xqc one-for-all status | xqc one-for-all on | xqc one-for-all off\n\
+             Orchestration & Swarming Guidance:\n\
+             - You control the live xQcode app directly via these `xqc` CLI commands and `xqc-mcp` tools.\n\
+             - When a task has independent parallelizable subtasks (especially when Mega Mode, swarming, or multi-agent work is requested), spawn parallel child workers via `xqc swarm start --workspace <dir> \"<goal>\"` rather than doing everything sequentially yourself; then track progress with `xqc ps` / `xqc messages <id>` and coordinate via `xqc meeting <root_id> \"<topic>\"` or `xqc send <id> \"<msg>\" --wait`.",
+        );
+
+        Ok(out)
+    }
+
+    async fn build_one_for_all_context_block(&self, session: &SessionInfo) -> Option<String> {
+        let ofa = self.ledger.get_one_for_all_config().unwrap_or_default();
+        if !ofa.enabled || ofa.effective_mode(session) != KnowledgeMode::OneForAll {
+            return None;
+        }
+
+        let mut sections: Vec<String> = Vec::new();
+
+        if ofa.share_memory {
+            let ws_filter = if session.role == SessionRole::Assistant {
+                None
+            } else {
+                normalize_optional_workspace(&session.workspace_path)
+            };
+            let memories = self
+                .ledger
+                .list_memories(None, ws_filter.as_deref(), 8)
+                .unwrap_or_default();
+            if !memories.is_empty() {
+                let mut lines = Vec::with_capacity(memories.len() + 1);
+                lines.push("Shared Memory:".to_string());
+                for mem in &memories {
+                    let tags_suffix = if mem.tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", mem.tags.join(", "))
+                    };
+                    lines.push(format!(
+                        "- {}{}: {}",
+                        mem.key,
+                        tags_suffix,
+                        summarize_text(&mem.content, 160)
+                    ));
+                }
+                sections.push(lines.join("\n"));
+            }
+        }
+
+        if ofa.share_mcp {
+            let mcp_names: Vec<&str> = ofa
+                .shared_mcp_servers
+                .iter()
+                .filter(|s| s.enabled && !s.name.trim().is_empty())
+                .map(|s| s.name.as_str())
+                .collect();
+            if !mcp_names.is_empty() {
+                sections.push(format!("Shared MCP: {}", mcp_names.join(", ")));
+            }
+        }
+
+        if ofa.share_skills {
+            let ws_path = PathBuf::from(&session.workspace_path);
+            let skills =
+                discover_skills_with_timeout(ws_path, SKILLS_DISCOVERY_PROMPT_TIMEOUT).await;
+            if !skills.is_empty() {
+                let max_names = 10;
+                let names: Vec<&str> = skills
+                    .iter()
+                    .take(max_names)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                let more = if skills.len() > max_names {
+                    format!(" (+{} more)", skills.len() - max_names)
+                } else {
+                    String::new()
+                };
+                sections.push(format!(
+                    "Shared Skills ({}): {}{}",
+                    skills.len(),
+                    names.join(", "),
+                    more
+                ));
+            }
+        }
+
+        if sections.is_empty() {
+            return None;
+        }
+
+        Some(format!(
+            "[ONE-FOR-ALL SHARED KNOWLEDGE]\n{}",
+            sections.join("\n")
+        ))
+    }
+
+    async fn wrap_with_one_for_all(&self, session: &SessionInfo, prompt: String) -> String {
+        match self.build_one_for_all_context_block(session).await {
+            Some(ofa) => format!("{ofa}\n\n{prompt}"),
+            None => prompt,
+        }
+    }
+}
+
+async fn discover_skills_blocking_with_timeout<F>(
+    workspace_label: &Path,
+    timeout: Duration,
+    discover_fn: F,
+) -> Vec<SkillEntry>
+where
+    F: FnOnce() -> Vec<SkillEntry> + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(discover_fn)).await {
+        Ok(Ok(skills)) => skills,
+        Ok(Err(join_err)) => {
+            tracing::warn!(
+                workspace = %workspace_label.display(),
+                "discover_skills blocking task failed: {join_err}"
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(
+                workspace = %workspace_label.display(),
+                timeout_ms = timeout.as_millis() as u64,
+                "discover_skills timed out; continuing without skill list"
+            );
+            Vec::new()
+        }
+    }
+}
+
+async fn discover_skills_with_timeout(
+    workspace_path: PathBuf,
+    timeout: Duration,
+) -> Vec<SkillEntry> {
+    let ws_for_log = workspace_path.clone();
+    discover_skills_blocking_with_timeout(&ws_for_log, timeout, move || {
+        CustomizationHub::new().discover_skills(&workspace_path)
+    })
+    .await
+}
+
+async fn find_binary_in_path_async(binary_name: &'static str) -> Option<PathBuf> {
+    match tokio::time::timeout(
+        DISCOVERY_TIMEOUT,
+        tokio::task::spawn_blocking(move || find_binary_in_path(binary_name)),
+    )
+    .await
+    {
+        Ok(Ok(found)) => found,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                binary = binary_name,
+                "find_binary_in_path blocking task failed: {err}"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(binary = binary_name, "find_binary_in_path timed out");
+            None
+        }
     }
 }
 
@@ -3460,6 +4470,35 @@ fn match_redirected_workers(prompt: &str, children: &[SessionInfo]) -> Vec<Sessi
     matched
 }
 
+fn normalize_project_path(raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::invalid(
+            "project path cannot be empty".to_string(),
+        ));
+    }
+    let normalized = trimmed.trim_end_matches(['/', '\\']);
+    if normalized.is_empty() {
+        return Err(RpcError::invalid(
+            "project path cannot be root '/'".to_string(),
+        ));
+    }
+    Ok(normalized.to_string())
+}
+
+fn normalize_optional_workspace(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
 fn resolve_host_name() -> String {
     if let Ok(name) = std::env::var("HOSTNAME") {
         let trimmed = name.trim();
@@ -3820,6 +4859,7 @@ mod tests {
                 model: None,
                 state,
                 role: SessionRole::Standard,
+                knowledge_mode: KnowledgeMode::OneForAll,
                 task_summary: None,
                 meeting_orchestrator_id: None,
                 parent_id: None,
@@ -4488,6 +5528,1212 @@ mod tests {
                 .any(|m| m.content.contains("Emergency Meeting Directive")),
             "Untargeted Core worker must NOT receive Tests worker's redirect"
         );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn kill_session_deletes_from_ledger_and_never_reappears_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ledger.db");
+        let ws = dir.path().display().to_string();
+
+        let cfg = DaemonConfig {
+            socket_path: dir.path().join("s.sock"),
+            db_path: db_path.clone(),
+            workspace_path: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let state = DaemonState::start(cfg.clone()).await.unwrap();
+
+        let create_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("ephemeral-thread".into()),
+                workspace_path: ws.clone(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::default(),
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = create_resp else {
+            panic!("expected Ok from CreateSession");
+        };
+        let sess: SessionInfo = serde_json::from_value(data).unwrap();
+
+        let kill_resp = state
+            .handle_request(DaemonRequest::KillSession {
+                session_id: sess.id,
+            })
+            .await;
+        assert!(matches!(kill_resp, DaemonResponse::Ok { .. }));
+
+        // Must immediately disappear from ListSessions AND SQLite ledger.
+        let list_resp = state.handle_request(DaemonRequest::ListSessions).await;
+        let DaemonResponse::Ok { data: list_data } = list_resp else {
+            panic!("expected Ok from ListSessions");
+        };
+        let listed: Vec<SessionInfo> = serde_json::from_value(list_data).unwrap();
+        assert!(
+            listed.is_empty(),
+            "killed session must not remain in ListSessions"
+        );
+        assert!(state.ledger().get_session(sess.id).unwrap().is_none());
+        state.shutdown();
+
+        // Also seed a legacy "Session closed" row to ensure startup prunes old closed sessions.
+        {
+            let ledger = Ledger::open(&db_path).unwrap();
+            let now = Utc::now();
+            ledger
+                .upsert_session(&SessionInfo {
+                    id: new_id(),
+                    label: "legacy-closed".into(),
+                    workspace_path: ws.clone(),
+                    host: "local".into(),
+                    mode: SessionMode::Gui,
+                    agent: AgentKind::Mock,
+                    model: None,
+                    state: AgentState::Done {
+                        summary: Some("Session closed".into()),
+                    },
+                    parent_id: None,
+                    children: vec![],
+                    die_with_parent: false,
+                    role: SessionRole::Standard,
+                    knowledge_mode: KnowledgeMode::OneForAll,
+                    task_summary: None,
+                    meeting_orchestrator_id: None,
+                    worktree_branch: None,
+                    quota_policy: QuotaPolicy::default(),
+                    telemetry: UsageTelemetry::default(),
+                    cwd: Some(ws),
+                    resume_command: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // Restart daemon against same SQLite file: closed threads must NEVER reappear.
+        let restarted = DaemonState::start(cfg).await.unwrap();
+        let DaemonResponse::Ok { data: list_data2 } =
+            restarted.handle_request(DaemonRequest::ListSessions).await
+        else {
+            panic!("expected Ok from ListSessions after restart");
+        };
+        let listed2: Vec<SessionInfo> = serde_json::from_value(list_data2).unwrap();
+        assert!(
+            listed2.is_empty(),
+            "closed threads must never reappear after relaunch, got: {listed2:?}"
+        );
+        restarted.shutdown();
+    }
+
+    #[tokio::test]
+    async fn projects_crud_and_events() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+        let mut rx = state.subscribe();
+
+        // Validation rejects empty and root paths.
+        for bad in ["", "   ", "/", "///"] {
+            let resp = state
+                .handle_request(DaemonRequest::AddProject {
+                    path: bad.into(),
+                    name: None,
+                })
+                .await;
+            assert!(
+                matches!(resp, DaemonResponse::Error { code: 400, .. }),
+                "expected 400 for invalid project path `{bad}`, got {resp:?}"
+            );
+        }
+
+        // Add project with trailing slash and no name -> normalizes path and derives basename.
+        let add1 = state
+            .handle_request(DaemonRequest::AddProject {
+                path: "/tmp/workspace/alpha///".into(),
+                name: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: d1 } = add1 else {
+            panic!("AddProject alpha failed: {add1:?}");
+        };
+        let p1: ProjectRecord = serde_json::from_value(d1["project"].clone()).unwrap();
+        assert_eq!(p1.path, "/tmp/workspace/alpha");
+        assert_eq!(p1.name, "alpha");
+        let list1: Vec<ProjectRecord> = serde_json::from_value(d1["projects"].clone()).unwrap();
+        assert_eq!(list1.len(), 1);
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected ProjectsUpdated event")
+            .unwrap();
+        assert!(matches!(ev1, DaemonEvent::ProjectsUpdated { projects } if projects.len() == 1));
+
+        // Add second project with explicit name.
+        let add2 = state
+            .handle_request(DaemonRequest::AddProject {
+                path: "/tmp/workspace/beta".into(),
+                name: Some("Beta Service".into()),
+            })
+            .await;
+        let DaemonResponse::Ok { data: d2 } = add2 else {
+            panic!("AddProject beta failed: {add2:?}");
+        };
+        let p2: ProjectRecord = serde_json::from_value(d2["project"].clone()).unwrap();
+        assert_eq!(p2.path, "/tmp/workspace/beta");
+        assert_eq!(p2.name, "Beta Service");
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected second ProjectsUpdated event")
+            .unwrap();
+        assert!(matches!(ev2, DaemonEvent::ProjectsUpdated { projects } if projects.len() == 2));
+
+        // ListProjects returns both.
+        let listed_resp = state.handle_request(DaemonRequest::ListProjects).await;
+        let DaemonResponse::Ok { data: list_data } = listed_resp else {
+            panic!("ListProjects failed: {listed_resp:?}");
+        };
+        let listed: Vec<ProjectRecord> = serde_json::from_value(list_data).unwrap();
+        assert_eq!(listed.len(), 2);
+
+        // Remove alpha using trailing slash -> normalizes and removes cleanly.
+        let rm_resp = state
+            .handle_request(DaemonRequest::RemoveProject {
+                path: "/tmp/workspace/alpha/".into(),
+            })
+            .await;
+        let DaemonResponse::Ok { data: rm_data } = rm_resp else {
+            panic!("RemoveProject failed: {rm_resp:?}");
+        };
+        assert_eq!(rm_data["removed"].as_bool(), Some(true));
+        let remaining: Vec<ProjectRecord> =
+            serde_json::from_value(rm_data["projects"].clone()).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, "/tmp/workspace/beta");
+
+        let ev3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected ProjectsUpdated on remove")
+            .unwrap();
+        assert!(matches!(ev3, DaemonEvent::ProjectsUpdated { projects } if projects.len() == 1));
+
+        // Removing again reports removed=false.
+        let rm_again = state
+            .handle_request(DaemonRequest::RemoveProject {
+                path: "/tmp/workspace/alpha".into(),
+            })
+            .await;
+        let DaemonResponse::Ok { data: rm_again_data } = rm_again else {
+            panic!("RemoveProject second call failed: {rm_again:?}");
+        };
+        assert_eq!(rm_again_data["removed"].as_bool(), Some(false));
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn assistant_shepherd_singleton_and_cross_project_context() {
+        let tmp = TempDir::new().unwrap();
+        let proj_a = tmp.path().join("proj-a");
+        let proj_b = tmp.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let ws_a = proj_a.display().to_string();
+        let ws_b = proj_b.display().to_string();
+
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        // Register two projects, two threads across them, and a shared memory entry.
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::AddProject {
+                    path: ws_a.clone(),
+                    name: Some("Project Alpha".into()),
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::AddProject {
+                    path: ws_b.clone(),
+                    name: Some("Project Beta".into()),
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+
+        let s1_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("alpha-thread".into()),
+                workspace_path: ws_a.clone(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: s1_data } = s1_resp else {
+            panic!("create s1 failed: {s1_resp:?}");
+        };
+        let s1: SessionInfo = serde_json::from_value(s1_data).unwrap();
+
+        let s2_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("beta-thread".into()),
+                workspace_path: ws_b.clone(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: s2_data } = s2_resp else {
+            panic!("create s2 failed: {s2_resp:?}");
+        };
+        let s2: SessionInfo = serde_json::from_value(s2_data).unwrap();
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::SetSessionKnowledgeMode {
+                    session_id: s2.id,
+                    mode: KnowledgeMode::Own,
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::PutMemory {
+                    key: "release-channel".into(),
+                    content: "canary-v2".into(),
+                    tags: vec!["ops".into()],
+                    workspace_path: None,
+                    source_session_id: Some(s1.id),
+                    source_agent: Some(AgentKind::Mock),
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+
+        // 1) Create Shepherd App Assistant and verify singleton behavior.
+        let shepherd_resp1 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: None,
+                agent: Some(AgentKind::Mock),
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: m1_data } = shepherd_resp1 else {
+            panic!("GetOrCreateAssistant failed: {shepherd_resp1:?}");
+        };
+        let shepherd1: SessionInfo = serde_json::from_value(m1_data["session"].clone()).unwrap();
+        assert_eq!(shepherd1.role, SessionRole::Assistant);
+        assert_eq!(shepherd1.label, "Shepherd · App Assistant");
+        assert_eq!(shepherd1.knowledge_mode, KnowledgeMode::OneForAll);
+        assert_eq!(shepherd1.mode, SessionMode::Gui);
+
+        let intro_msgs = state.ledger().list_messages(shepherd1.id).unwrap();
+        assert_eq!(intro_msgs.len(), 1);
+        assert_eq!(intro_msgs[0].role, ChatRole::Assistant);
+        assert!(intro_msgs[0].content.contains("Shepherd"));
+        assert!(intro_msgs[0].content.contains("xqc-mcp"));
+
+        // Calling GetOrCreateAssistant again must return the exact same singleton without adding a second intro,
+        // while syncing explicit workspace_path, agent, and model updates.
+        let shepherd_resp2 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some(ws_b.clone()),
+                agent: Some(AgentKind::Claude),
+                model: Some("opus".into()),
+            })
+            .await;
+        let DaemonResponse::Ok { data: m2_data } = shepherd_resp2 else {
+            panic!("second GetOrCreateAssistant failed: {shepherd_resp2:?}");
+        };
+        let shepherd2: SessionInfo = serde_json::from_value(m2_data["session"].clone()).unwrap();
+        assert_eq!(shepherd2.id, shepherd1.id);
+        assert_eq!(shepherd2.workspace_path, ws_b);
+        assert_eq!(shepherd2.cwd.as_deref(), Some(ws_b.as_str()));
+        assert_eq!(shepherd2.agent, AgentKind::Claude);
+        assert_eq!(shepherd2.model.as_deref(), Some("opus"));
+        assert_eq!(state.ledger().list_messages(shepherd1.id).unwrap().len(), 1);
+
+        // Switch Shepherd back to Mock so step 2 runs deterministically without spawning an external CLI.
+        let shepherd_resp3 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: None,
+                agent: Some(AgentKind::Mock),
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: m3_data } = shepherd_resp3 else {
+            panic!("third GetOrCreateAssistant failed: {shepherd_resp3:?}");
+        };
+        let shepherd3: SessionInfo = serde_json::from_value(m3_data["session"].clone()).unwrap();
+        assert_eq!(shepherd3.id, shepherd1.id);
+        assert_eq!(shepherd3.agent, AgentKind::Mock);
+        assert_eq!(shepherd3.workspace_path, ws_b);
+        assert_eq!(shepherd3.model, None);
+
+        // 2) Send a prompt to Shepherd and verify live cross-project context injection while keeping ChatRole::User clean.
+        let clean_prompt = "Summarize all active projects and threads";
+        let send_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: shepherd1.id,
+                prompt: clean_prompt.into(),
+            })
+            .await;
+        assert!(matches!(send_resp, DaemonResponse::Ok { .. }));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_done = false;
+        while tokio::time::Instant::now() < deadline {
+            let s = state.ledger().get_session(shepherd1.id).unwrap().unwrap();
+            if matches!(s.state, AgentState::Done { .. }) {
+                saw_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(saw_done, "Shepherd GUI turn should complete Done");
+
+        let msgs = state.ledger().list_messages(shepherd1.id).unwrap();
+        assert!(
+            msgs.iter()
+                .any(|m| m.role == ChatRole::User && m.content == clean_prompt),
+            "ChatRole::User must persist the clean user prompt"
+        );
+        assert!(
+            msgs.iter().any(|m| {
+                m.role == ChatRole::Assistant && m.content.contains("[APP ASSISTANT · SHEPHERD CONTEXT]")
+            }),
+            "Shepherd adapter turn should receive [APP ASSISTANT · SHEPHERD CONTEXT]"
+        );
+
+        let injected = state
+            .last_prompts
+            .lock()
+            .get(&shepherd1.id)
+            .cloned()
+            .expect("Shepherd adapter prompt recorded");
+        assert!(injected.contains("[APP ASSISTANT · SHEPHERD CONTEXT]"));
+        assert!(injected.contains("Project Alpha"));
+        assert!(injected.contains("Project Beta"));
+        assert!(injected.contains("alpha-thread"));
+        assert!(injected.contains("beta-thread"));
+        assert!(injected.contains("knowledge: own"));
+        assert!(injected.contains("release-channel"));
+        assert!(injected.contains("Shared Memory (1): release-channel"));
+        assert!(injected.contains("xqc ls"));
+        assert!(injected.contains("xqc project add"));
+        assert!(injected.contains("xqc swarm start --workspace"));
+        assert!(injected.contains("xqc meeting"));
+        assert!(injected.contains("--wait"));
+        assert!(injected.contains("xqc messages"));
+        assert!(injected.contains("xqc broadcast"));
+        assert!(injected.contains("xqc memory set"));
+        assert!(injected.contains("xqc memory search"));
+        assert!(injected.contains("xqc one-for-all"));
+        assert!(injected.contains("parallel child workers"));
+        assert!(injected.contains("[ONE-FOR-ALL SHARED KNOWLEDGE]"));
+        assert!(injected.contains("canary-v2"));
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn get_or_create_assistant_updates_workspace_and_agent() {
+        let tmp = TempDir::new().unwrap();
+        let ws_a = tmp.path().join("project-a");
+        let ws_b = tmp.path().join("project-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let ws_a_str = ws_a.display().to_string();
+        let ws_b_str = ws_b.display().to_string();
+
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+        let mut rx = state.subscribe();
+
+        // 1) Create Shepherd in ws_a with Mock agent.
+        let resp1 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some(ws_a_str.clone()),
+                agent: Some(AgentKind::Mock),
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: d1 } = resp1 else {
+            panic!("initial GetOrCreateAssistant failed: {resp1:?}");
+        };
+        let shepherd1: SessionInfo = serde_json::from_value(d1["session"].clone()).unwrap();
+        assert_eq!(shepherd1.workspace_path, ws_a_str);
+        assert_eq!(shepherd1.cwd.as_deref(), Some(ws_a_str.as_str()));
+        assert_eq!(shepherd1.agent, AgentKind::Mock);
+
+        // Drain initial creation/message events.
+        while rx.try_recv().is_ok() {}
+
+        // Seed a resume token to verify workspace/agent changes invalidate stale tokens.
+        state
+            .resume_tokens
+            .lock()
+            .insert(shepherd1.id, "stale-resume-token".into());
+
+        // 2) Explicit workspace_path switch updates workspace_path + cwd, persists, and emits SessionUpdated.
+        let resp2 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some(ws_b_str.clone()),
+                agent: None,
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: d2 } = resp2 else {
+            panic!("workspace sync GetOrCreateAssistant failed: {resp2:?}");
+        };
+        let shepherd2: SessionInfo = serde_json::from_value(d2["session"].clone()).unwrap();
+        assert_eq!(shepherd2.id, shepherd1.id);
+        assert_eq!(shepherd2.workspace_path, ws_b_str);
+        assert_eq!(shepherd2.cwd.as_deref(), Some(ws_b_str.as_str()));
+        assert_eq!(shepherd2.agent, AgentKind::Mock);
+        assert!(!state.resume_tokens.lock().contains_key(&shepherd1.id));
+
+        let persisted = state.ledger().get_session(shepherd1.id).unwrap().unwrap();
+        assert_eq!(persisted.workspace_path, ws_b_str);
+        assert_eq!(persisted.cwd.as_deref(), Some(ws_b_str.as_str()));
+
+        let ev = rx.try_recv().expect("expected SessionUpdated event");
+        match ev {
+            DaemonEvent::SessionUpdated { session } => {
+                assert_eq!(session.id, shepherd1.id);
+                assert_eq!(session.workspace_path, ws_b_str);
+                assert_eq!(session.cwd.as_deref(), Some(ws_b_str.as_str()));
+            }
+            other => panic!("expected SessionUpdated, got {other:?}"),
+        }
+
+        // 3) Empty/whitespace workspace_path is ignored and emits no spurious update.
+        let resp_noop = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some("   ".into()),
+                agent: None,
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: d_noop } = resp_noop else {
+            panic!("noop GetOrCreateAssistant failed: {resp_noop:?}");
+        };
+        let shepherd_noop: SessionInfo = serde_json::from_value(d_noop["session"].clone()).unwrap();
+        assert_eq!(shepherd_noop.workspace_path, ws_b_str);
+        assert!(rx.try_recv().is_err(), "no event should fire on noop");
+
+        // 4) Switch agent while Idle -> succeeds and emits SessionUpdated.
+        state
+            .resume_tokens
+            .lock()
+            .insert(shepherd1.id, "token-before-agent-switch".into());
+        let resp3 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: None,
+                agent: Some(AgentKind::Codex),
+                model: Some("gpt-5".into()),
+            })
+            .await;
+        let DaemonResponse::Ok { data: d3 } = resp3 else {
+            panic!("agent switch GetOrCreateAssistant failed: {resp3:?}");
+        };
+        let shepherd3: SessionInfo = serde_json::from_value(d3["session"].clone()).unwrap();
+        assert_eq!(shepherd3.id, shepherd1.id);
+        assert_eq!(shepherd3.agent, AgentKind::Codex);
+        assert_eq!(shepherd3.model.as_deref(), Some("gpt-5"));
+        assert!(!state.resume_tokens.lock().contains_key(&shepherd1.id));
+
+        let ev2 = rx
+            .try_recv()
+            .expect("expected SessionUpdated after agent switch");
+        match ev2 {
+            DaemonEvent::SessionUpdated { session } => {
+                assert_eq!(session.agent, AgentKind::Codex);
+                assert_eq!(session.model.as_deref(), Some("gpt-5"));
+            }
+            other => panic!("expected SessionUpdated, got {other:?}"),
+        }
+
+        // 5) While Working, agent must NOT be switched mid-turn.
+        let mut working = state.ledger().get_session(shepherd1.id).unwrap().unwrap();
+        working.state = AgentState::Working {
+            progress: None,
+            message: Some("running".into()),
+        };
+        state.ledger().upsert_session(&working).unwrap();
+
+        let resp4 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: None,
+                agent: Some(AgentKind::Claude),
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: d4 } = resp4 else {
+            panic!("working GetOrCreateAssistant failed: {resp4:?}");
+        };
+        let shepherd4: SessionInfo = serde_json::from_value(d4["session"].clone()).unwrap();
+        assert_eq!(
+            shepherd4.agent,
+            AgentKind::Codex,
+            "agent should not switch while Shepherd is Working"
+        );
+
+        // 6) While Error, switching agent succeeds and clears Error to Idle.
+        let mut errored = state.ledger().get_session(shepherd1.id).unwrap().unwrap();
+        errored.state = AgentState::Error {
+            message: "previous failure".into(),
+        };
+        state.ledger().upsert_session(&errored).unwrap();
+
+        let resp5 = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some(ws_a_str.clone()),
+                agent: Some(AgentKind::Mock),
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: d5 } = resp5 else {
+            panic!("error recovery GetOrCreateAssistant failed: {resp5:?}");
+        };
+        let shepherd5: SessionInfo = serde_json::from_value(d5["session"].clone()).unwrap();
+        assert_eq!(shepherd5.workspace_path, ws_a_str);
+        assert_eq!(shepherd5.cwd.as_deref(), Some(ws_a_str.as_str()));
+        assert_eq!(shepherd5.agent, AgentKind::Mock);
+        assert_eq!(shepherd5.model, None);
+        assert_eq!(shepherd5.state, AgentState::Idle);
+        assert_eq!(
+            state.ledger().list_messages(shepherd1.id).unwrap().len(),
+            1,
+            "singleton Shepherd must never duplicate its intro message"
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn legacy_assistant_label_migrates_to_shepherd_on_start_and_get_or_create() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy_assistant.db");
+        let ws = tmp.path().display().to_string();
+
+        // Seed a persisted SessionRole::Assistant row with a legacy label ("Root · App Assistant").
+        let ledger = Ledger::open(&db_path).unwrap();
+        let now = Utc::now();
+        let sid = new_id();
+        let mut legacy_session = SessionInfo {
+            id: sid,
+            label: "Root · App Assistant".to_string(),
+            workspace_path: ws.clone(),
+            host: "test-host".to_string(),
+            mode: SessionMode::Gui,
+            agent: AgentKind::Mock,
+            model: None,
+            state: AgentState::Idle,
+            role: SessionRole::Assistant,
+            knowledge_mode: KnowledgeMode::OneForAll,
+            task_summary: None,
+            meeting_orchestrator_id: None,
+            parent_id: None,
+            children: Vec::new(),
+            die_with_parent: false,
+            worktree_branch: None,
+            quota_policy: QuotaPolicy::default(),
+            telemetry: UsageTelemetry::default(),
+            cwd: Some(ws.clone()),
+            resume_command: None,
+            created_at: now,
+            updated_at: now,
+        };
+        ledger.upsert_session(&legacy_session).unwrap();
+        drop(ledger);
+
+        // 1) DaemonState::start automatically migrates any legacy assistant label to Shepherd.
+        let state = test_state(tmp.path(), db_path.clone()).await;
+        let migrated = state.ledger().get_session(sid).unwrap().unwrap();
+        assert_eq!(migrated.label, SHEPHERD_ASSISTANT_LABEL);
+
+        // 2) If a stale non-Shepherd label is present at runtime, GetOrCreateAssistant also migrates and persists it.
+        legacy_session.label = "Legacy · App Assistant".to_string();
+        state.ledger().upsert_session(&legacy_session).unwrap();
+        let resp = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: None,
+                agent: None,
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = resp else {
+            panic!("GetOrCreateAssistant failed: {resp:?}");
+        };
+        let returned: SessionInfo = serde_json::from_value(data["session"].clone()).unwrap();
+        assert_eq!(returned.id, sid);
+        assert_eq!(returned.label, SHEPHERD_ASSISTANT_LABEL);
+        assert_eq!(
+            state.ledger().get_session(sid).unwrap().unwrap().label,
+            SHEPHERD_ASSISTANT_LABEL
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn broadcast_prompt_dispatches_to_matching_gui_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let ws_a_str = ws_a.display().to_string();
+        let ws_b_str = ws_b.display().to_string();
+
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        // Empty broadcast prompt must be rejected.
+        let empty = state
+            .handle_request(DaemonRequest::BroadcastPrompt {
+                prompt: "   ".into(),
+                workspace_path: None,
+                exclude_session_id: None,
+            })
+            .await;
+        assert!(matches!(empty, DaemonResponse::Error { code: 400, .. }));
+
+        // Create Shepherd (excluded from broadcast), two GUI sessions in ws_a, and one GUI session in ws_b.
+        let shepherd_resp = state
+            .handle_request(DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some(ws_a_str.clone()),
+                agent: Some(AgentKind::Mock),
+                model: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: shepherd_data } = shepherd_resp else {
+            panic!("GetOrCreateAssistant failed: {shepherd_resp:?}");
+        };
+        let shepherd: SessionInfo = serde_json::from_value(shepherd_data["session"].clone()).unwrap();
+
+        let mk = |label: &str, ws: &str| DaemonRequest::CreateSession {
+            label: Some(label.into()),
+            workspace_path: ws.into(),
+            mode: SessionMode::Gui,
+            agent: AgentKind::Mock,
+            model: None,
+            command: None,
+            parent_id: None,
+            die_with_parent: false,
+            quota_policy: QuotaPolicy::WaitAndRetry,
+            cols: None,
+            rows: None,
+        };
+        let s1: SessionInfo = match state.handle_request(mk("a-1", &ws_a_str)).await {
+            DaemonResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("create a-1 failed: {other:?}"),
+        };
+        let s2: SessionInfo = match state.handle_request(mk("a-2", &ws_a_str)).await {
+            DaemonResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("create a-2 failed: {other:?}"),
+        };
+        let s3: SessionInfo = match state.handle_request(mk("b-1", &ws_b_str)).await {
+            DaemonResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("create b-1 failed: {other:?}"),
+        };
+
+        // 1) Filtered broadcast to ws_a (with trailing slash) excluding s2 -> only s1 receives it.
+        let b1 = state
+            .handle_request(DaemonRequest::BroadcastPrompt {
+                prompt: "Run workspace A checks".into(),
+                workspace_path: Some(format!("{ws_a_str}/")),
+                exclude_session_id: Some(s2.id),
+            })
+            .await;
+        let DaemonResponse::Ok { data: b1_data } = b1 else {
+            panic!("filtered broadcast failed: {b1:?}");
+        };
+        let ids1: Vec<SessionId> =
+            serde_json::from_value(b1_data["dispatched_session_ids"].clone()).unwrap();
+        assert_eq!(b1_data["count"].as_u64(), Some(1));
+        assert_eq!(ids1, vec![s1.id]);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if matches!(
+                state.ledger().get_session(s1.id).unwrap().unwrap().state,
+                AgentState::Done { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let s1_msgs = state.ledger().list_messages(s1.id).unwrap();
+        assert!(
+            s1_msgs
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == "[Broadcast] Run workspace A checks")
+        );
+        assert!(s1_msgs.iter().any(|m| m.role == ChatRole::Assistant));
+        assert!(state.ledger().list_messages(s2.id).unwrap().is_empty());
+        assert!(state.ledger().list_messages(s3.id).unwrap().is_empty());
+        assert!(
+            !state
+                .ledger()
+                .list_messages(shepherd.id)
+                .unwrap()
+                .iter()
+                .any(|m| m.content.contains("[Broadcast]"))
+        );
+
+        // 2) Global broadcast -> dispatches to s1, s2, s3 in parallel (and still excludes Shepherd).
+        let b2 = state
+            .handle_request(DaemonRequest::BroadcastPrompt {
+                prompt: "Sync all branches now".into(),
+                workspace_path: None,
+                exclude_session_id: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: b2_data } = b2 else {
+            panic!("global broadcast failed: {b2:?}");
+        };
+        let ids2: Vec<SessionId> =
+            serde_json::from_value(b2_data["dispatched_session_ids"].clone()).unwrap();
+        assert_eq!(b2_data["count"].as_u64(), Some(3));
+        assert!(ids2.contains(&s1.id) && ids2.contains(&s2.id) && ids2.contains(&s3.id));
+        assert!(!ids2.contains(&shepherd.id));
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut all_done = false;
+        while tokio::time::Instant::now() < deadline2 {
+            let d2 = matches!(
+                state.ledger().get_session(s2.id).unwrap().unwrap().state,
+                AgentState::Done { .. }
+            );
+            let d3 = matches!(
+                state.ledger().get_session(s3.id).unwrap().unwrap().state,
+                AgentState::Done { .. }
+            );
+            if d2 && d3 {
+                all_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(all_done, "broadcast targets should finish GUI turns");
+        assert!(
+            state
+                .ledger()
+                .list_messages(s2.id)
+                .unwrap()
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == "[Broadcast] Sync all branches now")
+        );
+        assert!(
+            state
+                .ledger()
+                .list_messages(s3.id)
+                .unwrap()
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == "[Broadcast] Sync all branches now")
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn one_for_all_shared_memory_injects_only_for_one_for_all_sessions_and_isolates_own_sessions()
+    {
+        use xqcode_proto::OneForAllConfig;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().display().to_string();
+
+        // Seed a workspace skill to verify share_skills injection as well.
+        let skill_dir = tmp.path().join(".agents/skills/rat-shared-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rat-shared-skill\ndescription: Shared skill test\n---\n# Skill\n",
+        )
+        .unwrap();
+
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+        let mut rx = state.subscribe();
+
+        // 1) Put a shared memory entry and verify MemoryUpdated + ListMemories query/filter.
+        let put_resp = state
+            .handle_request(DaemonRequest::PutMemory {
+                key: "api-convention".into(),
+                content: "Always use snake_case JSON keys".into(),
+                tags: vec!["backend".into()],
+                workspace_path: Some(ws.clone()),
+                source_session_id: None,
+                source_agent: Some(AgentKind::Agy),
+            })
+            .await;
+        let DaemonResponse::Ok { data: mem_data } = put_resp else {
+            panic!("PutMemory failed: {put_resp:?}");
+        };
+        let mem: MemoryEntry = serde_json::from_value(mem_data).unwrap();
+        assert_eq!(mem.key, "api-convention");
+
+        let ev_mem = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected MemoryUpdated event")
+            .unwrap();
+        assert!(matches!(ev_mem, DaemonEvent::MemoryUpdated { entry } if entry.id == mem.id));
+
+        let listed_mem_resp = state
+            .handle_request(DaemonRequest::ListMemories {
+                query: Some("snake_case".into()),
+                workspace_path: Some(ws.clone()),
+                limit: Some(10),
+            })
+            .await;
+        let DaemonResponse::Ok { data: lm_data } = listed_mem_resp else {
+            panic!("ListMemories failed: {listed_mem_resp:?}");
+        };
+        let listed_mems: Vec<MemoryEntry> = serde_json::from_value(lm_data).unwrap();
+        assert_eq!(listed_mems.len(), 1);
+        assert_eq!(listed_mems[0].id, mem.id);
+
+        // 2) Configure per-agent default mode (`codex` -> Own) via SetOneForAllConfig.
+        let mut cfg = OneForAllConfig::default();
+        cfg.agent_modes
+            .insert("codex".to_string(), KnowledgeMode::Own);
+        let set_cfg = state
+            .handle_request(DaemonRequest::SetOneForAllConfig {
+                config: cfg.clone(),
+            })
+            .await;
+        assert!(matches!(set_cfg, DaemonResponse::Ok { .. }));
+
+        let get_cfg_resp = state.handle_request(DaemonRequest::GetOneForAllConfig).await;
+        let DaemonResponse::Ok { data: cfg_data } = get_cfg_resp else {
+            panic!("GetOneForAllConfig failed: {get_cfg_resp:?}");
+        };
+        let loaded_cfg: OneForAllConfig = serde_json::from_value(cfg_data).unwrap();
+        assert_eq!(loaded_cfg.mode_for_agent(AgentKind::Codex), KnowledgeMode::Own);
+        assert_eq!(
+            loaded_cfg.mode_for_agent(AgentKind::Mock),
+            KnowledgeMode::OneForAll
+        );
+
+        // New Codex session inherits Own mode from OneForAllConfig.
+        let codex_sess: SessionInfo = match state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("codex-own".into()),
+                workspace_path: ws.clone(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Codex,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await
+        {
+            DaemonResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("create codex session failed: {other:?}"),
+        };
+        assert_eq!(codex_sess.knowledge_mode, KnowledgeMode::Own);
+
+        // 3) Create two Mock sessions: one OneForAll, one switched to Own via SetSessionKnowledgeMode.
+        let mk_mock = |label: &str| DaemonRequest::CreateSession {
+            label: Some(label.into()),
+            workspace_path: ws.clone(),
+            mode: SessionMode::Gui,
+            agent: AgentKind::Mock,
+            model: None,
+            command: None,
+            parent_id: None,
+            die_with_parent: false,
+            quota_policy: QuotaPolicy::WaitAndRetry,
+            cols: None,
+            rows: None,
+        };
+        let ofa_sess: SessionInfo = match state.handle_request(mk_mock("shared-mock")).await {
+            DaemonResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("create shared-mock failed: {other:?}"),
+        };
+        let own_sess: SessionInfo = match state.handle_request(mk_mock("isolated-mock")).await {
+            DaemonResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("create isolated-mock failed: {other:?}"),
+        };
+        assert_eq!(ofa_sess.knowledge_mode, KnowledgeMode::OneForAll);
+
+        let toggle_resp = state
+            .handle_request(DaemonRequest::SetSessionKnowledgeMode {
+                session_id: own_sess.id,
+                mode: KnowledgeMode::Own,
+            })
+            .await;
+        let DaemonResponse::Ok { data: toggle_data } = toggle_resp else {
+            panic!("SetSessionKnowledgeMode failed: {toggle_resp:?}");
+        };
+        let updated_own: SessionInfo =
+            serde_json::from_value(toggle_data["session"].clone()).unwrap();
+        assert_eq!(updated_own.knowledge_mode, KnowledgeMode::Own);
+
+        // 4) Send the exact same prompt to both sessions and compare injected adapter prompts.
+        let clean_prompt = "Explain our API rules";
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::SendPrompt {
+                    session_id: ofa_sess.id,
+                    prompt: clean_prompt.into(),
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::SendPrompt {
+                    session_id: own_sess.id,
+                    prompt: clean_prompt.into(),
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let s_ofa = state.ledger().get_session(ofa_sess.id).unwrap().unwrap();
+            let s_own = state.ledger().get_session(own_sess.id).unwrap().unwrap();
+            if matches!(s_ofa.state, AgentState::Done { .. })
+                && matches!(s_own.state, AgentState::Done { .. })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // One-for-All session: clean ChatRole::User, injected shared memory + MCP + skills in adapter prompt.
+        let ofa_msgs = state.ledger().list_messages(ofa_sess.id).unwrap();
+        assert!(
+            ofa_msgs
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == clean_prompt),
+            "ChatRole::User must never be mutated with injected context"
+        );
+        assert!(
+            ofa_msgs.iter().any(|m| {
+                m.role == ChatRole::Assistant
+                    && m.content.contains("[ONE-FOR-ALL SHARED KNOWLEDGE]")
+            }),
+            "One-for-All session adapter turn must receive [ONE-FOR-ALL SHARED KNOWLEDGE]"
+        );
+        let ofa_prompt = state
+            .last_prompts
+            .lock()
+            .get(&ofa_sess.id)
+            .cloned()
+            .expect("ofa prompt recorded");
+        assert!(ofa_prompt.contains("[ONE-FOR-ALL SHARED KNOWLEDGE]"));
+        assert!(ofa_prompt.contains("api-convention"));
+        assert!(ofa_prompt.contains("Always use snake_case JSON keys"));
+        assert!(ofa_prompt.contains("xqc-mcp"));
+        assert!(ofa_prompt.contains("rat-shared-skill"));
+
+        // Own session: 100% isolated — zero One-for-All shared memory/MCP/skills injection!
+        let own_msgs = state.ledger().list_messages(own_sess.id).unwrap();
+        assert!(
+            own_msgs
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == clean_prompt)
+        );
+        assert!(
+            !own_msgs.iter().any(|m| {
+                m.role == ChatRole::Assistant
+                    && m.content.contains("[ONE-FOR-ALL SHARED KNOWLEDGE]")
+            }),
+            "Own session must NOT receive [ONE-FOR-ALL SHARED KNOWLEDGE]"
+        );
+        let own_prompt = state
+            .last_prompts
+            .lock()
+            .get(&own_sess.id)
+            .cloned()
+            .expect("own prompt recorded");
+        assert_eq!(own_prompt, clean_prompt);
+
+        // 5) Turning master One-for-All switch OFF isolates even OneForAll sessions.
+        cfg.enabled = false;
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::SetOneForAllConfig { config: cfg })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            state
+                .handle_request(DaemonRequest::SendPrompt {
+                    session_id: ofa_sess.id,
+                    prompt: "Master switch check".into(),
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        let after_off_prompt = state
+            .last_prompts
+            .lock()
+            .get(&ofa_sess.id)
+            .cloned()
+            .unwrap();
+        assert_eq!(after_off_prompt, "Master switch check");
+
+        // 6) DeleteMemory removes entry and emits MemoryDeleted.
+        let del_resp = state
+            .handle_request(DaemonRequest::DeleteMemory { id: mem.id })
+            .await;
+        let DaemonResponse::Ok { data: del_data } = del_resp else {
+            panic!("DeleteMemory failed: {del_resp:?}");
+        };
+        assert_eq!(del_data["deleted"].as_bool(), Some(true));
+        let remaining_mems = state.ledger().list_memories(None, None, 100).unwrap();
+        assert!(remaining_mems.is_empty());
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn one_for_all_context_and_send_prompt_do_not_stall_concurrent_ping_requests() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().display().to_string();
+
+        // Seed several skills so discover_skills performs real filesystem reads.
+        for i in 0..8 {
+            let skill_dir = tmp.path().join(format!(".agents/skills/nonblock-skill-{i}"));
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: nonblock-skill-{i}\ndescription: test\n---\n# Skill {i}\n"),
+            )
+            .unwrap();
+        }
+
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        // 1) Simulate a kernel-stalled filesystem call (like macOS TCC open$NOCANCEL) inside
+        //    discover_skills_blocking_with_timeout on the current-thread Tokio runtime and prove:
+        //    (a) concurrent Ping RPCs on the daemon complete immediately while it is blocked,
+        //    (b) the helper times out gracefully and returns an empty Vec instead of deadlocking.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let blocked_ws = tmp.path().to_path_buf();
+        let slow_task = tokio::spawn(async move {
+            discover_skills_blocking_with_timeout(
+                &blocked_ws,
+                Duration::from_millis(120),
+                move || {
+                    let _ = started_tx.send(());
+                    std::thread::sleep(Duration::from_millis(450));
+                    Vec::new()
+                },
+            )
+            .await
+        });
+
+        started_rx
+            .await
+            .expect("blocking skill discovery task should start on blocking pool");
+
+        let ping_start = Instant::now();
+        for _ in 0..10 {
+            let resp = state.handle_request(DaemonRequest::Ping).await;
+            assert!(
+                matches!(resp, DaemonResponse::Ok { ref data } if data["pong"] == true),
+                "Ping must succeed while skill discovery is blocked: {resp:?}"
+            );
+        }
+        assert!(
+            ping_start.elapsed() < Duration::from_millis(100),
+            "10 concurrent Ping RPCs must not be stalled by blocking skill discovery (took {:?})",
+            ping_start.elapsed()
+        );
+
+        let timed_out_skills = slow_task.await.expect("slow skill task should not panic");
+        assert!(
+            timed_out_skills.is_empty(),
+            "timed-out skill discovery must return empty Vec gracefully"
+        );
+
+        // 2) Run build_one_for_all_context_block and SendPrompt concurrently with Ping RPCs.
+        let sess: SessionInfo = match state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("nonblock-check".into()),
+                workspace_path: ws.clone(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await
+        {
+            DaemonResponse::Ok { data } => serde_json::from_value(data).unwrap(),
+            other => panic!("CreateSession failed: {other:?}"),
+        };
+
+        let ctx_state = state.clone();
+        let ctx_sess = sess.clone();
+        let send_state = state.clone();
+        let ping_state = state.clone();
+
+        let (ofa_block, send_resp, pings_ok) = tokio::join!(
+            async move { ctx_state.build_one_for_all_context_block(&ctx_sess).await },
+            async move {
+                send_state
+                    .handle_request(DaemonRequest::SendPrompt {
+                        session_id: sess.id,
+                        prompt: "Verify non-blocking prompt dispatch".into(),
+                    })
+                    .await
+            },
+            async move {
+                let mut ok_count = 0usize;
+                for _ in 0..15 {
+                    let resp = ping_state.handle_request(DaemonRequest::Ping).await;
+                    if matches!(resp, DaemonResponse::Ok { ref data } if data["pong"] == true) {
+                        ok_count += 1;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                ok_count
+            }
+        );
+
+        let ofa_text = ofa_block.expect("One-for-All context block should include seeded skills");
+        assert!(ofa_text.contains("nonblock-skill-0"));
+        assert!(matches!(send_resp, DaemonResponse::Ok { .. }));
+        assert_eq!(pings_ok, 15, "all concurrent Ping requests must succeed");
 
         state.shutdown();
     }

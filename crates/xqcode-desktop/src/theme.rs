@@ -25,6 +25,9 @@ pub const BTN_PRIMARY_FG: u32 = 0x141416;
 
 // Desaturated semantic accents
 pub const ACCENT_BLUE: u32 = 0x4c8bf5;
+pub const ACCENT_ASSISTANT: u32 = 0x818cf8;
+pub const BG_ASSISTANT_TINT: u32 = 0x202242;
+pub const BORDER_ASSISTANT: u32 = 0x3d4278;
 pub const STATUS_BLOCKED: u32 = 0xe5a93c;
 pub const STATUS_ERROR: u32 = 0xe5534b;
 pub const STATUS_WORKING: u32 = 0x4c8bf5;
@@ -100,6 +103,9 @@ pub fn provider_short(agent: AgentKind) -> &'static str {
 /// Meeting rooms get a distinct amber meeting icon (`◎`); all other threads display
 /// their provider glyph (`A` Agy, `C` Claude, `X` Codex, `π` Pi, `O` OpenCode, `>` Shell).
 pub fn thread_agent_badge(agent: AgentKind, role: SessionRole) -> (&'static str, u32, u32) {
+    if role == SessionRole::Assistant {
+        return ("✦", 0x202242, 0x818cf8);
+    }
     if role == SessionRole::Meeting {
         return ("◎", 0x332818, 0xf0a84b);
     }
@@ -301,29 +307,190 @@ pub fn find_terminal_theme(id: &str) -> &'static TerminalTheme {
 }
 
 pub const FONT_PRESETS: &[&str] = &[
+    "MesloLGS NF",
+    "FiraCode Nerd Font Mono",
+    "SauceCodePro Nerd Font",
     "JetBrainsMono Nerd Font",
-    "MesloLGS Nerd Font",
-    "FiraCode Nerd Font",
     "Hack Nerd Font",
-    "SF Mono",
     "Menlo",
-    "Noto Sans Mono",
+    "Monaco",
 ];
 
 pub const NERD_FONT_FALLBACKS: &[&str] = &[
-    "JetBrainsMono Nerd Font",
-    "MesloLGS Nerd Font",
+    "MesloLGS NF",
+    "FiraCode Nerd Font Mono",
     "FiraCode Nerd Font",
+    "SauceCodePro Nerd Font",
+    "SauceCodePro NF",
+    "JetBrainsMono Nerd Font Mono",
+    "JetBrainsMono Nerd Font",
+    "Hack Nerd Font Mono",
     "Hack Nerd Font",
+    "CaskaydiaCove Nerd Font Mono",
+    "CaskaydiaCove Nerd Font",
+    "Iosevka Nerd Font Mono",
     "Symbols Nerd Font Mono",
-    "JetBrains Mono",
-    "SF Mono",
+    "Symbols Nerd Font",
+    "Apple Symbols",
     "Menlo",
     "Monaco",
-    "DejaVu Sans Mono",
-    "Noto Sans Mono",
-    "monospace",
+    "Apple Color Emoji",
 ];
+
+pub fn is_nerd_font(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("nerd")
+        || lower.ends_with(" nf")
+        || lower.contains(" nf ")
+        || lower.contains("powerline")
+}
+
+fn is_terminal_font_candidate(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with('.') && lower != ".sf ns mono" {
+        return false;
+    }
+    if is_nerd_font(trimmed) {
+        return true;
+    }
+    const KEYWORDS: &[&str] = &[
+        "mono",
+        "menlo",
+        "monaco",
+        "monaspace",
+        "jetbrains",
+        "fira",
+        "meslo",
+        "saucecode",
+        "source code",
+        "hack",
+        "iosevka",
+        "cascadia",
+        "caskaydia",
+        "inconsolata",
+        "courier",
+        "consolas",
+        "geist",
+        "victor",
+        "maple",
+        "fantasque",
+        "hermit",
+        "andale",
+        "code",
+        "terminal",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn terminal_font_rank(name: &str) -> (u8, String) {
+    let lower = name.to_ascii_lowercase();
+    let tier = if lower == "meslolgs nf" {
+        0
+    } else if lower.contains("firacode") && is_nerd_font(name) {
+        1
+    } else if lower.contains("jetbrains") && is_nerd_font(name) {
+        2
+    } else if lower.contains("saucecodepro") && is_nerd_font(name) {
+        3
+    } else if is_nerd_font(name) {
+        4
+    } else if lower.contains("monaspace") {
+        5
+    } else if lower == "sf mono" || lower == ".sf ns mono" || lower == "menlo" {
+        6
+    } else if lower == "monaco" || lower == "pt mono" {
+        7
+    } else {
+        8
+    };
+    (tier, lower)
+}
+
+/// Filters `all_system_fonts` (from GPUI's `text_system().all_font_names()`) down to
+/// real installed Nerd Fonts and monospace/coding fonts on this machine, ordered with
+/// installed Nerd Fonts first so Powerlevel10k / Devicons work out of the box.
+pub fn discover_terminal_fonts(all_system_fonts: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for font in all_system_fonts {
+        let trimmed = font.trim();
+        if !is_terminal_font_candidate(trimmed) {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.sort_by_key(|name| terminal_font_rank(name));
+    if out.is_empty() {
+        out.push("Menlo".to_string());
+    }
+    out
+}
+
+/// Maps a requested (or persisted) font family name to a font that is genuinely
+/// installed on this system, preventing GPUI's CoreText loader from failing and
+/// silently falling back to `.AppleSystemUIFont` with zero Nerd Font fallbacks.
+pub fn resolve_installed_font(
+    requested: &str,
+    installed_all: &[String],
+    terminal_fonts: &[String],
+) -> String {
+    if installed_all.is_empty() {
+        return requested.to_string();
+    }
+    let req_lower = requested.trim().to_ascii_lowercase();
+    if let Some(exact) = installed_all
+        .iter()
+        .find(|f| f.to_ascii_lowercase() == req_lower)
+    {
+        return exact.clone();
+    }
+
+    // Common cross-platform alias resolution (e.g. "MesloLGS Nerd Font" -> "MesloLGS NF").
+    let aliases: &[(&str, &[&str])] = &[
+        ("meslolgs nerd font", &["meslolgs nf", "meslolgs nerd font mono"]),
+        ("firacode nerd font", &["firacode nerd font mono", "fira code nerd font"]),
+        ("jetbrainsmono nerd font", &["jetbrainsmono nerd font mono", "jetbrains mono"]),
+        ("hack nerd font", &["hack nerd font mono"]),
+        ("sf mono", &[".sf ns mono", "menlo"]),
+    ];
+    for &(from, targets) in aliases {
+        if req_lower == from {
+            for &target in targets {
+                if let Some(found) = installed_all
+                    .iter()
+                    .find(|f| f.to_ascii_lowercase() == target)
+                {
+                    return found.clone();
+                }
+            }
+        }
+    }
+
+    // Otherwise prefer the highest-ranked installed terminal font (installed Nerd Font first).
+    if let Some(best) = terminal_fonts.first() {
+        return best.clone();
+    }
+    for &candidate in NERD_FONT_FALLBACKS {
+        if let Some(found) = installed_all
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(candidate))
+        {
+            return found.clone();
+        }
+    }
+    "Menlo".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -347,17 +514,23 @@ pub struct TerminalPreferences {
     pub line_height: f32,
     pub cursor_style: CursorStyle,
     pub bold_as_bright: bool,
+    #[serde(default = "default_true")]
+    pub mouse_mode: bool,
+    #[serde(default)]
+    pub copy_on_select: bool,
 }
 
 impl Default for TerminalPreferences {
     fn default() -> Self {
         Self {
             theme_id: "tokyo-night".into(),
-            font_family: "JetBrainsMono Nerd Font".into(),
+            font_family: "MesloLGS NF".into(),
             font_size_px: 13.0,
             line_height: 1.3,
             cursor_style: CursorStyle::Block,
             bold_as_bright: true,
+            mouse_mode: true,
+            copy_on_select: false,
         }
     }
 }
@@ -421,6 +594,31 @@ impl TerminalPreferences {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelGroupBy {
+    #[default]
+    Provider,
+    None,
+}
+
+impl ModelGroupBy {
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelGroupBy::Provider => "Provider",
+            ModelGroupBy::None => "None",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPreferences {
+    pub hidden_models: Vec<String>,
+    pub recent_models: Vec<String>,
+    pub group_by: ModelGroupBy,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
@@ -428,13 +626,20 @@ pub struct AppPreferences {
     pub terminal: TerminalPreferences,
     #[serde(flatten)]
     pub general: GeneralPreferences,
+    #[serde(flatten)]
+    pub models: ModelPreferences,
 }
 
 impl AppPreferences {
-    pub fn new(terminal: TerminalPreferences, general: GeneralPreferences) -> Self {
+    pub fn new(
+        terminal: TerminalPreferences,
+        general: GeneralPreferences,
+        models: ModelPreferences,
+    ) -> Self {
         Self {
             terminal: terminal.sanitized(),
             general,
+            models,
         }
     }
 
@@ -476,13 +681,66 @@ impl AppPreferences {
 }
 
 pub fn terminal_font(prefs: &TerminalPreferences) -> gpui::Font {
-    let fallbacks: Vec<String> = NERD_FONT_FALLBACKS
-        .iter()
-        .filter(|&&family| family != prefs.font_family)
-        .map(|&family| family.to_string())
-        .collect();
+    terminal_font_with_installed(prefs, &[])
+}
+
+/// Builds a `gpui::Font` guaranteed to resolve on macOS CoreText with real installed
+/// Nerd Font + symbol fallbacks so Powerlevel10k / Devicons / Powerline glyphs never
+/// render as `[?]` boxes even when the primary font is a plain monospace font.
+pub fn terminal_font_with_installed(
+    prefs: &TerminalPreferences,
+    installed_all: &[String],
+) -> gpui::Font {
+    let terminal_fonts = if installed_all.is_empty() {
+        Vec::new()
+    } else {
+        discover_terminal_fonts(installed_all)
+    };
+    let primary = resolve_installed_font(&prefs.font_family, installed_all, &terminal_fonts);
+    preview_font_with_installed(&primary, installed_all)
+}
+
+pub fn preview_font_with_installed(family: &str, installed_all: &[String]) -> gpui::Font {
+    let mut fallbacks: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(family.to_ascii_lowercase());
+
+    if !installed_all.is_empty() {
+        // Prioritize every actually installed Nerd Font on this machine first!
+        let mut installed_nerds: Vec<&String> = installed_all
+            .iter()
+            .filter(|f| is_nerd_font(f))
+            .collect();
+        installed_nerds.sort_by_key(|name| terminal_font_rank(name));
+        for nerd in installed_nerds {
+            let key = nerd.to_ascii_lowercase();
+            if seen.insert(key) {
+                fallbacks.push(nerd.clone());
+            }
+        }
+        // Then add installed known fallback/symbol/emoji families.
+        for &candidate in NERD_FONT_FALLBACKS {
+            if let Some(found) = installed_all
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(candidate))
+            {
+                let key = found.to_ascii_lowercase();
+                if seen.insert(key) {
+                    fallbacks.push(found.clone());
+                }
+            }
+        }
+    } else {
+        for &candidate in NERD_FONT_FALLBACKS {
+            let key = candidate.to_ascii_lowercase();
+            if seen.insert(key) {
+                fallbacks.push(candidate.to_string());
+            }
+        }
+    }
+
     gpui::Font {
-        family: prefs.font_family.clone().into(),
+        family: family.to_string().into(),
         features: gpui::FontFeatures::default(),
         fallbacks: Some(gpui::FontFallbacks::from_fonts(fallbacks)),
         weight: gpui::FontWeight::NORMAL,
@@ -609,13 +867,14 @@ mod tests {
     fn terminal_font_includes_nerd_font_fallbacks_without_duplicating_primary() {
         let prefs = TerminalPreferences::default();
         let font = terminal_font(&prefs);
-        assert_eq!(font.family.as_str(), "JetBrainsMono Nerd Font");
+        assert_eq!(font.family.as_str(), "MesloLGS NF");
         let fallbacks = font.fallbacks.expect("fallbacks should be populated");
         let list = fallbacks.fallback_list();
-        assert!(!list.iter().any(|f| f == "JetBrainsMono Nerd Font"));
+        assert!(!list.iter().any(|f| f == "MesloLGS NF"));
+        assert!(list.iter().any(|f| f == "FiraCode Nerd Font Mono"));
+        assert!(list.iter().any(|f| f == "SauceCodePro Nerd Font"));
         assert!(list.iter().any(|f| f == "Symbols Nerd Font Mono"));
-        assert!(list.iter().any(|f| f == "MesloLGS Nerd Font"));
-        assert!(list.iter().any(|f| f == "monospace"));
+        assert!(list.iter().any(|f| f == "Menlo"));
         assert_eq!(list.len(), NERD_FONT_FALLBACKS.len() - 1);
     }
 
@@ -633,6 +892,8 @@ mod tests {
             line_height: 1.4,
             cursor_style: CursorStyle::Underline,
             bold_as_bright: false,
+            mouse_mode: true,
+            copy_on_select: true,
         };
         let encoded = serde_json::to_string(&prefs).expect("serialize prefs");
         assert!(encoded.contains("\"underline\""));
@@ -716,8 +977,11 @@ mod tests {
         assert_eq!(from_legacy.terminal.font_size_px, 15.0);
         assert!(!from_legacy.terminal.bold_as_bright);
         assert!(from_legacy.general.mega_mode);
+        assert_eq!(from_legacy.models, ModelPreferences::default());
+        assert_eq!(from_legacy.models.group_by, ModelGroupBy::Provider);
 
-        // Saving and reloading preserves mega_mode = false and remains readable by TerminalPreferences.
+        // Saving and reloading preserves mega_mode = false and model preferences,
+        // and remains readable by TerminalPreferences.
         let custom = AppPreferences::new(
             TerminalPreferences {
                 theme_id: "midnight".into(),
@@ -725,6 +989,11 @@ mod tests {
                 ..TerminalPreferences::default()
             },
             GeneralPreferences { mega_mode: false },
+            ModelPreferences {
+                hidden_models: vec!["codex:o3".into(), "agy:gemini-4-hydrogen".into()],
+                recent_models: vec!["claude:claude-opus-5-5".into(), "codex:gpt-6.3".into()],
+                group_by: ModelGroupBy::None,
+            },
         );
         let roundtrip_path = dir.join("prefs.json");
         custom.save_to_path(&roundtrip_path);
@@ -732,10 +1001,87 @@ mod tests {
         let reloaded = AppPreferences::load_from_path(&roundtrip_path);
         assert_eq!(reloaded, custom);
         assert!(!reloaded.general.mega_mode);
+        assert_eq!(reloaded.models.group_by, ModelGroupBy::None);
+        assert_eq!(
+            reloaded.models.hidden_models,
+            vec!["codex:o3".to_string(), "agy:gemini-4-hydrogen".to_string()]
+        );
+        assert_eq!(
+            reloaded.models.recent_models,
+            vec![
+                "claude:claude-opus-5-5".to_string(),
+                "codex:gpt-6.3".to_string()
+            ]
+        );
+        assert_eq!(ModelGroupBy::Provider.label(), "Provider");
+        assert_eq!(ModelGroupBy::None.label(), "None");
 
         let reloaded_terminal = TerminalPreferences::load_from_path(&roundtrip_path);
         assert_eq!(reloaded_terminal, custom.terminal);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_real_installed_nerd_fonts_and_resolves_missing_aliases() {
+        let mac_fonts = vec![
+            "Helvetica".to_string(),
+            "Menlo".to_string(),
+            "Monaco".to_string(),
+            "Monaspace Neon".to_string(),
+            "FiraCode Nerd Font Mono".to_string(),
+            "SauceCodePro Nerd Font".to_string(),
+            "MesloLGS NF".to_string(),
+            "Apple Symbols".to_string(),
+        ];
+
+        let discovered = discover_terminal_fonts(&mac_fonts);
+        assert_eq!(discovered[0], "MesloLGS NF");
+        assert_eq!(discovered[1], "FiraCode Nerd Font Mono");
+        assert_eq!(discovered[2], "SauceCodePro Nerd Font");
+        assert!(discovered.contains(&"Monaspace Neon".to_string()));
+        assert!(discovered.contains(&"Menlo".to_string()));
+        assert!(!discovered.contains(&"Helvetica".to_string()));
+
+        // Legacy/missing font names resolve to genuinely installed fonts on this machine.
+        assert_eq!(
+            resolve_installed_font("MesloLGS Nerd Font", &mac_fonts, &discovered),
+            "MesloLGS NF"
+        );
+        assert_eq!(
+            resolve_installed_font("FiraCode Nerd Font", &mac_fonts, &discovered),
+            "FiraCode Nerd Font Mono"
+        );
+        assert_eq!(
+            resolve_installed_font("JetBrainsMono Nerd Font", &mac_fonts, &discovered),
+            "MesloLGS NF"
+        );
+
+        // Even when a plain monospace font is chosen, installed Nerd Fonts are injected as fallbacks.
+        let prefs = TerminalPreferences {
+            font_family: "Monaspace Neon".into(),
+            ..TerminalPreferences::default()
+        };
+        let resolved = terminal_font_with_installed(&prefs, &mac_fonts);
+        assert_eq!(resolved.family.as_ref(), "Monaspace Neon");
+        let fb = resolved.fallbacks.expect("fallbacks must be populated");
+        let list = fb.fallback_list();
+        assert_eq!(list[0], "MesloLGS NF");
+        assert!(list.iter().any(|f| f == "FiraCode Nerd Font Mono"));
+        assert!(list.iter().any(|f| f == "SauceCodePro Nerd Font"));
+        assert!(list.iter().any(|f| f == "Apple Symbols"));
+        assert!(prefs.mouse_mode, "mouse mode must be enabled by default");
+    }
+
+    #[test]
+    fn thread_agent_badge_maps_assistant_and_meeting_roles() {
+        assert_eq!(
+            thread_agent_badge(AgentKind::Agy, SessionRole::Assistant),
+            ("✦", 0x202242, 0x818cf8)
+        );
+        assert_eq!(
+            thread_agent_badge(AgentKind::Claude, SessionRole::Meeting),
+            ("◎", 0x332818, 0xf0a84b)
+        );
     }
 }

@@ -4,6 +4,7 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
+    OpenSettings,
     QuitApp,
     QuitCompletely,
 }
@@ -66,6 +67,11 @@ mod macos {
             #[unsafe(method(onOpenWindow:))]
             fn on_open_window(&self, _sender: Option<&AnyObject>) {
                 let _ = self.ivars().tx.unbounded_send(TrayCommand::ShowWindow);
+            }
+
+            #[unsafe(method(onOpenSettings:))]
+            fn on_open_settings(&self, _sender: Option<&AnyObject>) {
+                let _ = self.ivars().tx.unbounded_send(TrayCommand::OpenSettings);
             }
 
             #[unsafe(method(onQuitApp:))]
@@ -168,6 +174,17 @@ mod macos {
         };
         unsafe { item_open.setTarget(Some(&target)) };
         menu.addItem(&item_open);
+
+        let item_settings = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Settings…"),
+                Some(sel!(onOpenSettings:)),
+                &NSString::from_str(","),
+            )
+        };
+        unsafe { item_settings.setTarget(Some(&target)) };
+        menu.addItem(&item_settings);
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 

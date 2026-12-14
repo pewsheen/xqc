@@ -1,16 +1,23 @@
-mod client;
-
-use crate::client::{XqClient, default_socket_path};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::de::DeserializeOwned;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use uuid::Uuid;
+use xqcode_cli::client::{XqClient, default_socket_path};
+use xqcode_cli::doctor;
+use xqcode_cli::mcp::{
+    self, DEFAULT_WAIT_POLL_INTERVAL, DEFAULT_WAIT_TIMEOUT_SECS, DaemonTarget, WaitReplyOutcome,
+    fetch_message_count, parse_agent_kind, parse_knowledge_mode, parse_session_mode,
+    wait_for_session_reply,
+};
 use xqcode_proto::{
-    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, DaemonRequest, DaemonStatusInfo,
-    HandoffPacket, ProviderStatus, QuotaPolicy, RemoteHostConfig, RemoteTransport, SessionId,
-    SessionInfo, SessionMode, SwarmId, SwarmPattern, SwarmRun,
+    AgentKind, AgentState, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, DaemonRequest,
+    DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
+    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig, RemoteTransport,
+    SessionId, SessionInfo, SessionMode, SwarmId, SwarmPattern, SwarmRun,
 };
 
 #[derive(Debug, Parser)]
@@ -42,6 +49,8 @@ enum Command {
     Ping,
     /// Show daemon status, artifact server URL, and providers
     Status,
+    /// Run a structured end-to-end health diagnostic for xQcode
+    Doctor(DoctorArgs),
     /// Manage the local xqcd daemon
     Daemon {
         #[command(subcommand)]
@@ -52,29 +61,35 @@ enum Command {
     /// Create a new agent or shell session
     New(NewArgs),
     /// List sessions ordered by the Attention Inbox
+    #[command(visible_alias = "ps", alias = "threads")]
     Ls,
     /// Send a prompt to an existing session
     Send(SendArgs),
     /// Capture and print a session's screen buffer
     Capture(CaptureArgs),
     /// Print GUI chat transcript for a session
-    Messages(SessionTargetArgs),
+    #[command(visible_alias = "logs")]
+    Messages(MessagesArgs),
+    /// Wait for a session to finish its current turn and print the latest reply
+    Wait(WaitArgs),
     /// Approve or deny a pending permission/question request
     Approve(ApproveArgs),
     /// Hand off a session to another agent or model
     Handoff(HandoffArgs),
     /// Terminate a session
     Kill(SessionTargetArgs),
+    /// Inspect git status and diffs for a workspace
+    Git {
+        #[command(subcommand)]
+        action: GitCommand,
+    },
     /// Manage multi-agent swarms
     Swarm {
         #[command(subcommand)]
         action: SwarmCommand,
     },
     /// Inspect and sync skill hubs
-    Skills {
-        #[command(subcommand)]
-        action: SkillsCommand,
-    },
+    Skills(SkillsArgs),
     /// Inspect and register artifacts
     Artifacts {
         #[command(subcommand)]
@@ -85,6 +100,44 @@ enum Command {
         #[command(subcommand)]
         action: RemoteCommand,
     },
+    /// Manage registered workspace projects
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommand,
+    },
+    /// Get/open the Shepherd App Assistant and optionally send it a prompt
+    Assistant(AssistantArgs),
+    /// Broadcast a prompt to all active GUI agent threads
+    Broadcast(BroadcastArgs),
+    /// Manage One-for-All shared memory entries
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommand,
+    },
+    /// Manage One-for-All shared MCP, skills, and memory configuration
+    #[command(name = "one-for-all")]
+    OneForAll {
+        #[command(subcommand)]
+        action: OneForAllCommand,
+    },
+    /// Manage per-session settings (such as knowledge mode)
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+    /// Spawn an emergency meeting room attached to an orchestrator thread
+    Meeting(MeetingArgs),
+    /// Gracefully shut down the xqcd daemon
+    Shutdown(ShutdownArgs),
+    /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
+    Mcp,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Workspace directory path to check readability (defaults to current working directory)
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -139,6 +192,14 @@ struct SendArgs {
     /// Prompt text to send
     #[arg(required = true, num_args = 1..)]
     prompt: Vec<String>,
+
+    /// Wait for the agent to finish its reply and print it
+    #[arg(long)]
+    wait: bool,
+
+    /// Maximum seconds to wait for a reply when --wait is set
+    #[arg(long, default_value_t = DEFAULT_WAIT_TIMEOUT_SECS, value_name = "SECS")]
+    timeout: u64,
 }
 
 #[derive(Debug, Args)]
@@ -152,9 +213,63 @@ struct CaptureArgs {
 }
 
 #[derive(Debug, Args)]
+struct MessagesArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Show only the last N messages
+    #[arg(long, value_name = "N")]
+    tail: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+struct WaitArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Maximum seconds to wait for the session to finish
+    #[arg(long, default_value_t = DEFAULT_WAIT_TIMEOUT_SECS, value_name = "SECS")]
+    timeout: u64,
+}
+
+#[derive(Debug, Args)]
 struct SessionTargetArgs {
     /// Session UUID (or unique prefix)
     session_id: String,
+}
+
+#[derive(Debug, Subcommand)]
+enum GitCommand {
+    /// Show git branch and changed files for a workspace
+    Status(GitStatusArgs),
+    /// Show git diff for a workspace (optionally scoped to a single file path)
+    Diff(GitDiffArgs),
+}
+
+#[derive(Debug, Args)]
+struct GitStatusArgs {
+    /// Workspace directory path (defaults to current working directory)
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct GitDiffArgs {
+    /// Workspace directory path
+    workspace: PathBuf,
+
+    /// Optional relative file path within the workspace
+    path: Option<String>,
+
+    /// Show staged changes (`git diff --cached`)
+    #[arg(long)]
+    staged: bool,
+}
+
+#[derive(Debug, Args)]
+struct ShutdownArgs {
+    /// Clear all persisted sessions before shutting down
+    #[arg(long)]
+    clear: bool,
 }
 
 #[derive(Debug, Args)]
@@ -235,6 +350,20 @@ struct SwarmTargetArgs {
     swarm_id: String,
 }
 
+#[derive(Debug, Args)]
+struct SkillsArgs {
+    #[command(subcommand)]
+    action: Option<SkillsCommand>,
+
+    /// Workspace directory path (defaults to current working directory)
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+
+    /// Synchronize the shared skills hub for the workspace
+    #[arg(long)]
+    sync: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum SkillsCommand {
     /// List discovered skills for a workspace
@@ -296,29 +425,168 @@ struct RemoteAddArgs {
     target: String,
 }
 
-fn parse_session_mode(raw: &str) -> std::result::Result<SessionMode, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "gui" => Ok(SessionMode::Gui),
-        "term" | "terminal" => Ok(SessionMode::Terminal),
-        _ => Err(format!(
-            "invalid session mode '{raw}'; expected one of: gui, term"
-        )),
-    }
+#[derive(Debug, Subcommand)]
+enum ProjectCommand {
+    /// List registered workspace projects
+    #[command(alias = "ls")]
+    List,
+    /// Register/open a workspace project directory
+    Add(ProjectAddArgs),
+    /// Remove a registered workspace project
+    #[command(alias = "rm")]
+    Remove(ProjectRemoveArgs),
 }
 
-fn parse_agent_kind(raw: &str) -> std::result::Result<AgentKind, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "agy" => Ok(AgentKind::Agy),
-        "claude" => Ok(AgentKind::Claude),
-        "codex" => Ok(AgentKind::Codex),
-        "pi" => Ok(AgentKind::Pi),
-        "opencode" | "open_code" | "open-code" => Ok(AgentKind::OpenCode),
-        "shell" => Ok(AgentKind::Shell),
-        "mock" => Ok(AgentKind::Mock),
-        _ => Err(format!(
-            "invalid agent '{raw}'; expected one of: agy, claude, codex, pi, opencode, shell, mock"
-        )),
-    }
+#[derive(Debug, Args)]
+struct ProjectAddArgs {
+    /// Workspace directory path
+    path: String,
+
+    /// Optional display name for the project
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ProjectRemoveArgs {
+    /// Workspace directory path to remove
+    path: String,
+}
+
+#[derive(Debug, Args)]
+struct AssistantArgs {
+    /// Optional prompt to send immediately to the Shepherd assistant
+    prompt: Vec<String>,
+
+    /// Optional workspace directory path
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+
+    /// Agent backend override (agy, claude, codex, pi, opencode, mock)
+    #[arg(long, value_parser = parse_agent_kind, value_name = "AGENT")]
+    agent: Option<AgentKind>,
+
+    /// Optional model identifier override
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+
+    /// Wait for the assistant to finish its reply and print it
+    #[arg(long)]
+    wait: bool,
+
+    /// Maximum seconds to wait for a reply when --wait is set
+    #[arg(long, default_value_t = DEFAULT_WAIT_TIMEOUT_SECS, value_name = "SECS")]
+    timeout: u64,
+}
+
+#[derive(Debug, Args)]
+struct BroadcastArgs {
+    /// Prompt text to broadcast to active GUI agents
+    #[arg(required = true, num_args = 1..)]
+    prompt: Vec<String>,
+
+    /// Optional workspace directory path to limit broadcast scope
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// List or search One-for-All shared memory entries
+    #[command(alias = "ls")]
+    List(MemoryListArgs),
+    /// Store or update a shared memory entry
+    Set(MemorySetArgs),
+    /// Delete a shared memory entry by UUID (or unique prefix)
+    #[command(name = "rm", visible_alias = "del", alias = "delete")]
+    Delete(MemoryDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+struct MemoryListArgs {
+    /// Optional search query filter
+    #[arg(long, value_name = "Q")]
+    query: Option<String>,
+
+    /// Optional workspace path filter
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+
+    /// Maximum number of entries to return
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+struct MemorySetArgs {
+    /// Short key or topic identifier for the memory entry
+    key: String,
+
+    /// Knowledge content to store
+    #[arg(required = true, num_args = 1..)]
+    content: Vec<String>,
+
+    /// Optional tags (repeatable or comma-separated; also accepts --tags)
+    #[arg(long = "tag", alias = "tags", value_delimiter = ',', value_name = "TAG")]
+    tags: Vec<String>,
+
+    /// Optional workspace path scoping this memory
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct MemoryDeleteArgs {
+    /// Memory entry UUID (or unique prefix)
+    id: String,
+}
+
+#[derive(Debug, Subcommand)]
+enum OneForAllCommand {
+    /// Show current One-for-All configuration and per-agent overrides
+    Status,
+    /// Enable One-for-All shared MCP/skills/memory mode
+    On,
+    /// Disable One-for-All shared mode (every agent uses its own knowledge)
+    Off,
+    /// Set the knowledge mode override for a specific coding agent
+    Agent(OneForAllAgentArgs),
+}
+
+#[derive(Debug, Args)]
+struct OneForAllAgentArgs {
+    /// Agent backend (agy, claude, codex, pi, opencode)
+    #[arg(value_parser = parse_agent_kind)]
+    agent: AgentKind,
+
+    /// Knowledge mode: one-for-all or own
+    #[arg(value_parser = parse_knowledge_mode)]
+    mode: KnowledgeMode,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
+    /// Set a session's knowledge mode (one-for-all or own)
+    Knowledge(SessionKnowledgeArgs),
+}
+
+#[derive(Debug, Args)]
+struct SessionKnowledgeArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Knowledge mode: one-for-all or own
+    #[arg(value_parser = parse_knowledge_mode)]
+    mode: KnowledgeMode,
+}
+
+#[derive(Debug, Args)]
+struct MeetingArgs {
+    /// Orchestrator session UUID (or unique prefix)
+    orchestrator_id: String,
+
+    /// Optional meeting topic
+    topic: Vec<String>,
 }
 
 fn parse_quota_policy(raw: &str) -> std::result::Result<QuotaPolicy, String> {
@@ -473,6 +741,65 @@ async fn resolve_swarm_id(client: &mut XqClient, raw: &str) -> Result<SwarmId> {
         1 => Ok(matches[0].id),
         0 => bail!("no swarm found matching '{raw}'"),
         n => bail!("ambiguous swarm prefix '{raw}' matched {n} swarms"),
+    }
+}
+
+async fn resolve_memory_id(client: &mut XqClient, raw: &str) -> Result<Uuid> {
+    let trimmed = raw.trim();
+    if let Ok(id) = Uuid::parse_str(trimmed) {
+        return Ok(id);
+    }
+
+    let data = client
+        .call(DaemonRequest::ListMemories {
+            query: None,
+            workspace_path: None,
+            limit: None,
+        })
+        .await?;
+    let memories: Vec<MemoryEntry> = extract_list(&data, "memories")?;
+    let prefix = trimmed.to_ascii_lowercase();
+    let matches: Vec<&MemoryEntry> = memories
+        .iter()
+        .filter(|m| m.id.to_string().to_ascii_lowercase().starts_with(&prefix))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].id),
+        0 => bail!("no memory entry found matching '{raw}'"),
+        n => bail!("ambiguous memory id prefix '{raw}' matched {n} entries"),
+    }
+}
+
+fn extract_one_for_all_config(data: &serde_json::Value) -> Result<OneForAllConfig> {
+    extract_object::<OneForAllConfig>(data, "config")
+        .ok_or_else(|| anyhow::anyhow!("unexpected One-for-All config response: {data}"))
+}
+
+fn print_one_for_all_config(config: &OneForAllConfig) {
+    println!(
+        "One-for-All:  {}",
+        if config.enabled { "ON" } else { "OFF" }
+    );
+    println!(
+        "Share MCP:    {}",
+        if config.share_mcp { "yes" } else { "no" }
+    );
+    println!(
+        "Share Skills: {}",
+        if config.share_skills { "yes" } else { "no" }
+    );
+    println!(
+        "Share Memory: {}",
+        if config.share_memory { "yes" } else { "no" }
+    );
+    if !config.agent_modes.is_empty() {
+        println!();
+        let rows: Vec<Vec<String>> = config
+            .agent_modes
+            .iter()
+            .map(|(agent, mode)| vec![agent.clone(), mode.as_str().to_string()])
+            .collect();
+        print_table(&["AGENT", "KNOWLEDGE MODE"], &rows);
     }
 }
 
@@ -746,10 +1073,34 @@ async fn main() -> Result<()> {
         return handle_daemon_start(cli.socket.as_deref(), args.db.as_deref(), cli.json).await;
     }
 
+    if matches!(cli.command, Command::Mcp) {
+        let target = DaemonTarget::from_options(cli.socket, cli.ssh)?;
+        return mcp::run_stdio(target).await;
+    }
+
+    if let Command::Doctor(args) = cli.command {
+        let target = DaemonTarget::from_options(cli.socket, cli.ssh)?;
+        let workspace = match args.workspace {
+            Some(p) => p,
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        let report = doctor::run_doctor(&target, workspace).await;
+        if cli.json {
+            print_json(&serde_json::to_value(&report)?)?;
+        } else {
+            print!("{}", report.render_human());
+        }
+        let _ = std::io::stdout().flush();
+        if !report.healthy {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let mut client = connect_client(&cli).await?;
 
     match cli.command {
-        Command::Daemon { .. } => unreachable!("handled above"),
+        Command::Daemon { .. } | Command::Mcp | Command::Doctor(_) => unreachable!("handled above"),
         Command::Ping => {
             let data = client.call(DaemonRequest::Ping).await?;
             if cli.json {
@@ -865,12 +1216,42 @@ async fn main() -> Result<()> {
             }
         }
         Command::Send(args) => {
+            if args.wait && args.timeout == 0 {
+                bail!("--timeout must be at least 1 second");
+            }
             let session_id = resolve_session_id(&mut client, &args.session_id).await?;
             let prompt = args.prompt.join(" ");
+            let prev_count = if args.wait {
+                Some(fetch_message_count(&mut client, session_id).await?)
+            } else {
+                None
+            };
             let data = client
                 .call(DaemonRequest::SendPrompt { session_id, prompt })
                 .await?;
-            if cli.json {
+            if args.wait {
+                let outcome = wait_for_session_reply(
+                    &mut client,
+                    session_id,
+                    prev_count,
+                    Duration::from_secs(args.timeout),
+                    DEFAULT_WAIT_POLL_INTERVAL,
+                )
+                .await?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "session_id": session_id,
+                        "prompt_result": data,
+                        "state": outcome.session.state.badge(),
+                        "session": outcome.session,
+                        "reply": outcome.reply,
+                        "reply_text": outcome.reply_text(),
+                        "messages_count": outcome.messages.len(),
+                    }))?;
+                } else {
+                    print_wait_outcome(&outcome);
+                }
+            } else if cli.json {
                 print_json(&data)?;
             } else {
                 println!("Sent prompt to session {session_id}");
@@ -900,23 +1281,48 @@ async fn main() -> Result<()> {
             let data = client
                 .call(DaemonRequest::GetMessages { session_id })
                 .await?;
+            let messages: Vec<ChatMessage> = extract_list(&data, "messages")?;
+            let slice = match args.tail {
+                Some(n) if n < messages.len() => &messages[messages.len() - n..],
+                _ => &messages[..],
+            };
             if cli.json {
-                print_json(&data)?;
-            } else {
-                let messages: Vec<ChatMessage> = extract_list(&data, "messages")?;
-                if messages.is_empty() {
-                    println!("No chat messages for session {session_id}.");
+                if args.tail.is_some() {
+                    print_json(&serde_json::to_value(slice)?)?;
                 } else {
-                    for msg in &messages {
-                        let ts = msg.created_at.format("%H:%M:%S");
-                        let role = chat_role_str(msg.role);
-                        if let Some(tool) = &msg.tool_name {
-                            println!("[{ts}] {role}({tool}): {}", msg.content);
-                        } else {
-                            println!("[{ts}] {role}: {}", msg.content);
-                        }
+                    print_json(&data)?;
+                }
+            } else if slice.is_empty() {
+                println!("No chat messages for session {session_id}.");
+            } else {
+                for msg in slice {
+                    let ts = msg.created_at.format("%H:%M:%S");
+                    let role = chat_role_str(msg.role);
+                    if let Some(tool) = &msg.tool_name {
+                        println!("[{ts}] {role}({tool}): {}", msg.content);
+                    } else {
+                        println!("[{ts}] {role}: {}", msg.content);
                     }
                 }
+            }
+        }
+        Command::Wait(args) => {
+            if args.timeout == 0 {
+                bail!("--timeout must be at least 1 second");
+            }
+            let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+            let outcome = wait_for_session_reply(
+                &mut client,
+                session_id,
+                None,
+                Duration::from_secs(args.timeout),
+                DEFAULT_WAIT_POLL_INTERVAL,
+            )
+            .await?;
+            if cli.json {
+                print_json(&outcome.to_json_value())?;
+            } else {
+                print_wait_outcome(&outcome);
             }
         }
         Command::Approve(args) => {
@@ -965,6 +1371,52 @@ async fn main() -> Result<()> {
                 println!("Killed session {session_id}");
             }
         }
+        Command::Git { action } => match action {
+            GitCommand::Status(args) => {
+                let workspace_path = resolve_workspace_path(args.workspace)?;
+                let data = client
+                    .call(DaemonRequest::GetGitStatus {
+                        session_id: None,
+                        workspace_path: Some(workspace_path),
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(snapshot) = extract_object::<GitStatusSnapshot>(&data, "status")
+                {
+                    print_git_status(&snapshot);
+                } else {
+                    print_json(&data)?;
+                }
+            }
+            GitCommand::Diff(args) => {
+                let workspace_path = args.workspace.to_string_lossy().into_owned();
+                let data = client
+                    .call(DaemonRequest::GetGitDiff {
+                        session_id: None,
+                        workspace_path: Some(workspace_path),
+                        file_path: args.path,
+                        staged: args.staged,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(diff) = extract_object::<GitDiffResult>(&data, "diff") {
+                    if diff.diff.is_empty() {
+                        println!("No diff.");
+                    } else if diff.diff.ends_with('\n') {
+                        print!("{}", diff.diff);
+                    } else {
+                        println!("{}", diff.diff);
+                    }
+                    if diff.truncated {
+                        eprintln!("(diff truncated)");
+                    }
+                } else {
+                    print_json(&data)?;
+                }
+            }
+        },
         Command::Swarm { action } => match action {
             SwarmCommand::Start(args) => {
                 if let Some(0) = args.versions {
@@ -1047,9 +1499,20 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Command::Skills { action } => match action {
-            SkillsCommand::Ls(args) => {
-                let workspace_path = resolve_workspace_path(args.workspace)?;
+        Command::Skills(args) => match args.action {
+            Some(SkillsCommand::Sync(sub)) => {
+                let workspace_path = resolve_workspace_path(sub.workspace.or(args.workspace))?;
+                let data = client
+                    .call(DaemonRequest::SyncHub { workspace_path })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_skills_sync_output(&data)?;
+                }
+            }
+            Some(SkillsCommand::Ls(sub)) => {
+                let workspace_path = resolve_workspace_path(sub.workspace.or(args.workspace))?;
                 let data = client
                     .call(DaemonRequest::ListSkills { workspace_path })
                     .await?;
@@ -1059,7 +1522,7 @@ async fn main() -> Result<()> {
                     print_skills_output(&data)?;
                 }
             }
-            SkillsCommand::Sync(args) => {
+            None if args.sync => {
                 let workspace_path = resolve_workspace_path(args.workspace)?;
                 let data = client
                     .call(DaemonRequest::SyncHub { workspace_path })
@@ -1068,6 +1531,17 @@ async fn main() -> Result<()> {
                     print_json(&data)?;
                 } else {
                     print_skills_sync_output(&data)?;
+                }
+            }
+            None => {
+                let workspace_path = resolve_workspace_path(args.workspace)?;
+                let data = client
+                    .call(DaemonRequest::ListSkills { workspace_path })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_skills_output(&data)?;
                 }
             }
         },
@@ -1171,9 +1645,465 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Command::Project { action } => match action {
+            ProjectCommand::List => {
+                let data = client.call(DaemonRequest::ListProjects).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let projects: Vec<ProjectRecord> = extract_list(&data, "projects")?;
+                    if projects.is_empty() {
+                        println!("No registered projects.");
+                    } else {
+                        let rows: Vec<Vec<String>> = projects
+                            .iter()
+                            .map(|p| {
+                                vec![
+                                    p.name.clone(),
+                                    p.path.clone(),
+                                    p.updated_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                ]
+                            })
+                            .collect();
+                        print_table(&["NAME", "PATH", "UPDATED"], &rows);
+                    }
+                }
+            }
+            ProjectCommand::Add(args) => {
+                let data = client
+                    .call(DaemonRequest::AddProject {
+                        path: args.path.clone(),
+                        name: args.name,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(project) = extract_object::<ProjectRecord>(&data, "project") {
+                    println!("Added project {:?} ({})", project.name, project.path);
+                } else {
+                    println!("Added project {}", args.path);
+                }
+            }
+            ProjectCommand::Remove(args) => {
+                let data = client
+                    .call(DaemonRequest::RemoveProject {
+                        path: args.path.clone(),
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("Removed project {}", args.path);
+                }
+            }
+        },
+        Command::Assistant(args) => {
+            if args.wait && args.timeout == 0 {
+                bail!("--timeout must be at least 1 second");
+            }
+            let workspace_path = args
+                .workspace
+                .map(|p| p.to_string_lossy().into_owned());
+            let assistant_data = client
+                .call(DaemonRequest::GetOrCreateAssistant {
+                    workspace_path,
+                    agent: args.agent,
+                    model: args.model,
+                })
+                .await?;
+            let extract_assistant_id = || {
+                extract_object::<SessionInfo>(&assistant_data, "session")
+                    .map(|s| s.id)
+                    .or_else(|| {
+                        assistant_data
+                            .get("id")
+                            .or_else(|| assistant_data.get("session_id"))
+                            .or_else(|| assistant_data.get("session").and_then(|s| s.get("id")))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "could not determine assistant session id from response: {assistant_data}"
+                        )
+                    })
+            };
+            let prompt = args.prompt.join(" ");
+            if prompt.trim().is_empty() {
+                if args.wait {
+                    let session_id = extract_assistant_id()?;
+                    let outcome = wait_for_session_reply(
+                        &mut client,
+                        session_id,
+                        None,
+                        Duration::from_secs(args.timeout),
+                        DEFAULT_WAIT_POLL_INTERVAL,
+                    )
+                    .await?;
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "assistant": assistant_data,
+                            "state": outcome.session.state.badge(),
+                            "session": outcome.session,
+                            "reply": outcome.reply,
+                            "reply_text": outcome.reply_text(),
+                            "messages_count": outcome.messages.len(),
+                        }))?;
+                    } else {
+                        print_wait_outcome(&outcome);
+                    }
+                } else if cli.json {
+                    print_json(&assistant_data)?;
+                } else if let Some(session) =
+                    extract_object::<SessionInfo>(&assistant_data, "session")
+                {
+                    println!(
+                        "Assistant {} ({}, {}) label={:?} workspace={}",
+                        session.id,
+                        session.state.badge(),
+                        session.agent.as_str(),
+                        session.label,
+                        session.workspace_path
+                    );
+                } else {
+                    print_json(&assistant_data)?;
+                }
+            } else {
+                let session_id = extract_assistant_id()?;
+                let prev_count = if args.wait {
+                    Some(fetch_message_count(&mut client, session_id).await?)
+                } else {
+                    None
+                };
+                let send_data = client
+                    .call(DaemonRequest::SendPrompt { session_id, prompt })
+                    .await?;
+                if args.wait {
+                    let outcome = wait_for_session_reply(
+                        &mut client,
+                        session_id,
+                        prev_count,
+                        Duration::from_secs(args.timeout),
+                        DEFAULT_WAIT_POLL_INTERVAL,
+                    )
+                    .await?;
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "assistant": assistant_data,
+                            "prompt_result": send_data,
+                            "state": outcome.session.state.badge(),
+                            "session": outcome.session,
+                            "reply": outcome.reply,
+                            "reply_text": outcome.reply_text(),
+                            "messages_count": outcome.messages.len(),
+                        }))?;
+                    } else {
+                        print_wait_outcome(&outcome);
+                    }
+                } else if cli.json {
+                    print_json(&serde_json::json!({
+                        "assistant": assistant_data,
+                        "prompt_result": send_data,
+                    }))?;
+                } else {
+                    println!("Sent prompt to Shepherd assistant {session_id}");
+                }
+            }
+        }
+        Command::Broadcast(args) => {
+            let prompt = args.prompt.join(" ");
+            let workspace_path = args.workspace.map(|p| p.to_string_lossy().into_owned());
+            let data = client
+                .call(DaemonRequest::BroadcastPrompt {
+                    prompt,
+                    workspace_path,
+                    exclude_session_id: None,
+                })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else if let Some(count) = data.get("sent_count").and_then(|v| v.as_u64()) {
+                println!("Broadcast prompt to {count} active agent session(s)");
+            } else if let Some(ids) = data.get("session_ids").and_then(|v| v.as_array()) {
+                println!("Broadcast prompt to {} active agent session(s)", ids.len());
+            } else {
+                println!("Broadcast prompt sent.");
+            }
+        }
+        Command::Memory { action } => match action {
+            MemoryCommand::List(args) => {
+                let workspace_path = args.workspace.map(|p| p.to_string_lossy().into_owned());
+                let data = client
+                    .call(DaemonRequest::ListMemories {
+                        query: args.query,
+                        workspace_path,
+                        limit: args.limit,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let entries: Vec<MemoryEntry> = extract_list(&data, "memories")?;
+                    if entries.is_empty() {
+                        println!("No shared memories found.");
+                    } else {
+                        let rows: Vec<Vec<String>> = entries
+                            .iter()
+                            .map(|m| {
+                                let preview = if m.content.chars().count() > 64 {
+                                    let truncated: String = m.content.chars().take(61).collect();
+                                    format!("{truncated}...")
+                                } else {
+                                    m.content.clone()
+                                };
+                                vec![
+                                    m.id.to_string(),
+                                    m.key.clone(),
+                                    if m.tags.is_empty() {
+                                        "-".to_string()
+                                    } else {
+                                        m.tags.join(",")
+                                    },
+                                    m.workspace_path.clone().unwrap_or_else(|| "*".to_string()),
+                                    preview,
+                                ]
+                            })
+                            .collect();
+                        print_table(&["ID", "KEY", "TAGS", "WORKSPACE", "CONTENT"], &rows);
+                    }
+                }
+            }
+            MemoryCommand::Set(args) => {
+                let content = args.content.join(" ");
+                let tags = normalize_tags(args.tags);
+                let workspace_path = args.workspace.map(|p| p.to_string_lossy().into_owned());
+                let data = client
+                    .call(DaemonRequest::PutMemory {
+                        key: args.key.clone(),
+                        content,
+                        tags,
+                        workspace_path,
+                        source_session_id: None,
+                        source_agent: None,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(entry) = extract_object::<MemoryEntry>(&data, "memory")
+                    .or_else(|| extract_object::<MemoryEntry>(&data, "entry"))
+                {
+                    println!("Saved memory {} (key={:?})", entry.id, entry.key);
+                } else {
+                    println!("Saved memory {:?}", args.key);
+                }
+            }
+            MemoryCommand::Delete(args) => {
+                let id = resolve_memory_id(&mut client, &args.id).await?;
+                let data = client.call(DaemonRequest::DeleteMemory { id }).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("Deleted memory {id}");
+                }
+            }
+        },
+        Command::OneForAll { action } => match action {
+            OneForAllCommand::Status => {
+                let data = client.call(DaemonRequest::GetOneForAllConfig).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let config = extract_one_for_all_config(&data)?;
+                    print_one_for_all_config(&config);
+                }
+            }
+            OneForAllCommand::On => {
+                let current = client.call(DaemonRequest::GetOneForAllConfig).await?;
+                let mut config = extract_one_for_all_config(&current)?;
+                config.enabled = true;
+                let data = client
+                    .call(DaemonRequest::SetOneForAllConfig { config })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("One-for-All mode enabled.");
+                }
+            }
+            OneForAllCommand::Off => {
+                let current = client.call(DaemonRequest::GetOneForAllConfig).await?;
+                let mut config = extract_one_for_all_config(&current)?;
+                config.enabled = false;
+                let data = client
+                    .call(DaemonRequest::SetOneForAllConfig { config })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("One-for-All mode disabled.");
+                }
+            }
+            OneForAllCommand::Agent(args) => {
+                let current = client.call(DaemonRequest::GetOneForAllConfig).await?;
+                let mut config = extract_one_for_all_config(&current)?;
+                config
+                    .agent_modes
+                    .insert(args.agent.as_str().to_string(), args.mode);
+                let data = client
+                    .call(DaemonRequest::SetOneForAllConfig { config })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!(
+                        "Set {} knowledge mode to {}",
+                        args.agent.as_str(),
+                        args.mode.as_str()
+                    );
+                }
+            }
+        },
+        Command::Session { action } => match action {
+            SessionCommand::Knowledge(args) => {
+                let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+                let data = client
+                    .call(DaemonRequest::SetSessionKnowledgeMode {
+                        session_id,
+                        mode: args.mode,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!(
+                        "Set session {session_id} knowledge mode to {}",
+                        args.mode.as_str()
+                    );
+                }
+            }
+        },
+        Command::Meeting(args) => {
+            let orchestrator_id = resolve_session_id(&mut client, &args.orchestrator_id).await?;
+            let topic = if args.topic.is_empty() {
+                "Emergency alignment meeting".to_string()
+            } else {
+                args.topic.join(" ")
+            };
+            let data = client
+                .call(DaemonRequest::CreateMeeting {
+                    orchestrator_id,
+                    topic: topic.clone(),
+                })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else if let Some(session) = extract_object::<SessionInfo>(&data, "session")
+                .or_else(|| extract_object::<SessionInfo>(&data, "meeting"))
+            {
+                println!(
+                    "Created meeting {} for orchestrator {} (topic={:?})",
+                    session.id, orchestrator_id, topic
+                );
+            } else {
+                print_json(&data)?;
+            }
+        }
+        Command::Shutdown(args) => {
+            let data = client
+                .call(DaemonRequest::Shutdown {
+                    clear_sessions: args.clear,
+                })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else if args.clear {
+                println!("Shutting down xqcd daemon (clearing sessions).");
+            } else {
+                println!("Shutting down xqcd daemon.");
+            }
+        }
     }
 
     Ok(())
+}
+
+fn normalize_tags(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .flat_map(|item| {
+            item.split(',')
+                .map(|part| part.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn print_wait_outcome(outcome: &WaitReplyOutcome) {
+    if let Some(reply) = &outcome.reply {
+        println!("{}", reply.content);
+        return;
+    }
+    match &outcome.session.state {
+        AgentState::Error { message } => {
+            println!("Session {} failed: {message}", outcome.session.id);
+        }
+        AgentState::Blocked { kind, message, .. } => {
+            let detail = message.as_deref().unwrap_or("awaiting approval or input");
+            println!(
+                "Session {} blocked ({kind:?}): {detail}",
+                outcome.session.id
+            );
+        }
+        AgentState::Done {
+            summary: Some(summary),
+        } => {
+            println!("{summary}");
+        }
+        other => {
+            println!(
+                "Session {} finished (state: {}, no assistant reply).",
+                outcome.session.id,
+                other.badge()
+            );
+        }
+    }
+}
+
+fn print_git_status(snapshot: &GitStatusSnapshot) {
+    if !snapshot.is_git_repo {
+        println!("Not a git repository.");
+        return;
+    }
+    let branch = snapshot.branch.as_deref().unwrap_or("(detached)");
+    println!(
+        "Branch: {} (ahead {}, behind {}, +{} -{})",
+        branch,
+        snapshot.ahead,
+        snapshot.behind,
+        snapshot.total_additions,
+        snapshot.total_deletions
+    );
+    if let Some(root) = &snapshot.repo_root {
+        println!("Root:   {root}");
+    }
+    if snapshot.files.is_empty() {
+        println!("Working tree clean.");
+        return;
+    }
+    let rows: Vec<Vec<String>> = snapshot
+        .files
+        .iter()
+        .map(|f| {
+            vec![
+                f.status.clone(),
+                if f.staged { "yes" } else { "no" }.to_string(),
+                format!("+{} -{}", f.additions, f.deletions),
+                f.path.clone(),
+            ]
+        })
+        .collect();
+    println!();
+    print_table(&["STATUS", "STAGED", "CHANGES", "PATH"], &rows);
 }
 
 fn print_skills_output(data: &serde_json::Value) -> Result<()> {
@@ -1541,17 +2471,19 @@ mod tests {
 
         let cli = Cli::try_parse_from(["xqc", "skills", "ls", "--workspace", "/tmp/ws"]).unwrap();
         match cli.command {
-            Command::Skills {
-                action: SkillsCommand::Ls(args),
-            } => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
+            Command::Skills(SkillsArgs {
+                action: Some(SkillsCommand::Ls(args)),
+                ..
+            }) => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
             other => panic!("unexpected command: {other:?}"),
         }
 
         let cli = Cli::try_parse_from(["xqc", "skills", "sync", "--workspace", "/tmp/ws"]).unwrap();
         match cli.command {
-            Command::Skills {
-                action: SkillsCommand::Sync(args),
-            } => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
+            Command::Skills(SkillsArgs {
+                action: Some(SkillsCommand::Sync(args)),
+                ..
+            }) => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
             other => panic!("unexpected command: {other:?}"),
         }
 
@@ -1617,5 +2549,438 @@ mod tests {
 
         let raw = serde_json::json!(encoded);
         assert_eq!(decode_capture_payload(&raw).unwrap(), "hello terminal\n");
+    }
+
+    #[test]
+    fn cli_parses_project_assistant_broadcast_memory_one_for_all_meeting_and_mcp() {
+        let id = Uuid::now_v7().to_string();
+
+        let cli = Cli::try_parse_from(["xqc", "project", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                action: ProjectCommand::List
+            }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["xqc", "project", "add", "/tmp/demo", "--name", "Demo"]).unwrap();
+        match cli.command {
+            Command::Project {
+                action: ProjectCommand::Add(args),
+            } => {
+                assert_eq!(args.path, "/tmp/demo");
+                assert_eq!(args.name.as_deref(), Some("Demo"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "project", "remove", "/tmp/demo"]).unwrap();
+        match cli.command {
+            Command::Project {
+                action: ProjectCommand::Remove(args),
+            } => assert_eq!(args.path, "/tmp/demo"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "assistant",
+            "summarize",
+            "threads",
+            "--agent",
+            "claude",
+            "--model",
+            "claude-opus-4",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Assistant(args) => {
+                assert_eq!(args.prompt, vec!["summarize", "threads"]);
+                assert_eq!(args.agent, Some(AgentKind::Claude));
+                assert_eq!(args.model.as_deref(), Some("claude-opus-4"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "broadcast",
+            "pause",
+            "and",
+            "sync",
+            "--workspace",
+            "/tmp/demo",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Broadcast(args) => {
+                assert_eq!(args.prompt, vec!["pause", "and", "sync"]);
+                assert_eq!(args.workspace, Some(PathBuf::from("/tmp/demo")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "memory",
+            "list",
+            "--query",
+            "auth",
+            "--workspace",
+            "/tmp/demo",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Memory {
+                action: MemoryCommand::List(args),
+            } => {
+                assert_eq!(args.query.as_deref(), Some("auth"));
+                assert_eq!(args.workspace, Some(PathBuf::from("/tmp/demo")));
+                assert_eq!(args.limit, Some(10));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "memory",
+            "set",
+            "build-cmd",
+            "cargo",
+            "test",
+            "--tag",
+            "rust",
+            "--tag",
+            "ci",
+            "--workspace",
+            "/tmp/demo",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Memory {
+                action: MemoryCommand::Set(args),
+            } => {
+                assert_eq!(args.key, "build-cmd");
+                assert_eq!(args.content, vec!["cargo", "test"]);
+                assert_eq!(args.tags, vec!["rust", "ci"]);
+                assert_eq!(args.workspace, Some(PathBuf::from("/tmp/demo")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "memory", "delete", &id]).unwrap();
+        match cli.command {
+            Command::Memory {
+                action: MemoryCommand::Delete(args),
+            } => assert_eq!(args.id, id),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "one-for-all", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::OneForAll {
+                action: OneForAllCommand::Status
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["xqc", "one-for-all", "on"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::OneForAll {
+                action: OneForAllCommand::On
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["xqc", "one-for-all", "off"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::OneForAll {
+                action: OneForAllCommand::Off
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["xqc", "one-for-all", "agent", "codex", "own"]).unwrap();
+        match cli.command {
+            Command::OneForAll {
+                action: OneForAllCommand::Agent(args),
+            } => {
+                assert_eq!(args.agent, AgentKind::Codex);
+                assert_eq!(args.mode, KnowledgeMode::Own);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "session", "knowledge", &id, "one-for-all"]).unwrap();
+        match cli.command {
+            Command::Session {
+                action: SessionCommand::Knowledge(args),
+            } => {
+                assert_eq!(args.session_id, id);
+                assert_eq!(args.mode, KnowledgeMode::OneForAll);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "meeting", &id, "API", "mismatch"]).unwrap();
+        match cli.command {
+            Command::Meeting(args) => {
+                assert_eq!(args.orchestrator_id, id);
+                assert_eq!(args.topic, vec!["API", "mismatch"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "mcp"]).unwrap();
+        assert!(matches!(cli.command, Command::Mcp));
+    }
+
+    #[test]
+    fn cli_parses_aliases_wait_messages_git_skills_flags_and_shutdown() {
+        let sid = Uuid::now_v7().to_string();
+
+        // ps and threads aliases for ls
+        let cli = Cli::try_parse_from(["xqc", "ps"]).unwrap();
+        assert!(matches!(cli.command, Command::Ls));
+
+        let cli = Cli::try_parse_from(["xqc", "threads"]).unwrap();
+        assert!(matches!(cli.command, Command::Ls));
+
+        // send --wait and --timeout (both flag positions)
+        let cli = Cli::try_parse_from([
+            "xqc", "send", &sid, "hello", "agent", "--wait", "--timeout", "45",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Send(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.prompt, vec!["hello", "agent"]);
+                assert!(args.wait);
+                assert_eq!(args.timeout, 45);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "send", "--wait", &sid, "ping"]).unwrap();
+        match cli.command {
+            Command::Send(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.prompt, vec!["ping"]);
+                assert!(args.wait);
+                assert_eq!(args.timeout, DEFAULT_WAIT_TIMEOUT_SECS);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // assistant --wait and --timeout
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "assistant",
+            "summarize",
+            "--wait",
+            "--timeout",
+            "90",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Assistant(args) => {
+                assert_eq!(args.prompt, vec!["summarize"]);
+                assert!(args.wait);
+                assert_eq!(args.timeout, 90);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // messages --tail --json and logs alias
+        let cli = Cli::try_parse_from(["xqc", "messages", &sid, "--tail", "15", "--json"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Messages(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.tail, Some(15));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "logs", &sid, "--tail", "5"]).unwrap();
+        match cli.command {
+            Command::Messages(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.tail, Some(5));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // wait with default and explicit timeout
+        let cli = Cli::try_parse_from(["xqc", "wait", &sid]).unwrap();
+        match cli.command {
+            Command::Wait(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.timeout, DEFAULT_WAIT_TIMEOUT_SECS);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "wait", &sid, "--timeout", "30", "--json"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Wait(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.timeout, 30);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // approve default (approve=true)
+        let cli = Cli::try_parse_from(["xqc", "approve", &sid, "--note", "lgtm"]).unwrap();
+        match cli.command {
+            Command::Approve(args) => {
+                assert_eq!(args.session_id, sid);
+                assert!(!args.deny);
+                assert_eq!(args.note.as_deref(), Some("lgtm"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // git status & git diff
+        let cli = Cli::try_parse_from(["xqc", "git", "status", "/tmp/repo", "--json"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Git {
+                action: GitCommand::Status(args),
+            } => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/repo"))),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "git",
+            "diff",
+            "/tmp/repo",
+            "src/main.rs",
+            "--staged",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Git {
+                action: GitCommand::Diff(args),
+            } => {
+                assert_eq!(args.workspace, PathBuf::from("/tmp/repo"));
+                assert_eq!(args.path.as_deref(), Some("src/main.rs"));
+                assert!(args.staged);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "git", "diff", "/tmp/repo"]).unwrap();
+        match cli.command {
+            Command::Git {
+                action: GitCommand::Diff(args),
+            } => {
+                assert_eq!(args.workspace, PathBuf::from("/tmp/repo"));
+                assert_eq!(args.path, None);
+                assert!(!args.staged);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // skills [--workspace] [--sync] [--json]
+        let cli = Cli::try_parse_from(["xqc", "skills"]).unwrap();
+        match cli.command {
+            Command::Skills(args) => {
+                assert!(args.action.is_none());
+                assert!(args.workspace.is_none());
+                assert!(!args.sync);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["xqc", "skills", "--workspace", "/tmp/ws", "--sync", "--json"])
+                .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Skills(args) => {
+                assert!(args.action.is_none());
+                assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws")));
+                assert!(args.sync);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // shutdown [--clear]
+        let cli = Cli::try_parse_from(["xqc", "shutdown"]).unwrap();
+        match cli.command {
+            Command::Shutdown(args) => assert!(!args.clear),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "shutdown", "--clear"]).unwrap();
+        match cli.command {
+            Command::Shutdown(args) => assert!(args.clear),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_doctor_memory_tags_and_del_aliases() {
+        let id = Uuid::now_v7().to_string();
+
+        // doctor with optional --workspace and --json
+        let cli = Cli::try_parse_from(["xqc", "doctor"]).unwrap();
+        assert!(!cli.json);
+        match cli.command {
+            Command::Doctor(args) => assert!(args.workspace.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "doctor", "--workspace", "/tmp/ws", "--json"])
+            .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Doctor(args) => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // memory set with --tags comma-separated and mixed --tag / --tags
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "memory",
+            "set",
+            "deploy",
+            "use",
+            "release",
+            "--tags",
+            "ops, ci, ",
+            "--tag",
+            "rust",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Memory {
+                action: MemoryCommand::Set(args),
+            } => {
+                assert_eq!(args.key, "deploy");
+                assert_eq!(args.content, vec!["use", "release"]);
+                assert_eq!(normalize_tags(args.tags), vec!["ops", "ci", "rust"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // memory rm, del, and delete aliases
+        for verb in ["rm", "del", "delete"] {
+            let cli = Cli::try_parse_from(["xqc", "memory", verb, &id]).unwrap();
+            match cli.command {
+                Command::Memory {
+                    action: MemoryCommand::Delete(args),
+                } => assert_eq!(args.id, id),
+                other => panic!("unexpected command for '{verb}': {other:?}"),
+            }
+        }
     }
 }

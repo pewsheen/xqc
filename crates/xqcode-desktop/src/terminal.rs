@@ -67,6 +67,35 @@ pub struct StyledTerminalRow {
     pub cursor_col: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TermCellPos {
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermSelection {
+    pub anchor: TermCellPos,
+    pub focus: TermCellPos,
+    pub dragging: bool,
+}
+
+impl TermSelection {
+    pub fn ordered(self) -> (TermCellPos, TermCellPos) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn contains(self, row: usize, col: usize) -> bool {
+        let (start, end) = self.ordered();
+        let pos = TermCellPos { row, col };
+        pos >= start && pos <= end
+    }
+}
+
 pub struct TerminalPaneState {
     term: Term<VoidListener>,
     processor: Processor,
@@ -78,6 +107,7 @@ pub struct TerminalPaneState {
     osc_resume: Option<Osc7577Resume>,
     osc_title: Option<String>,
     raw_bytes_fed: usize,
+    selection: Option<TermSelection>,
 }
 
 impl TerminalPaneState {
@@ -100,6 +130,7 @@ impl TerminalPaneState {
             osc_resume: None,
             osc_title: None,
             raw_bytes_fed: 0,
+            selection: None,
         }
     }
 
@@ -154,6 +185,212 @@ impl TerminalPaneState {
 
     pub fn is_bracketed_paste(&self) -> bool {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn is_mouse_reporting_active(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    pub fn wants_mouse_motion(&self) -> bool {
+        self.term
+            .mode()
+            .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+    }
+
+    /// Encodes a terminal mouse event using SGR 1006 (`\x1b[<b;col;rowM`/`m`) when SGR mode
+    /// is enabled (or by default for modern TUIs), falling back to X10 encoding if needed.
+    pub fn encode_mouse_event(
+        &self,
+        button: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+        motion: bool,
+    ) -> Vec<u8> {
+        let col1 = col.saturating_add(1).min(usize::from(self.cols.max(1)));
+        let row1 = row.saturating_add(1).min(usize::from(self.rows.max(1)));
+        let cb = if motion { button | 32 } else { button };
+        if self.term.mode().contains(TermMode::SGR_MOUSE) || col1 > 223 || row1 > 223 {
+            let suffix = if pressed || motion { 'M' } else { 'm' };
+            format!("\x1b[<{cb};{col1};{row1}{suffix}").into_bytes()
+        } else {
+            let b = if pressed || motion { cb } else { 3 };
+            vec![
+                0x1b,
+                b'[',
+                b'M',
+                b.saturating_add(32),
+                (col1 as u8).saturating_add(32),
+                (row1 as u8).saturating_add(32),
+            ]
+        }
+    }
+
+    pub fn selection(&self) -> Option<TermSelection> {
+        self.selection
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    fn clamp_cell(&self, pos: TermCellPos) -> TermCellPos {
+        let max_row = self.term.grid().screen_lines().saturating_sub(1);
+        let max_col = self.term.grid().columns().saturating_sub(1);
+        TermCellPos {
+            row: pos.row.min(max_row),
+            col: pos.col.min(max_col),
+        }
+    }
+
+    pub fn start_selection(&mut self, pos: TermCellPos) {
+        let clamped = self.clamp_cell(pos);
+        self.selection = Some(TermSelection {
+            anchor: clamped,
+            focus: clamped,
+            dragging: true,
+        });
+    }
+
+    pub fn update_selection(&mut self, pos: TermCellPos) {
+        let clamped = self.clamp_cell(pos);
+        if let Some(sel) = &mut self.selection
+            && sel.dragging
+        {
+            sel.focus = clamped;
+        }
+    }
+
+    pub fn finish_selection(&mut self) {
+        if let Some(sel) = &mut self.selection {
+            sel.dragging = false;
+            if sel.anchor == sel.focus {
+                // Single click without drag clears the selection cleanly.
+                self.selection = None;
+            }
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn select_line(&mut self, row: usize) {
+        let max_row = self.term.grid().screen_lines().saturating_sub(1);
+        let max_col = self.term.grid().columns().saturating_sub(1);
+        let r = row.min(max_row);
+        self.selection = Some(TermSelection {
+            anchor: TermCellPos { row: r, col: 0 },
+            focus: TermCellPos {
+                row: r,
+                col: max_col,
+            },
+            dragging: false,
+        });
+    }
+
+    pub fn select_word_at(&mut self, pos: TermCellPos) {
+        let clamped = self.clamp_cell(pos);
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        let columns = grid.columns();
+        let line = Line((clamped.row as i32) - display_offset);
+        let grid_row = &grid[line];
+
+        let is_word_char = |ch: char| {
+            ch.is_alphanumeric()
+                || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+' | '=')
+        };
+        let target_ch = grid_row[Column(clamped.col)].c;
+        if target_ch == ' ' {
+            self.select_line(clamped.row);
+            return;
+        }
+
+        let mut start = clamped.col;
+        while start > 0 && is_word_char(grid_row[Column(start - 1)].c) {
+            start -= 1;
+        }
+        let mut end = clamped.col;
+        while end + 1 < columns && is_word_char(grid_row[Column(end + 1)].c) {
+            end += 1;
+        }
+
+        self.selection = Some(TermSelection {
+            anchor: TermCellPos {
+                row: clamped.row,
+                col: start,
+            },
+            focus: TermCellPos {
+                row: clamped.row,
+                col: end,
+            },
+            dragging: false,
+        });
+    }
+
+    pub fn select_all(&mut self) {
+        let lines = self.visible_lines();
+        let last_non_empty = lines
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .unwrap_or(0);
+        let max_col = self.term.grid().columns().saturating_sub(1);
+        self.selection = Some(TermSelection {
+            anchor: TermCellPos { row: 0, col: 0 },
+            focus: TermCellPos {
+                row: last_non_empty,
+                col: max_col,
+            },
+            dragging: false,
+        });
+    }
+
+    /// Extracts the currently selected text across one or multiple visible terminal rows.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let (start, end) = sel.ordered();
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        let screen_lines = grid.screen_lines();
+        let columns = grid.columns();
+
+        let mut out_lines = Vec::new();
+        for row_idx in start.row..=end.row.min(screen_lines.saturating_sub(1)) {
+            let line = Line((row_idx as i32) - display_offset);
+            let grid_row = &grid[line];
+            let col_start = if row_idx == start.row { start.col } else { 0 };
+            let col_end = if row_idx == end.row {
+                end.col.min(columns.saturating_sub(1))
+            } else {
+                columns.saturating_sub(1)
+            };
+
+            let mut row_text = String::new();
+            for col_idx in col_start..=col_end {
+                let cell = &grid_row[Column(col_idx)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                row_text.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    for &ch in extra {
+                        row_text.push(ch);
+                    }
+                }
+            }
+            out_lines.push(row_text.trim_end_matches(' ').to_string());
+        }
+
+        let joined = out_lines.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
     }
 
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
@@ -279,12 +516,20 @@ impl TerminalPaneState {
                     continue;
                 }
                 let is_cursor = has_cursor && col_idx == cursor_col;
-                let style = cell_highlight_style(cell, theme, prefs, is_cursor);
+                let is_selected = self
+                    .selection
+                    .is_some_and(|sel| sel.contains(row_idx, col_idx));
+                let mut style = cell_highlight_style(cell, theme, prefs, is_cursor);
+                if is_selected {
+                    style.background_color = Some(rgb(theme.selection_bg).into());
+                }
                 let is_default_empty_space = cell.c == ' '
                     && cell.zerowidth().is_none_or(<[char]>::is_empty)
                     && !is_cursor
+                    && !is_selected
                     && style == default_style;
-                let keep = !is_default_empty_space || (has_cursor && col_idx <= cursor_col);
+                let keep =
+                    !is_default_empty_space || is_selected || (has_cursor && col_idx <= cursor_col);
                 let idx = row_cells.len();
                 if keep {
                     last_kept = Some(idx);
@@ -1184,5 +1429,76 @@ mod tests {
         assert_eq!(term.rows(), 10);
         assert_eq!(term.visible_lines().len(), 10);
         assert_eq!(term.visible_lines()[0], "hello");
+    }
+
+    #[test]
+    fn terminal_selection_single_multiline_word_line_and_sgr_mouse() {
+        let mut term = TerminalPaneState::new(80, 10);
+        term.feed_bytes(b"hello world_foo\r\nsecond line here\r\nthird row");
+
+        // Forward single-line selection.
+        term.start_selection(TermCellPos { row: 0, col: 0 });
+        term.update_selection(TermCellPos { row: 0, col: 4 });
+        term.finish_selection();
+        assert_eq!(term.selected_text().as_deref(), Some("hello"));
+
+        // Reverse multi-line drag selection.
+        term.start_selection(TermCellPos { row: 1, col: 5 });
+        term.update_selection(TermCellPos { row: 0, col: 6 });
+        term.finish_selection();
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some("world_foo\nsecond")
+        );
+
+        // Selection applies selection_bg highlight in visible_styled_rows.
+        let theme = find_terminal_theme("tokyo-night");
+        let prefs = TerminalPreferences::default();
+        let rows = term.visible_styled_rows(theme, &prefs);
+        let expected_bg: gpui::Hsla = rgb(theme.selection_bg).into();
+        assert!(
+            rows[0]
+                .highlights
+                .iter()
+                .any(|(_, st)| st.background_color == Some(expected_bg)),
+            "selected cells must be painted with theme.selection_bg"
+        );
+
+        // Double-click word selection.
+        term.select_word_at(TermCellPos { row: 0, col: 8 });
+        assert_eq!(term.selected_text().as_deref(), Some("world_foo"));
+
+        // Triple-click line selection.
+        term.select_line(1);
+        assert_eq!(term.selected_text().as_deref(), Some("second line here"));
+
+        // Select all visible content.
+        term.select_all();
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some("hello world_foo\nsecond line here\nthird row")
+        );
+
+        // Single click without drag clears selection.
+        term.start_selection(TermCellPos { row: 0, col: 2 });
+        term.finish_selection();
+        assert!(!term.has_selection());
+
+        // Mouse reporting mode detection + SGR 1006 encoding.
+        assert!(!term.is_mouse_reporting_active());
+        term.feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+        assert!(term.is_mouse_reporting_active());
+        assert_eq!(
+            term.encode_mouse_event(0, 4, 2, true, false),
+            b"\x1b[<0;5;3M"
+        );
+        assert_eq!(
+            term.encode_mouse_event(0, 4, 2, false, false),
+            b"\x1b[<0;5;3m"
+        );
+        assert_eq!(
+            term.encode_mouse_event(64, 10, 5, true, false),
+            b"\x1b[<64;11;6M"
+        );
     }
 }

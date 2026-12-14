@@ -1,10 +1,12 @@
 use crate::session::{
-    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, ProviderStatus, QuotaPolicy,
-    RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode, UsageTelemetry,
+    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, KnowledgeMode, MemoryEntry,
+    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig,
+    RemoteTransport, SessionId, SessionInfo, SessionMode, UsageTelemetry,
 };
 use crate::swarm::{HandoffPacket, SwarmId, SwarmPattern, SwarmRun};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Envelope sent from client (`xqc`, `xqcode-desktop`, mobile) to `xqcd` over NDJSON transport.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +144,61 @@ pub enum DaemonRequest {
         #[serde(default)]
         clear_sessions: bool,
     },
+    ListProjects,
+    AddProject {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RemoveProject {
+        path: String,
+    },
+    GetOrCreateAssistant {
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        agent: Option<AgentKind>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    BroadcastPrompt {
+        prompt: String,
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        exclude_session_id: Option<SessionId>,
+    },
+    SetSessionKnowledgeMode {
+        session_id: SessionId,
+        mode: KnowledgeMode,
+    },
+    GetOneForAllConfig,
+    SetOneForAllConfig {
+        config: OneForAllConfig,
+    },
+    ListMemories {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    PutMemory {
+        key: String,
+        content: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        workspace_path: Option<String>,
+        #[serde(default)]
+        source_session_id: Option<SessionId>,
+        #[serde(default)]
+        source_agent: Option<AgentKind>,
+    },
+    DeleteMemory {
+        id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -210,6 +267,18 @@ pub enum DaemonEvent {
     TelemetryUpdated {
         session_id: SessionId,
         telemetry: UsageTelemetry,
+    },
+    ProjectsUpdated {
+        projects: Vec<ProjectRecord>,
+    },
+    OneForAllUpdated {
+        config: OneForAllConfig,
+    },
+    MemoryUpdated {
+        entry: MemoryEntry,
+    },
+    MemoryDeleted {
+        id: Uuid,
     },
 }
 

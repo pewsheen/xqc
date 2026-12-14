@@ -1,6 +1,8 @@
 use crate::daemon_bridge::BridgeNotification;
 use crate::terminal::TerminalPaneState;
-use crate::theme::{AppPreferences, GeneralPreferences, TerminalPreferences};
+use crate::theme::{
+    AppPreferences, GeneralPreferences, ModelGroupBy, ModelPreferences, TerminalPreferences,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,8 +12,9 @@ use uuid::Uuid;
 use xqcode_core::{HubSyncReport, SkillEntry, discover_skills, sync_workspace_hub};
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, BlockedKind, ChatMessage, ChatRole,
-    DaemonEvent, GitDiffResult, GitStatusSnapshot, OscEvent, ProviderStatus, RemoteHostConfig,
-    RemoteTransport, SessionId, SessionInfo, SessionMode, SessionRole, SwarmRun, new_id,
+    DaemonEvent, GitDiffResult, GitStatusSnapshot, MemoryEntry, OneForAllConfig, OscEvent,
+    ProjectRecord, ProviderStatus, RemoteHostConfig, RemoteTransport, SessionId, SessionInfo,
+    SessionMode, SessionRole, SwarmRun, new_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,29 +90,350 @@ pub fn save_recent_projects_to(path: &Path, projects: &[ProjectEntry]) -> std::i
     std::fs::write(path, json)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CenterView {
     NewAgent,
     Session,
     Settings,
 }
 
+pub const MIN_SPLIT_RATIO: f32 = 0.15;
+pub const MAX_SPLIT_RATIO: f32 = 0.85;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitAxis {
+    /// Side-by-side left | right (`flex_row`)
+    Horizontal,
+    /// Stacked top / bottom (`flex_col`)
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitResizeDrag {
+    pub split_id: PaneId,
+    pub axis: SplitAxis,
+    pub container_origin: f32,
+    pub container_extent: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PaneId(pub Uuid);
+
+impl PaneId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    pub fn as_u64(self) -> u64 {
+        let (hi, lo) = self.0.as_u64_pair();
+        hi ^ lo
+    }
+}
+
+impl Default for PaneId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneView {
+    Session(SessionId),
+    NewAgent,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SplitNode {
+    Leaf {
+        id: PaneId,
+        session_id: Option<SessionId>,
+        show_new_agent: bool,
+    },
+    Split {
+        id: PaneId,
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+impl SplitNode {
+    pub fn leaf(id: PaneId, session_id: Option<SessionId>) -> Self {
+        Self::Leaf {
+            id,
+            session_id,
+            show_new_agent: session_id.is_none(),
+        }
+    }
+
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 1,
+            Self::Split { first, second, .. } => first.leaf_count() + second.leaf_count(),
+        }
+    }
+
+    pub fn leaf_ids(&self, out: &mut Vec<PaneId>) {
+        match self {
+            Self::Leaf { id, .. } => out.push(*id),
+            Self::Split { first, second, .. } => {
+                first.leaf_ids(out);
+                second.leaf_ids(out);
+            }
+        }
+    }
+
+    pub fn leaves_with_sessions(&self, out: &mut Vec<(PaneId, Option<SessionId>, bool)>) {
+        match self {
+            Self::Leaf {
+                id,
+                session_id,
+                show_new_agent,
+            } => out.push((*id, *session_id, *show_new_agent)),
+            Self::Split { first, second, .. } => {
+                first.leaves_with_sessions(out);
+                second.leaves_with_sessions(out);
+            }
+        }
+    }
+
+    pub fn find_leaf(&self, target: PaneId) -> Option<(Option<SessionId>, bool)> {
+        match self {
+            Self::Leaf {
+                id,
+                session_id,
+                show_new_agent,
+            } if *id == target => Some((*session_id, *show_new_agent)),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .find_leaf(target)
+                .or_else(|| second.find_leaf(target)),
+        }
+    }
+
+    pub fn find_leaf_mut(&mut self, target: PaneId) -> Option<(&mut Option<SessionId>, &mut bool)> {
+        match self {
+            Self::Leaf {
+                id,
+                session_id,
+                show_new_agent,
+            } if *id == target => Some((session_id, show_new_agent)),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .find_leaf_mut(target)
+                .or_else(|| second.find_leaf_mut(target)),
+        }
+    }
+
+    pub fn split_leaf(
+        &mut self,
+        target: PaneId,
+        axis: SplitAxis,
+        new_leaf_id: PaneId,
+        session_id: Option<SessionId>,
+    ) -> bool {
+        match self {
+            Self::Leaf { id, .. } if *id == target => {
+                let placeholder = Self::Leaf {
+                    id: PaneId::new(),
+                    session_id: None,
+                    show_new_agent: true,
+                };
+                let old_leaf = std::mem::replace(self, placeholder);
+                *self = Self::Split {
+                    id: PaneId::new(),
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(old_leaf),
+                    second: Box::new(Self::leaf(new_leaf_id, session_id)),
+                };
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.split_leaf(target, axis, new_leaf_id, session_id)
+                    || second.split_leaf(target, axis, new_leaf_id, session_id)
+            }
+        }
+    }
+
+    pub fn remove_leaf(self, target: PaneId) -> (Option<Self>, bool) {
+        match self {
+            Self::Leaf { id, .. } if id == target => (None, true),
+            leaf @ Self::Leaf { .. } => (Some(leaf), false),
+            Self::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let (new_first, removed_first) = first.remove_leaf(target);
+                if removed_first {
+                    return match new_first {
+                        None => (Some(*second), true),
+                        Some(f) => (
+                            Some(Self::Split {
+                                id,
+                                axis,
+                                ratio,
+                                first: Box::new(f),
+                                second,
+                            }),
+                            true,
+                        ),
+                    };
+                }
+                let first_restored = new_first.expect("unchanged first branch must exist");
+                let (new_second, removed_second) = second.remove_leaf(target);
+                if removed_second {
+                    return match new_second {
+                        None => (Some(first_restored), true),
+                        Some(s) => (
+                            Some(Self::Split {
+                                id,
+                                axis,
+                                ratio,
+                                first: Box::new(first_restored),
+                                second: Box::new(s),
+                            }),
+                            true,
+                        ),
+                    };
+                }
+                let second_restored = new_second.expect("unchanged second branch must exist");
+                (
+                    Some(Self::Split {
+                        id,
+                        axis,
+                        ratio,
+                        first: Box::new(first_restored),
+                        second: Box::new(second_restored),
+                    }),
+                    false,
+                )
+            }
+        }
+    }
+
+    pub fn pane_fraction(&self, target: PaneId, w: f32, h: f32) -> Option<(f32, f32)> {
+        match self {
+            Self::Leaf { id, .. } if *id == target => Some((w, h)),
+            Self::Leaf { .. } => None,
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                let r = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                let (first_box, second_box) = match axis {
+                    SplitAxis::Horizontal => ((w * r, h), (w * (1.0 - r), h)),
+                    SplitAxis::Vertical => ((w, h * r), (w, h * (1.0 - r))),
+                };
+                first
+                    .pane_fraction(target, first_box.0, first_box.1)
+                    .or_else(|| second.pane_fraction(target, second_box.0, second_box.1))
+            }
+        }
+    }
+
+    pub fn split_ids(&self, out: &mut Vec<PaneId>) {
+        if let Self::Split {
+            id, first, second, ..
+        } = self
+        {
+            out.push(*id);
+            first.split_ids(out);
+            second.split_ids(out);
+        }
+    }
+
+    pub fn split_ratios(&self, out: &mut Vec<(PaneId, f32)>) {
+        if let Self::Split {
+            id,
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            out.push((*id, *ratio));
+            first.split_ratios(out);
+            second.split_ratios(out);
+        }
+    }
+
+    pub fn set_ratio(&mut self, split_id: PaneId, new_ratio: f32) -> bool {
+        if !new_ratio.is_finite() {
+            return false;
+        }
+        match self {
+            Self::Leaf { .. } => false,
+            Self::Split {
+                id,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if *id == split_id {
+                    *ratio = new_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                    true
+                } else {
+                    first.set_ratio(split_id, new_ratio) || second.set_ratio(split_id, new_ratio)
+                }
+            }
+        }
+    }
+
+    pub fn equalize(&mut self) {
+        if let Self::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = 0.5;
+            first.equalize();
+            second.equalize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Models,
     Terminal,
 }
 
 impl SettingsTab {
     pub fn all() -> &'static [Self] {
-        &[Self::General, Self::Terminal]
+        &[Self::General, Self::Models, Self::Terminal]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Models => "Models",
             Self::Terminal => "Terminal",
         }
+    }
+}
+
+pub fn model_provider_group_label(provider: AgentKind) -> &'static str {
+    match provider {
+        AgentKind::Codex => "OpenAI",
+        AgentKind::Claude => "Claude",
+        AgentKind::Agy => "Antigravity",
+        AgentKind::Pi => "Pi",
+        AgentKind::OpenCode => "OpenCode",
+        AgentKind::Shell => "Shell",
+        AgentKind::Mock => "Mock",
     }
 }
 
@@ -267,6 +591,7 @@ pub fn default_model_catalog() -> Vec<ModelOption> {
 pub enum ContextMenuTarget {
     Thread(SessionId),
     Project(String),
+    Terminal(SessionId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -337,7 +662,12 @@ pub struct WorkspaceState {
     pub hydrated_terminals: HashSet<SessionId>,
     pub terminal_prefs: TerminalPreferences,
     pub general_prefs: GeneralPreferences,
+    pub model_prefs: ModelPreferences,
+    pub one_for_all: OneForAllConfig,
+    pub shared_memories: Vec<MemoryEntry>,
     pub center_view: CenterView,
+    pub split_root: SplitNode,
+    pub focused_pane_id: PaneId,
     pub settings_tab: SettingsTab,
     pub models: Vec<ModelOption>,
     pub selected_model_id: String,
@@ -378,6 +708,16 @@ impl WorkspaceState {
         let prefs = AppPreferences::load_or_default();
         state.terminal_prefs = prefs.terminal;
         state.general_prefs = prefs.general;
+        state.model_prefs = prefs.models;
+        if state.is_model_hidden(state.selected_provider, &state.selected_model_id)
+            && let Some((next_provider, next_id)) = state
+                .visible_models()
+                .first()
+                .map(|m| (m.provider, m.id.clone()))
+        {
+            state.selected_provider = next_provider;
+            state.selected_model_id = next_id;
+        }
         state
     }
 
@@ -398,6 +738,7 @@ impl WorkspaceState {
 
         let skills = discover_skills(&resolved_workspace);
         let initial_new_agent_project = Some(resolved_workspace.clone());
+        let initial_pane_id = PaneId::new();
 
         Self {
             workspace_path: resolved_workspace,
@@ -420,7 +761,16 @@ impl WorkspaceState {
             hydrated_terminals: HashSet::new(),
             terminal_prefs: TerminalPreferences::default(),
             general_prefs: GeneralPreferences::default(),
+            model_prefs: ModelPreferences::default(),
+            one_for_all: OneForAllConfig::default(),
+            shared_memories: Vec::new(),
             center_view: CenterView::NewAgent,
+            split_root: SplitNode::Leaf {
+                id: initial_pane_id,
+                session_id: None,
+                show_new_agent: true,
+            },
+            focused_pane_id: initial_pane_id,
             settings_tab: SettingsTab::General,
             models: default_model_catalog(),
             selected_model_id: "gemini-4-neon".to_string(),
@@ -531,22 +881,66 @@ impl WorkspaceState {
         }
     }
 
+    pub fn merge_daemon_projects(&mut self, records: Vec<ProjectRecord>) {
+        let mut changed = false;
+        for rec in records {
+            let normalized = normalize_project_path(&rec.path);
+            if !is_usable_workspace_path(&normalized) {
+                continue;
+            }
+            let name = if rec.name.trim().is_empty() {
+                ProjectEntry::from_path(normalized.clone()).name
+            } else {
+                rec.name.trim().to_string()
+            };
+            if let Some(existing) = self
+                .projects
+                .iter_mut()
+                .find(|p| normalize_project_path(&p.path) == normalized)
+            {
+                if existing.name != name {
+                    existing.name = name;
+                    changed = true;
+                }
+            } else {
+                self.projects.push(ProjectEntry {
+                    path: normalized,
+                    name,
+                    collapsed: false,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.maybe_persist_projects();
+        }
+    }
+
+    pub fn assistant_session(&self) -> Option<&SessionInfo> {
+        self.sessions
+            .iter()
+            .find(|s| s.role == SessionRole::Assistant)
+    }
+
     pub fn sessions_for_project(&self, path: &str) -> Vec<&SessionInfo> {
         let normalized = normalize_project_path(path);
         self.sessions
             .iter()
+            .filter(|s| s.role != SessionRole::Assistant)
             .filter(|s| normalize_project_path(&s.workspace_path) == normalized)
             .collect()
     }
 
     /// Root-level sessions under a project (including Orchestrator roots, Standard threads,
     /// and sibling Meeting rooms whose `parent_id` is `None`, plus any orphaned children whose
-    /// parent is no longer in `self.sessions`).
+    /// parent is no longer in `self.sessions`). Excludes the app-wide `SessionRole::Assistant`
+    /// (Shepherd), which renders in its dedicated pinned root slot at the top of the sidebar.
     pub fn root_sessions_for_project(&self, path: &str) -> Vec<&SessionInfo> {
         let normalized = normalize_project_path(path);
         let existing_ids: HashSet<SessionId> = self.sessions.iter().map(|s| s.id).collect();
         self.sessions
             .iter()
+            .filter(|s| s.role != SessionRole::Assistant)
             .filter(|s| normalize_project_path(&s.workspace_path) == normalized)
             .filter(|s| s.parent_id.is_none_or(|pid| !existing_ids.contains(&pid)))
             .collect()
@@ -606,11 +1000,209 @@ impl WorkspaceState {
     }
 
     // -------------------------------------------------------------------------
+    // Recursive Split Panes (Rex / iTerm2 Style)
+    // -------------------------------------------------------------------------
+
+    pub fn pane_count(&self) -> usize {
+        self.split_root.leaf_count()
+    }
+
+    pub fn leaf_pane_ids(&self) -> Vec<PaneId> {
+        let mut ids = Vec::new();
+        self.split_root.leaf_ids(&mut ids);
+        ids
+    }
+
+    pub fn split_node_ids(&self) -> Vec<PaneId> {
+        let mut ids = Vec::new();
+        self.split_root.split_ids(&mut ids);
+        ids
+    }
+
+    pub fn set_split_ratio(&mut self, split_id: PaneId, ratio: f32) -> bool {
+        self.split_root.set_ratio(split_id, ratio)
+    }
+
+    pub fn equalize_splits(&mut self) {
+        self.split_root.equalize();
+    }
+
+    fn ensure_valid_focus(&mut self) {
+        if self.split_root.find_leaf(self.focused_pane_id).is_none()
+            && let Some(first) = self.leaf_pane_ids().first().copied()
+        {
+            self.focused_pane_id = first;
+        }
+    }
+
+    pub fn pane_view(&self, pane_id: PaneId) -> PaneView {
+        if let Some((Some(sid), false)) = self.split_root.find_leaf(pane_id)
+            && self.sessions.iter().any(|s| s.id == sid)
+        {
+            PaneView::Session(sid)
+        } else {
+            PaneView::NewAgent
+        }
+    }
+
+    pub fn pane_session(&self, pane_id: PaneId) -> Option<&SessionInfo> {
+        match self.pane_view(pane_id) {
+            PaneView::Session(sid) => self.session_by_id(sid),
+            PaneView::NewAgent => None,
+        }
+    }
+
+    pub fn visible_terminal_panes(&self) -> Vec<(PaneId, SessionId)> {
+        let mut leaves = Vec::new();
+        self.split_root.leaves_with_sessions(&mut leaves);
+        leaves
+            .into_iter()
+            .filter_map(|(pane_id, sid, show_new)| {
+                if show_new {
+                    return None;
+                }
+                let sid = sid?;
+                let session = self.session_by_id(sid)?;
+                if session.mode == SessionMode::Terminal {
+                    Some((pane_id, sid))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn pane_width_height_fraction(&self, pane_id: PaneId) -> (f32, f32) {
+        self.split_root
+            .pane_fraction(pane_id, 1.0, 1.0)
+            .unwrap_or((1.0, 1.0))
+    }
+
+    pub fn focus_pane(&mut self, pane_id: PaneId) {
+        let Some((leaf_sid, show_new)) = self.split_root.find_leaf(pane_id) else {
+            return;
+        };
+        let effective_sid = if show_new {
+            None
+        } else {
+            leaf_sid.filter(|id| self.sessions.iter().any(|s| s.id == *id))
+        };
+        if self.selected_session_id != effective_sid {
+            self.save_current_composer_draft();
+            self.restore_composer_draft(effective_sid);
+            self.status_banner = None;
+        }
+        self.focused_pane_id = pane_id;
+        self.selected_session_id = effective_sid;
+        if self.center_view != CenterView::Settings {
+            self.center_view = if effective_sid.is_some() {
+                CenterView::Session
+            } else {
+                CenterView::NewAgent
+            };
+        }
+        if let Some(sid) = effective_sid {
+            self.ensure_terminal_for_session(sid);
+        }
+    }
+
+    pub fn cycle_focus_pane(&mut self, forward: bool) {
+        let leaves = self.leaf_pane_ids();
+        if leaves.len() <= 1 {
+            return;
+        }
+        let idx = leaves
+            .iter()
+            .position(|&id| id == self.focused_pane_id)
+            .unwrap_or(0);
+        let next_idx = if forward {
+            (idx + 1) % leaves.len()
+        } else {
+            (idx + leaves.len() - 1) % leaves.len()
+        };
+        self.focus_pane(leaves[next_idx]);
+    }
+
+    pub fn split_focused_pane(
+        &mut self,
+        axis: SplitAxis,
+        session_id: Option<SessionId>,
+    ) -> PaneId {
+        self.ensure_valid_focus();
+        let target = self.focused_pane_id;
+        let new_id = PaneId::new();
+        let valid_sid = session_id.filter(|id| self.sessions.iter().any(|s| s.id == *id));
+        let split_ok = self.split_root.split_leaf(target, axis, new_id, valid_sid);
+        debug_assert!(split_ok);
+        if self.center_view == CenterView::Settings {
+            self.center_view = if valid_sid.is_some() {
+                CenterView::Session
+            } else {
+                CenterView::NewAgent
+            };
+        }
+        self.close_popovers();
+        self.focus_pane(new_id);
+        new_id
+    }
+
+    pub fn split_pane(
+        &mut self,
+        target: PaneId,
+        axis: SplitAxis,
+        session_id: Option<SessionId>,
+    ) -> PaneId {
+        if self.split_root.find_leaf(target).is_some() {
+            self.focus_pane(target);
+        }
+        self.split_focused_pane(axis, session_id)
+    }
+
+    pub fn open_session_in_split(&mut self, session_id: SessionId, axis: SplitAxis) -> PaneId {
+        self.split_focused_pane(axis, Some(session_id))
+    }
+
+    pub fn close_pane(&mut self, pane_id: PaneId) -> bool {
+        if self.pane_count() <= 1 {
+            return false;
+        }
+        let leaves_before = self.leaf_pane_ids();
+        let prev_idx = leaves_before.iter().position(|&id| id == pane_id);
+        let placeholder = SplitNode::leaf(PaneId::new(), None);
+        let old_root = std::mem::replace(&mut self.split_root, placeholder);
+        let (maybe_root, removed) = old_root.remove_leaf(pane_id);
+        if let Some(new_root) = maybe_root {
+            self.split_root = new_root;
+        }
+        if !removed {
+            return false;
+        }
+        if self.focused_pane_id == pane_id
+            || self.split_root.find_leaf(self.focused_pane_id).is_none()
+        {
+            let leaves_after = self.leaf_pane_ids();
+            if let Some(&next_id) = prev_idx
+                .and_then(|i| leaves_after.get(i.min(leaves_after.len() - 1)))
+                .or_else(|| leaves_after.first())
+            {
+                self.focus_pane(next_id);
+            }
+        }
+        self.close_popovers();
+        true
+    }
+
+    // -------------------------------------------------------------------------
     // Center View, Settings, Model Catalog & Context Menu
     // -------------------------------------------------------------------------
 
     pub fn open_new_agent(&mut self, project: Option<String>, mode: SessionMode) {
         self.save_current_composer_draft();
+        self.ensure_valid_focus();
+        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(self.focused_pane_id) {
+            *leaf_sid = None;
+            *show_new = true;
+        }
         self.selected_session_id = None;
         self.new_session_mode = mode;
         self.new_agent_project = project
@@ -632,10 +1224,16 @@ impl WorkspaceState {
 
     pub fn close_settings(&mut self) {
         if self.center_view == CenterView::Settings {
-            self.center_view = if self.selected_session_id.is_some() {
-                CenterView::Session
-            } else {
-                CenterView::NewAgent
+            self.ensure_valid_focus();
+            self.center_view = match self.pane_view(self.focused_pane_id) {
+                PaneView::Session(sid) => {
+                    self.selected_session_id = Some(sid);
+                    CenterView::Session
+                }
+                PaneView::NewAgent => {
+                    self.selected_session_id = None;
+                    CenterView::NewAgent
+                }
             };
         }
         self.close_popovers();
@@ -673,11 +1271,80 @@ impl WorkspaceState {
         Some(model.id.clone())
     }
 
+    pub fn model_key(provider: AgentKind, model_id: &str) -> String {
+        format!("{}:{}", provider.as_str(), model_id)
+    }
+
+    pub fn is_model_hidden(&self, provider: AgentKind, model_id: &str) -> bool {
+        let key = Self::model_key(provider, model_id);
+        self.model_prefs.hidden_models.iter().any(|k| k == &key)
+    }
+
+    pub fn toggle_model_hidden(&mut self, provider: AgentKind, model_id: &str) {
+        let key = Self::model_key(provider, model_id);
+        if let Some(pos) = self.model_prefs.hidden_models.iter().position(|k| k == &key) {
+            self.model_prefs.hidden_models.remove(pos);
+        } else {
+            self.model_prefs.hidden_models.push(key);
+            if self.selected_provider == provider
+                && self.selected_model_id == model_id
+                && let Some((next_provider, next_id)) = self
+                    .visible_models()
+                    .first()
+                    .map(|m| (m.provider, m.id.clone()))
+            {
+                self.selected_provider = next_provider;
+                self.selected_model_id = next_id;
+            }
+        }
+        self.save_preferences();
+    }
+
+    pub fn unhide_all_models(&mut self) {
+        if !self.model_prefs.hidden_models.is_empty() {
+            self.model_prefs.hidden_models.clear();
+            self.save_preferences();
+        }
+    }
+
+    pub fn set_model_group_by(&mut self, group_by: ModelGroupBy) {
+        if self.model_prefs.group_by != group_by {
+            self.model_prefs.group_by = group_by;
+            self.save_preferences();
+        }
+    }
+
+    pub fn visible_models(&self) -> Vec<&ModelOption> {
+        self.models
+            .iter()
+            .filter(|m| !self.is_model_hidden(m.provider, &m.id))
+            .collect()
+    }
+
+    pub fn recent_visible_models(&self) -> Vec<&ModelOption> {
+        self.model_prefs
+            .recent_models
+            .iter()
+            .filter_map(|key| {
+                self.models.iter().find(|m| {
+                    Self::model_key(m.provider, &m.id) == *key
+                        && !self.is_model_hidden(m.provider, &m.id)
+                })
+            })
+            .collect()
+    }
+
     pub fn select_model(&mut self, provider: AgentKind, model_id: String) {
         self.selected_provider = provider;
-        self.selected_model_id = model_id;
+        self.selected_model_id = model_id.clone();
         self.provider_user_selected = true;
         self.model_menu_open = false;
+
+        let key = Self::model_key(provider, &model_id);
+        self.model_prefs.recent_models.retain(|k| k != &key);
+        self.model_prefs.recent_models.insert(0, key);
+        self.model_prefs.recent_models.truncate(12);
+        self.save_preferences();
     }
 
     pub fn set_effort(&mut self, effort: EffortLevel) {
@@ -720,23 +1387,67 @@ impl WorkspaceState {
 
     pub fn save_preferences(&self) {
         if self.persist_projects {
-            AppPreferences::new(self.terminal_prefs.clone(), self.general_prefs.clone()).save();
+            AppPreferences::new(
+                self.terminal_prefs.clone(),
+                self.general_prefs.clone(),
+                self.model_prefs.clone(),
+            )
+            .save();
         }
     }
 
     fn sync_model_for_provider(&mut self) {
-        let already_matches = self
-            .models
-            .iter()
-            .any(|m| m.provider == self.selected_provider && m.id == self.selected_model_id);
+        let already_matches = self.models.iter().any(|m| {
+            m.provider == self.selected_provider
+                && m.id == self.selected_model_id
+                && !self.is_model_hidden(m.provider, &m.id)
+        });
         if !already_matches
             && let Some(first) = self
                 .models
                 .iter()
-                .find(|m| m.provider == self.selected_provider)
+                .find(|m| {
+                    m.provider == self.selected_provider
+                        && !self.is_model_hidden(m.provider, &m.id)
+                })
+                .or_else(|| {
+                    self.models
+                        .iter()
+                        .find(|m| m.provider == self.selected_provider)
+                })
         {
             self.selected_model_id = first.id.clone();
         }
+    }
+
+    /// Replaces fallback model entries for any provider that returned live models from its CLI
+    /// (for example `agy models`), while preserving curated defaults for CLIs that do not expose
+    /// a machine-readable model list.
+    pub fn merge_live_provider_models(&mut self, providers: &[ProviderStatus]) {
+        for p in providers {
+            if p.models.is_empty() {
+                continue;
+            }
+            let first_idx = self
+                .models
+                .iter()
+                .position(|m| m.provider == p.agent)
+                .unwrap_or(self.models.len());
+            self.models.retain(|m| m.provider != p.agent);
+            let live_opts: Vec<ModelOption> = p
+                .models
+                .iter()
+                .map(|m| ModelOption {
+                    id: m.id.clone(),
+                    label: m.label.clone(),
+                    provider: p.agent,
+                    supports_effort: m.supports_effort,
+                })
+                .collect();
+            let insert_at = first_idx.min(self.models.len());
+            self.models.splice(insert_at..insert_at, live_opts);
+        }
+        self.sync_model_for_provider();
     }
 
     // -------------------------------------------------------------------------
@@ -988,6 +1699,11 @@ impl WorkspaceState {
     }
 
     pub fn select_session(&mut self, id: SessionId) {
+        self.ensure_valid_focus();
+        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(self.focused_pane_id) {
+            *leaf_sid = Some(id);
+            *show_new = false;
+        }
         if self.selected_session_id != Some(id) {
             self.save_current_composer_draft();
             self.restore_composer_draft(Some(id));
@@ -1000,7 +1716,9 @@ impl WorkspaceState {
     }
 
     pub fn upsert_session(&mut self, session: SessionInfo) {
-        self.ensure_project_registered(&session.workspace_path);
+        if session.role != SessionRole::Assistant {
+            self.ensure_project_registered(&session.workspace_path);
+        }
         if session.mode == SessionMode::Terminal {
             self.terminals
                 .entry(session.id)
@@ -1014,6 +1732,10 @@ impl WorkspaceState {
         self.sort_sessions();
     }
 
+    pub fn close_session(&mut self, session_id: SessionId) {
+        self.remove_session(session_id);
+    }
+
     pub fn remove_session(&mut self, session_id: SessionId) {
         self.sessions.retain(|s| s.id != session_id);
         self.messages.remove(&session_id);
@@ -1022,8 +1744,42 @@ impl WorkspaceState {
         self.terminals.remove(&session_id);
         self.composer_drafts.remove(&session_id);
         self.hydrated_terminals.remove(&session_id);
+
+        // Reconcile any split panes displaying the closed session.
+        let mut leaves = Vec::new();
+        self.split_root.leaves_with_sessions(&mut leaves);
+        let affected_panes: Vec<PaneId> = leaves
+            .into_iter()
+            .filter_map(|(pane_id, sid, _)| (sid == Some(session_id)).then_some(pane_id))
+            .collect();
+
+        for pane_id in affected_panes {
+            if self.pane_count() > 1 {
+                self.close_pane(pane_id);
+            } else {
+                let next_id = self.visible_sessions().first().map(|s| s.id);
+                if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(pane_id) {
+                    *leaf_sid = next_id;
+                    *show_new = next_id.is_none();
+                }
+                self.selected_session_id = next_id;
+                self.restore_composer_draft(next_id);
+                if self.center_view != CenterView::Settings {
+                    self.center_view = if next_id.is_some() {
+                        CenterView::Session
+                    } else {
+                        CenterView::NewAgent
+                    };
+                }
+            }
+        }
+
+        self.ensure_valid_focus();
         if self.selected_session_id == Some(session_id) {
-            let next_id = self.visible_sessions().first().map(|s| s.id);
+            let next_id = match self.pane_view(self.focused_pane_id) {
+                PaneView::Session(sid) => Some(sid),
+                PaneView::NewAgent => self.visible_sessions().first().map(|s| s.id),
+            };
             self.selected_session_id = next_id;
             self.restore_composer_draft(next_id);
             if next_id.is_none() && self.center_view == CenterView::Session {
@@ -1105,6 +1861,11 @@ impl WorkspaceState {
         self.save_current_composer_draft();
         self.active_transport = transport;
         let next_id = self.visible_sessions().first().map(|s| s.id);
+        self.ensure_valid_focus();
+        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(self.focused_pane_id) {
+            *leaf_sid = next_id;
+            *show_new = next_id.is_none();
+        }
         self.selected_session_id = next_id;
         self.restore_composer_draft(next_id);
         if let Some(id) = next_id {
@@ -1152,6 +1913,18 @@ impl WorkspaceState {
     pub fn all_commands() -> Vec<CommandAction> {
         vec![
             CommandAction {
+                id: "open_assistant",
+                title: "Shepherd · App Assistant",
+                subtitle: "Open the app-wide root assistant across all projects, threads, and memory",
+                shortcut: "SHPD",
+            },
+            CommandAction {
+                id: "toggle_one_for_all",
+                title: "Toggle One-for-All Shared Knowledge",
+                subtitle: "Enable or disable shared MCP servers, skills, and memory across agents",
+                shortcut: "OFA",
+            },
+            CommandAction {
                 id: "new_chat",
                 title: "New Chat Thread",
                 subtitle: "Start a new structured chat session with the active provider",
@@ -1162,6 +1935,36 @@ impl WorkspaceState {
                 title: "New Terminal",
                 subtitle: "Open a live VT100 PTY terminal session in the active project",
                 shortcut: "Cmd+T",
+            },
+            CommandAction {
+                id: "split_right",
+                title: "Split Pane Right",
+                subtitle: "Split the focused center pane side-by-side (mix Chat & Terminal)",
+                shortcut: "Cmd+D",
+            },
+            CommandAction {
+                id: "split_down",
+                title: "Split Pane Down",
+                subtitle: "Split the focused center pane vertically (mix Chat & Terminal)",
+                shortcut: "Cmd+Shift+D",
+            },
+            CommandAction {
+                id: "close_pane",
+                title: "Close Focused Pane",
+                subtitle: "Close the focused split pane while keeping other panes open",
+                shortcut: "Cmd+Shift+W",
+            },
+            CommandAction {
+                id: "focus_next_pane",
+                title: "Focus Next Pane",
+                subtitle: "Cycle focus to the next split pane in the center layout",
+                shortcut: "Cmd+]",
+            },
+            CommandAction {
+                id: "equalize_splits",
+                title: "Equalize Splits",
+                subtitle: "Reset all split-pane dividers to equal 50/50 proportions",
+                shortcut: "Cmd+Shift+=",
             },
             CommandAction {
                 id: "open_project",
@@ -1332,6 +2135,7 @@ impl WorkspaceState {
                 let ws_paths: Vec<String> = self
                     .sessions
                     .iter()
+                    .filter(|s| s.role != SessionRole::Assistant)
                     .map(|s| s.workspace_path.clone())
                     .collect();
                 for path in ws_paths {
@@ -1347,6 +2151,22 @@ impl WorkspaceState {
                 self.sort_sessions();
                 let visible_ids: Vec<SessionId> =
                     self.visible_sessions().iter().map(|s| s.id).collect();
+                // Clean any split panes pointing to sessions that no longer exist.
+                let mut leaves = Vec::new();
+                self.split_root.leaves_with_sessions(&mut leaves);
+                for (pane_id, sid, show_new) in leaves {
+                    if !show_new && sid.is_some_and(|id| !visible_ids.contains(&id)) {
+                        if self.pane_count() > 1 {
+                            self.close_pane(pane_id);
+                        } else if let Some((leaf_sid, leaf_show_new)) =
+                            self.split_root.find_leaf_mut(pane_id)
+                        {
+                            *leaf_sid = visible_ids.first().copied();
+                            *leaf_show_new = leaf_sid.is_none();
+                        }
+                    }
+                }
+                self.ensure_valid_focus();
                 if self
                     .selected_session_id
                     .is_none_or(|id| !visible_ids.contains(&id))
@@ -1421,6 +2241,7 @@ impl WorkspaceState {
                 }
             }
             BridgeNotification::ProvidersLoaded(providers) => {
+                self.merge_live_provider_models(&providers);
                 self.providers = providers;
                 self.auto_pick_installed_provider();
             }
@@ -1428,6 +2249,7 @@ impl WorkspaceState {
                 self.remotes = remotes;
             }
             BridgeNotification::DaemonStatusLoaded(info) => {
+                self.merge_live_provider_models(&info.providers);
                 self.providers = info.providers;
                 self.auto_pick_installed_provider();
                 self.remotes = info.remotes;
@@ -1478,6 +2300,21 @@ impl WorkspaceState {
             }
             BridgeNotification::RollbackAck(swarm_id) => {
                 self.status_banner = Some(format!("Swarm rollback completed ({swarm_id})"));
+            }
+            BridgeNotification::ProjectsLoaded(projects) => {
+                self.merge_daemon_projects(projects);
+            }
+            BridgeNotification::OneForAllLoaded(config) => {
+                self.one_for_all = config;
+            }
+            BridgeNotification::MemoriesLoaded(memories) => {
+                self.shared_memories = memories;
+            }
+            BridgeNotification::MemorySaved(entry) => {
+                upsert_memory(&mut self.shared_memories, entry);
+            }
+            BridgeNotification::MemoryDeleted(id) => {
+                self.shared_memories.retain(|m| m.id != id);
             }
             BridgeNotification::ErrorMessage(msg) => {
                 self.diff_loading = false;
@@ -1629,6 +2466,18 @@ impl WorkspaceState {
                     session.telemetry = telemetry;
                 }
             }
+            DaemonEvent::ProjectsUpdated { projects } => {
+                self.merge_daemon_projects(projects);
+            }
+            DaemonEvent::OneForAllUpdated { config } => {
+                self.one_for_all = config;
+            }
+            DaemonEvent::MemoryUpdated { entry } => {
+                upsert_memory(&mut self.shared_memories, entry);
+            }
+            DaemonEvent::MemoryDeleted { id } => {
+                self.shared_memories.retain(|m| m.id != id);
+            }
         }
     }
 }
@@ -1759,10 +2608,18 @@ fn upsert_swarm(swarms: &mut Vec<SwarmRun>, swarm: SwarmRun) {
     }
 }
 
+fn upsert_memory(memories: &mut Vec<MemoryEntry>, entry: MemoryEntry) {
+    if let Some(existing) = memories.iter_mut().find(|m| m.id == entry.id) {
+        *existing = entry;
+    } else {
+        memories.insert(0, entry);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xqcode_proto::{GitFileChange, QuotaPolicy, UsageTelemetry};
+    use xqcode_proto::{GitFileChange, KnowledgeMode, QuotaPolicy, UsageTelemetry};
 
     fn make_session(
         label: &str,
@@ -1784,6 +2641,7 @@ mod tests {
             children: Vec::new(),
             die_with_parent: false,
             role: SessionRole::Standard,
+            knowledge_mode: KnowledgeMode::OneForAll,
             task_summary: None,
             meeting_orchestrator_id: None,
             worktree_branch: None,
@@ -1949,6 +2807,7 @@ mod tests {
                 installed: true,
                 binary_path: Some("/bin/sh".into()),
                 version: None,
+                models: Vec::new(),
             },
             ProviderStatus {
                 agent: AgentKind::Agy,
@@ -1956,6 +2815,7 @@ mod tests {
                 installed: false,
                 binary_path: None,
                 version: None,
+                models: Vec::new(),
             },
             ProviderStatus {
                 agent: AgentKind::Claude,
@@ -1963,6 +2823,7 @@ mod tests {
                 installed: true,
                 binary_path: Some("/usr/local/bin/claude".into()),
                 version: Some("1.0".into()),
+                models: Vec::new(),
             },
         ]));
         assert_eq!(state.selected_provider, AgentKind::Claude);
@@ -2380,5 +3241,534 @@ mod tests {
             .expect("toggle_mega_mode command present");
         assert_eq!(mega.title, "Toggle Mega Mode");
         assert_eq!(mega.shortcut, "MEGA");
+    }
+
+    #[test]
+    fn model_visibility_mru_ordering_and_grouping_preferences_work() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        assert_eq!(SettingsTab::all(), &[SettingsTab::General, SettingsTab::Models, SettingsTab::Terminal]);
+        assert_eq!(SettingsTab::Models.label(), "Models");
+        assert_eq!(model_provider_group_label(AgentKind::Codex), "OpenAI");
+        assert_eq!(model_provider_group_label(AgentKind::Claude), "Claude");
+        assert_eq!(model_provider_group_label(AgentKind::Agy), "Antigravity");
+        assert_eq!(model_provider_group_label(AgentKind::Pi), "Pi");
+        assert_eq!(model_provider_group_label(AgentKind::OpenCode), "OpenCode");
+
+        let total = state.models.len();
+        assert_eq!(state.visible_models().len(), total);
+        assert!(state.recent_visible_models().is_empty());
+        assert_eq!(state.model_prefs.group_by, ModelGroupBy::Provider);
+
+        // Selecting models records MRU order with most-recently-used first and deduplicates.
+        state.select_model(AgentKind::Codex, "gpt-6.3".into());
+        state.select_model(AgentKind::Claude, "claude-opus-5-5".into());
+        state.select_model(AgentKind::Agy, "gemini-4-neon".into());
+        state.select_model(AgentKind::Codex, "gpt-6.3".into());
+        let recent_keys: Vec<String> = state
+            .recent_visible_models()
+            .iter()
+            .map(|m| WorkspaceState::model_key(m.provider, &m.id))
+            .collect();
+        assert_eq!(
+            recent_keys,
+            vec![
+                "codex:gpt-6.3".to_string(),
+                "agy:gemini-4-neon".to_string(),
+                "claude:claude-opus-5-5".to_string(),
+            ]
+        );
+
+        // Hiding the currently selected model removes it from visible + recent lists
+        // and auto-selects the first remaining visible model.
+        state.toggle_model_hidden(AgentKind::Codex, "gpt-6.3");
+        assert!(state.is_model_hidden(AgentKind::Codex, "gpt-6.3"));
+        assert_eq!(state.visible_models().len(), total - 1);
+        assert_eq!(
+            state
+                .recent_visible_models()
+                .iter()
+                .map(|m| WorkspaceState::model_key(m.provider, &m.id))
+                .collect::<Vec<_>>(),
+            vec![
+                "agy:gemini-4-neon".to_string(),
+                "claude:claude-opus-5-5".to_string(),
+            ]
+        );
+        assert_ne!(
+            WorkspaceState::model_key(state.selected_provider, &state.selected_model_id),
+            "codex:gpt-6.3"
+        );
+
+        // Toggling hidden off restores visibility; unhide_all_models clears all hidden items.
+        state.toggle_model_hidden(AgentKind::Claude, "claude-sonnet-4-6");
+        assert_eq!(state.visible_models().len(), total - 2);
+        state.unhide_all_models();
+        assert_eq!(state.visible_models().len(), total);
+        assert!(!state.is_model_hidden(AgentKind::Codex, "gpt-6.3"));
+
+        // Grouping switches cleanly between Provider and None.
+        state.set_model_group_by(ModelGroupBy::None);
+        assert_eq!(state.model_prefs.group_by, ModelGroupBy::None);
+        state.set_model_group_by(ModelGroupBy::Provider);
+        assert_eq!(state.model_prefs.group_by, ModelGroupBy::Provider);
+
+        // MRU list is capped at 12 unique entries.
+        for i in 0..15 {
+            let m = &state.models[i % state.models.len()];
+            let (p, id) = (m.provider, m.id.clone());
+            state.select_model(p, id);
+        }
+        assert!(state.model_prefs.recent_models.len() <= 12);
+    }
+
+    #[test]
+    fn split_panes_mix_chat_terminal_new_agent_and_compute_exact_fractions() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let chat = make_session("chat-1", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let term = make_session("term-1", "/tmp/xqc", SessionMode::Terminal, AgentState::Idle);
+        let chat_id = chat.id;
+        let term_id = term.id;
+        state.upsert_session(chat);
+        state.upsert_session(term);
+
+        // Start with 1 pane showing Chat.
+        state.select_session(chat_id);
+        let p_left = state.focused_pane_id;
+        assert_eq!(state.pane_count(), 1);
+        assert_eq!(state.pane_width_height_fraction(p_left), (1.0, 1.0));
+        assert_eq!(state.pane_view(p_left), PaneView::Session(chat_id));
+
+        // Split horizontally -> Chat left | Terminal right.
+        let p_top_right = state.open_session_in_split(term_id, SplitAxis::Horizontal);
+        assert_eq!(state.pane_count(), 2);
+        assert_eq!(state.focused_pane_id, p_top_right);
+        assert_eq!(state.selected_session_id, Some(term_id));
+        assert_eq!(state.center_view, CenterView::Session);
+        assert_eq!(state.pane_width_height_fraction(p_left), (0.5, 1.0));
+        assert_eq!(state.pane_width_height_fraction(p_top_right), (0.5, 1.0));
+
+        // Split right pane vertically -> Chat left | Terminal top-right / New Agent bottom-right.
+        let p_bottom_right = state.split_focused_pane(SplitAxis::Vertical, None);
+        assert_eq!(state.pane_count(), 3);
+        assert_eq!(state.focused_pane_id, p_bottom_right);
+        assert_eq!(state.selected_session_id, None);
+        assert_eq!(state.center_view, CenterView::NewAgent);
+        assert_eq!(state.pane_view(p_bottom_right), PaneView::NewAgent);
+
+        let (wl, hl) = state.pane_width_height_fraction(p_left);
+        let (wtr, htr) = state.pane_width_height_fraction(p_top_right);
+        let (wbr, hbr) = state.pane_width_height_fraction(p_bottom_right);
+        assert!((wl - 0.5).abs() < 1e-4 && (hl - 1.0).abs() < 1e-4);
+        assert!((wtr - 0.5).abs() < 1e-4 && (htr - 0.5).abs() < 1e-4);
+        assert!((wbr - 0.5).abs() < 1e-4 && (hbr - 0.5).abs() < 1e-4);
+        assert!(((wl * hl) + (wtr * htr) + (wbr * hbr) - 1.0).abs() < 1e-4);
+
+        // Cycle focus forward & backward syncs selected_session_id & center_view.
+        state.cycle_focus_pane(true);
+        assert_eq!(state.focused_pane_id, p_left);
+        assert_eq!(state.selected_session_id, Some(chat_id));
+        assert_eq!(state.center_view, CenterView::Session);
+
+        state.cycle_focus_pane(true);
+        assert_eq!(state.focused_pane_id, p_top_right);
+        assert_eq!(state.selected_session_id, Some(term_id));
+
+        state.cycle_focus_pane(false);
+        assert_eq!(state.focused_pane_id, p_left);
+
+        // Opening and closing Settings preserves the full 3-pane split tree intact.
+        state.open_settings(SettingsTab::Terminal);
+        assert_eq!(state.center_view, CenterView::Settings);
+        assert_eq!(state.pane_count(), 3);
+        state.close_settings();
+        assert_eq!(state.center_view, CenterView::Session);
+        assert_eq!(state.pane_count(), 3);
+        assert_eq!(state.focused_pane_id, p_left);
+
+        // Closing panes collapses the tree cleanly and refuses to close the last remaining pane.
+        assert!(state.close_pane(p_bottom_right));
+        assert_eq!(state.pane_count(), 2);
+        assert!(state.close_pane(p_left));
+        assert_eq!(state.pane_count(), 1);
+        assert_eq!(state.focused_pane_id, p_top_right);
+        assert_eq!(state.selected_session_id, Some(term_id));
+        assert!(!state.close_pane(p_top_right));
+        assert_eq!(state.pane_count(), 1);
+
+        // Command palette exposes split pane commands.
+        let ids: Vec<&str> = WorkspaceState::all_commands()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        for expected in [
+            "split_right",
+            "split_down",
+            "close_pane",
+            "focus_next_pane",
+            "equalize_splits",
+        ] {
+            assert!(ids.contains(&expected), "missing command {expected}");
+        }
+    }
+
+    #[test]
+    fn closing_session_shown_in_split_pane_cleans_up_tree_without_dangling_ids() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let chat = make_session("chat-1", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let term = make_session("term-1", "/tmp/xqc", SessionMode::Terminal, AgentState::Idle);
+        let chat_id = chat.id;
+        let term_id = term.id;
+        state.upsert_session(chat);
+        state.upsert_session(term);
+
+        state.select_session(chat_id);
+        let p_left = state.focused_pane_id;
+        let _p_right = state.open_session_in_split(term_id, SplitAxis::Horizontal);
+        assert_eq!(state.pane_count(), 2);
+
+        // Closing Terminal session collapses its split pane and focuses remaining Chat pane.
+        state.close_session(term_id);
+        assert_eq!(state.pane_count(), 1);
+        assert_eq!(state.focused_pane_id, p_left);
+        assert_eq!(state.selected_session_id, Some(chat_id));
+        assert_eq!(state.pane_view(p_left), PaneView::Session(chat_id));
+
+        // Open the same Chat session in 2 panes, then close it -> collapses to 1 clean NewAgent pane.
+        let _p_dup = state.open_session_in_split(chat_id, SplitAxis::Vertical);
+        assert_eq!(state.pane_count(), 2);
+        state.close_session(chat_id);
+        assert_eq!(state.pane_count(), 1);
+        assert!(state.split_root.find_leaf(state.focused_pane_id).is_some());
+        assert_eq!(state.pane_view(state.focused_pane_id), PaneView::NewAgent);
+        assert_eq!(state.selected_session_id, None);
+        assert_eq!(state.center_view, CenterView::NewAgent);
+    }
+
+    #[test]
+    fn split_tree_bfs_model_check_proves_all_invariants() {
+        use std::collections::{HashSet, VecDeque};
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum CanonNode {
+            Leaf {
+                is_focused: bool,
+                session_idx: Option<u8>,
+                show_new_agent: bool,
+            },
+            Split {
+                axis: SplitAxis,
+                ratio_milli: u16,
+                first: Box<CanonNode>,
+                second: Box<CanonNode>,
+            },
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct CanonState {
+            active_mask: u8,
+            center_view: CenterView,
+            selected_idx: Option<u8>,
+            tree: CanonNode,
+        }
+
+        #[derive(Clone)]
+        struct StateSnap {
+            sessions: Vec<SessionInfo>,
+            selected_session_id: Option<SessionId>,
+            center_view: CenterView,
+            split_root: SplitNode,
+            focused_pane_id: PaneId,
+        }
+
+        fn canonicalize_node(
+            node: &SplitNode,
+            focused: PaneId,
+            session_ids: &[SessionId],
+        ) -> CanonNode {
+            match node {
+                SplitNode::Leaf {
+                    id,
+                    session_id,
+                    show_new_agent,
+                } => CanonNode::Leaf {
+                    is_focused: *id == focused,
+                    session_idx: session_id
+                        .and_then(|sid| session_ids.iter().position(|&x| x == sid).map(|i| i as u8)),
+                    show_new_agent: *show_new_agent,
+                },
+                SplitNode::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                    ..
+                } => CanonNode::Split {
+                    axis: *axis,
+                    ratio_milli: (*ratio * 1000.0).round() as u16,
+                    first: Box::new(canonicalize_node(first, focused, session_ids)),
+                    second: Box::new(canonicalize_node(second, focused, session_ids)),
+                },
+            }
+        }
+
+        fn canonicalize(state: &WorkspaceState, all_sids: &[SessionId]) -> CanonState {
+            let mut active_mask = 0u8;
+            for (idx, sid) in all_sids.iter().enumerate() {
+                if state.sessions.iter().any(|s| s.id == *sid) {
+                    active_mask |= 1 << idx;
+                }
+            }
+            let selected_idx = state
+                .selected_session_id
+                .and_then(|sid| all_sids.iter().position(|&x| x == sid).map(|i| i as u8));
+            CanonState {
+                active_mask,
+                center_view: state.center_view,
+                selected_idx,
+                tree: canonicalize_node(&state.split_root, state.focused_pane_id, all_sids),
+            }
+        }
+
+        fn capture(state: &WorkspaceState) -> StateSnap {
+            StateSnap {
+                sessions: state.sessions.clone(),
+                selected_session_id: state.selected_session_id,
+                center_view: state.center_view,
+                split_root: state.split_root.clone(),
+                focused_pane_id: state.focused_pane_id,
+            }
+        }
+
+        fn restore(state: &mut WorkspaceState, snap: &StateSnap) {
+            state.sessions = snap.sessions.clone();
+            state.selected_session_id = snap.selected_session_id;
+            state.center_view = snap.center_view;
+            state.split_root = snap.split_root.clone();
+            state.focused_pane_id = snap.focused_pane_id;
+            state.composer_drafts.clear();
+        }
+
+        fn assert_invariants(state: &mut WorkspaceState) {
+            let leaves = state.leaf_pane_ids();
+            assert!(!leaves.is_empty(), "split tree must always have >= 1 leaf");
+            assert_eq!(leaves.len(), state.pane_count());
+
+            // Invariant 1: focused_pane_id always exists in leaf_pane_ids().
+            assert!(
+                leaves.contains(&state.focused_pane_id),
+                "focused_pane_id {:?} missing from leaves {:?}",
+                state.focused_pane_id,
+                leaves
+            );
+
+            // Invariant 2: zero dangling SessionIds in any leaf pane (or selected_session_id).
+            let active_ids: HashSet<SessionId> = state.sessions.iter().map(|s| s.id).collect();
+            let mut leaf_entries = Vec::new();
+            state.split_root.leaves_with_sessions(&mut leaf_entries);
+            for (pane_id, sid, _show_new) in &leaf_entries {
+                if let Some(id) = sid {
+                    assert!(
+                        active_ids.contains(id),
+                        "dangling SessionId {id:?} in leaf pane {pane_id:?}"
+                    );
+                }
+            }
+            if let Some(sel) = state.selected_session_id {
+                assert!(
+                    active_ids.contains(&sel),
+                    "dangling selected_session_id {sel:?}"
+                );
+            }
+
+            // Invariant 3: exact area-fraction conservation == 1.0 within 1e-5, and ratios in [0.15, 0.85].
+            let mut ratios = Vec::new();
+            state.split_root.split_ratios(&mut ratios);
+            for (split_id, ratio) in ratios {
+                assert!(
+                    (MIN_SPLIT_RATIO..=MAX_SPLIT_RATIO).contains(&ratio),
+                    "split {split_id:?} ratio {ratio} out of [{MIN_SPLIT_RATIO}, {MAX_SPLIT_RATIO}]"
+                );
+            }
+            let mut total_area = 0.0f32;
+            for &leaf_id in &leaves {
+                let (w, h) = state.pane_width_height_fraction(leaf_id);
+                assert!(w > 0.0 && h > 0.0, "non-positive pane fraction ({w}, {h})");
+                total_area += w * h;
+            }
+            assert!(
+                (total_area - 1.0).abs() < 1e-5,
+                "area-fraction sum {total_area} != 1.0 for {} leaves",
+                leaves.len()
+            );
+
+            // Invariant 4: toggling Settings open and closed leaves split_root and focused_pane_id unchanged.
+            let before_snap = capture(state);
+            let saved_root = state.split_root.clone();
+            let saved_focus = state.focused_pane_id;
+            if state.center_view == CenterView::Settings {
+                state.close_settings();
+                assert_eq!(state.split_root, saved_root);
+                assert_eq!(state.focused_pane_id, saved_focus);
+                state.open_settings(SettingsTab::General);
+                assert_eq!(state.split_root, saved_root);
+                assert_eq!(state.focused_pane_id, saved_focus);
+            } else {
+                state.open_settings(SettingsTab::General);
+                assert_eq!(state.split_root, saved_root);
+                assert_eq!(state.focused_pane_id, saved_focus);
+                state.close_settings();
+                assert_eq!(state.split_root, saved_root);
+                assert_eq!(state.focused_pane_id, saved_focus);
+            }
+            restore(state, &before_snap);
+        }
+
+        const MAX_PANES: usize = 4;
+        const MAX_BFS_DEPTH: usize = 4;
+
+        let mut ws = WorkspaceState::new_with_projects("/tmp/xqc-bfs", Vec::new(), false);
+        let chat = make_session("chat-1", "/tmp/xqc-bfs", SessionMode::Gui, AgentState::Idle);
+        let term = make_session(
+            "term-1",
+            "/tmp/xqc-bfs",
+            SessionMode::Terminal,
+            AgentState::Idle,
+        );
+        let chat_id = chat.id;
+        let term_id = term.id;
+        let all_sids = [chat_id, term_id];
+        ws.upsert_session(chat);
+        ws.upsert_session(term);
+        ws.select_session(chat_id);
+
+        // Sanity-check ratio clamping at extreme bounds.
+        {
+            let snap = capture(&ws);
+            let _ = ws.split_focused_pane(SplitAxis::Horizontal, Some(term_id));
+            let split_id = ws.split_node_ids()[0];
+            assert!(ws.set_split_ratio(split_id, 0.01));
+            assert_eq!(ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0, MIN_SPLIT_RATIO);
+            assert!(ws.set_split_ratio(split_id, 0.99));
+            assert_eq!(ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0, MAX_SPLIT_RATIO);
+            assert!(!ws.set_split_ratio(split_id, f32::NAN));
+            ws.equalize_splits();
+            assert_eq!(ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0, 0.5);
+            restore(&mut ws, &snap);
+        }
+
+        assert_invariants(&mut ws);
+
+        let initial_canon = canonicalize(&ws, &all_sids);
+        let initial_snap = capture(&ws);
+        let mut visited: HashSet<CanonState> = HashSet::new();
+        visited.insert(initial_canon);
+
+        let mut queue: VecDeque<(StateSnap, usize)> = VecDeque::new();
+        queue.push_back((initial_snap, 0));
+
+        let mut transitions_checked: usize = 0;
+        let mut max_panes_reached: usize = 1;
+        let mut saw_non_half_ratio = false;
+
+        while let Some((snap, depth)) = queue.pop_front() {
+            if depth >= MAX_BFS_DEPTH {
+                continue;
+            }
+
+            let pane_count = snap.split_root.leaf_count();
+            let active_sids: Vec<SessionId> = snap.sessions.iter().map(|s| s.id).collect();
+            let mut split_ids = Vec::new();
+            snap.split_root.split_ids(&mut split_ids);
+
+            let mut try_next = |ws: &mut WorkspaceState,
+                                mutate: &mut dyn FnMut(&mut WorkspaceState)| {
+                restore(ws, &snap);
+                mutate(ws);
+                transitions_checked += 1;
+                assert_invariants(ws);
+                max_panes_reached = max_panes_reached.max(ws.pane_count());
+                let mut ratios = Vec::new();
+                ws.split_root.split_ratios(&mut ratios);
+                if ratios.iter().any(|(_, r)| (*r - 0.5).abs() > 1e-3) {
+                    saw_non_half_ratio = true;
+                }
+                let canon = canonicalize(ws, &all_sids);
+                if visited.insert(canon) {
+                    queue.push_back((capture(ws), depth + 1));
+                }
+            };
+
+            // SplitRight & SplitDown (both empty NewAgent and attaching an active session)
+            if pane_count < MAX_PANES {
+                try_next(&mut ws, &mut |s| {
+                    s.split_focused_pane(SplitAxis::Horizontal, None);
+                });
+                try_next(&mut ws, &mut |s| {
+                    s.split_focused_pane(SplitAxis::Vertical, None);
+                });
+                if let Some(&sid) = active_sids.last() {
+                    try_next(&mut ws, &mut |s| {
+                        s.split_focused_pane(SplitAxis::Horizontal, Some(sid));
+                    });
+                }
+                if let Some(&sid) = active_sids.first() {
+                    try_next(&mut ws, &mut |s| {
+                        s.split_focused_pane(SplitAxis::Vertical, Some(sid));
+                    });
+                }
+            }
+
+            // FocusNext & FocusPrev
+            try_next(&mut ws, &mut |s| s.cycle_focus_pane(true));
+            try_next(&mut ws, &mut |s| s.cycle_focus_pane(false));
+
+            // ClosePane
+            try_next(&mut ws, &mut |s| {
+                let target = s.focused_pane_id;
+                s.close_pane(target);
+            });
+
+            // CloseSession for every active session
+            for &sid in &active_sids {
+                try_next(&mut ws, &mut |s| s.close_session(sid));
+            }
+
+            // SetSplitRatio(0.25 / 0.75) on each existing split node
+            for &split_id in &split_ids {
+                try_next(&mut ws, &mut |s| {
+                    s.set_split_ratio(split_id, 0.25);
+                });
+                try_next(&mut ws, &mut |s| {
+                    s.set_split_ratio(split_id, 0.75);
+                });
+            }
+
+            // EqualizeSplits
+            try_next(&mut ws, &mut |s| s.equalize_splits());
+
+            // ToggleSettings
+            try_next(&mut ws, &mut |s| {
+                if s.center_view == CenterView::Settings {
+                    s.close_settings();
+                } else {
+                    s.open_settings(SettingsTab::General);
+                }
+            });
+        }
+
+        assert!(
+            visited.len() >= 250,
+            "expected substantial reachable state space, only got {}",
+            visited.len()
+        );
+        assert_eq!(max_panes_reached, MAX_PANES);
+        assert!(saw_non_half_ratio);
+        eprintln!(
+            "split_tree_bfs_model_check_proves_all_invariants: verified {} unique canonical states across {} transitions (max_panes={}, max_depth={})",
+            visited.len(),
+            transitions_checked,
+            max_panes_reached,
+            MAX_BFS_DEPTH
+        );
     }
 }

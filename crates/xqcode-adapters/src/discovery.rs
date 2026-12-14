@@ -2,19 +2,26 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
-use xqcode_proto::{AgentKind, ProviderStatus};
+use xqcode_proto::{AgentKind, ProviderModelInfo, ProviderStatus};
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+static AGY_MODELS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<ProviderModelInfo>)>>> =
+    OnceLock::new();
 
 static ENRICHED_PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
 /// Resolves an enriched list of executable search directories suitable for GUI/daemon processes
 /// launched outside a login shell (e.g. macOS `.app` bundles where `PATH` is stripped).
-/// Combines the current process `PATH`, the user's login-shell `PATH` (best-effort), and common
-/// developer binary directories (`~/.local/bin`, `/opt/homebrew/bin`, `~/.cargo/bin`, nvm, bun).
+/// Prepends the directory containing the currently running executable (so bundled `xqc` / `xqc-mcp`
+/// are immediately discoverable by spawned agents), then combines the current process `PATH`,
+/// the user's login-shell `PATH` (best-effort), and common developer binary directories
+/// (`~/.local/bin`, `/opt/homebrew/bin`, `~/.cargo/bin`, nvm, bun).
 pub fn enriched_path_dirs() -> &'static [PathBuf] {
     ENRICHED_PATH.get_or_init(compute_enriched_path_dirs)
 }
@@ -58,7 +65,18 @@ fn compute_enriched_path_dirs() -> Vec<PathBuf> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
 
-    // 1. Current process PATH first (preserves explicit user/test overrides, excluding relative paths).
+    // 0. Directory containing the currently running binary (e.g. `xQcode.app/Contents/MacOS` or
+    //    `target/debug`) so every spawned agent can directly invoke bundled `xqc` and `xqc-mcp`.
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
+        && seen.insert(exe_dir.clone())
+    {
+        dirs.push(exe_dir);
+    }
+
+    // 1. Current process PATH next (preserves explicit user/test overrides, excluding relative paths).
     if let Some(raw) = std::env::var_os("PATH") {
         push_absolute_path_entries(&raw, &mut seen, &mut dirs);
     }
@@ -258,6 +276,7 @@ pub fn discover_providers_in_dirs(dirs: &[PathBuf]) -> Vec<ProviderStatus> {
                 installed: found.is_some(),
                 binary_path: found.map(|p| p.display().to_string()),
                 version: None,
+                models: Vec::new(),
             }
         })
         .collect()
@@ -293,14 +312,125 @@ fn first_non_empty_line(text: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Parses the tab-separated output of `agy models` into deduplicated base models.
+/// Effort-suffixed variants (`-low`, `-medium`, `-high`, `-xhigh`) are collapsed into
+/// one base model with `supports_effort = true`.
+pub fn parse_agy_models_output(raw: &str) -> Vec<ProviderModelInfo> {
+    let mut out: Vec<ProviderModelInfo> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some((raw_id, raw_label)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let raw_id = raw_id.trim();
+        let raw_label = raw_label.trim();
+        if raw_id.is_empty() || raw_label.is_empty() || raw_id.contains(' ') {
+            continue;
+        }
+
+        let mut base_id = raw_id.to_string();
+        let mut base_label = raw_label.to_string();
+        let mut supports_effort = false;
+
+        for (id_suffix, label_suffix) in [
+            ("-xhigh", " (XHigh)"),
+            ("-high", " (High)"),
+            ("-medium", " (Medium)"),
+            ("-low", " (Low)"),
+        ] {
+            if let Some(stripped_id) = raw_id.strip_suffix(id_suffix) {
+                base_id = stripped_id.to_string();
+                base_label = raw_label
+                    .strip_suffix(label_suffix)
+                    .unwrap_or(raw_label)
+                    .trim()
+                    .to_string();
+                supports_effort = true;
+                break;
+            }
+        }
+
+        if seen.insert(base_id.clone()) {
+            out.push(ProviderModelInfo {
+                id: base_id,
+                label: base_label,
+                supports_effort,
+            });
+        } else if supports_effort
+            && let Some(existing) = out.iter_mut().find(|m| m.id == base_id)
+        {
+            existing.supports_effort = true;
+        }
+    }
+
+    out
+}
+
+/// Probes `agy models` live (4s timeout) with an in-memory 5-minute TTL cache.
+pub async fn probe_agy_models_cached(binary_path: &str) -> Vec<ProviderModelInfo> {
+    let cache = AGY_MODELS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < MODELS_CACHE_TTL
+    {
+        return cached.clone();
+    }
+
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("models")
+        .env("PATH", resolve_enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let parsed = match tokio::time::timeout(MODELS_PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout_str = String::from_utf8_lossy(&output.stdout);
+            parse_agy_models_output(&stdout_str)
+        }
+        _ => Vec::new(),
+    };
+
+    if !parsed.is_empty()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((Instant::now(), parsed.clone()));
+    }
+    parsed
+}
+
+/// Discovers installed coding providers and enriches `agy` with live models from `agy models`.
+pub async fn discover_providers_live() -> Vec<ProviderStatus> {
+    let mut statuses = tokio::task::spawn_blocking(discover_providers_fast)
+        .await
+        .unwrap_or_default();
+    for status in &mut statuses {
+        if status.installed
+            && status.agent == AgentKind::Agy
+            && let Some(path) = status.binary_path.as_deref()
+        {
+            status.models = probe_agy_models_cached(path).await;
+        }
+    }
+    statuses
+}
+
 /// Discovers installed coding providers and concurrently reads `--version` (2s timeout per binary).
 pub async fn discover_providers_with_versions() -> Vec<ProviderStatus> {
-    let statuses = discover_providers_fast();
+    let statuses = tokio::task::spawn_blocking(discover_providers_fast)
+        .await
+        .unwrap_or_default();
     let futures = statuses.into_iter().map(|mut status| async move {
         if status.installed
             && let Some(path) = status.binary_path.as_deref()
         {
             status.version = probe_binary_version(path).await;
+            if status.agent == AgentKind::Agy {
+                status.models = probe_agy_models_cached(path).await;
+            }
         }
         status
     });
@@ -427,6 +557,29 @@ mod tests {
     }
 
     #[test]
+    fn enriched_path_dirs_prepends_current_exe_parent_dir() {
+        let exe_dir = std::env::current_exe()
+            .expect("current_exe should resolve")
+            .parent()
+            .expect("current_exe should have parent directory")
+            .to_path_buf();
+        let dirs = enriched_path_dirs();
+        assert!(
+            dirs.contains(&exe_dir),
+            "enriched_path_dirs() must include current_exe parent dir {}",
+            exe_dir.display()
+        );
+        assert_eq!(
+            dirs.first(),
+            Some(&exe_dir),
+            "current_exe parent dir must be prepended first in enriched_path_dirs()"
+        );
+        let joined = resolve_enriched_path();
+        let parsed: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parsed.first(), Some(&exe_dir));
+    }
+
+    #[test]
     fn sentinel_path_extraction_ignores_shell_banner_noise() {
         let noisy = "Welcome to zsh!\nMOTD: update available\n__XQC_PATH_START__/opt/homebrew/bin:/usr/bin__XQC_PATH_END__\nbye\n";
         assert_eq!(
@@ -445,5 +598,28 @@ mod tests {
         assert!(!is_allowed_login_shell("zsh"));
         assert!(!is_allowed_login_shell("./evil-shell"));
         assert!(!is_allowed_login_shell("/tmp/evil-shell"));
+    }
+
+    #[test]
+    fn parses_live_agy_models_tsv_and_collapses_effort_suffixes() {
+        let sample = "\
+Fetching available models...
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+";
+        let parsed = parse_agy_models_output(sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "gemini-4-neon");
+        assert_eq!(parsed[0].label, "Gemini 4 Neon");
+        assert!(parsed[0].supports_effort);
+        assert_eq!(parsed[1].id, "gemini-pro-orchestrator-neon");
+        assert_eq!(parsed[1].label, "Orchestrator (Neon)");
+        assert!(!parsed[1].supports_effort);
+        assert_eq!(parsed[2].id, "claude-opus-5-5");
+        assert_eq!(parsed[2].label, "Claude Opus 5.5");
+        assert!(parsed[2].supports_effort);
     }
 }

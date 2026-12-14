@@ -8,6 +8,10 @@ license.workspace = true
 name = "xqc"
 path = "src/main.rs"
 
+[[bin]]
+name = "xqc-mcp"
+path = "src/bin/xqc-mcp.rs"
+
 [dependencies]
 xqcode-proto.workspace = true
 anyhow.workspace = true

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages xQcode.app for macOS (Apple Silicon / Intel) embedding xqcode-desktop, xqcd, and xqc.
+# Packages xQcode.app for macOS (Apple Silicon / Intel) embedding xqcode-desktop, xqcd, xqc, and xqc-mcp.
 # Run on macOS with Xcode Command Line Tools + Rust installed:
 #   ./scripts/bundle-macos.sh
 
@@ -24,7 +24,7 @@ if ! xcrun metal --version >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Building release binaries (xqcode-desktop, xqcd, xqc)..."
+echo "==> Building release binaries (xqcode-desktop, xqcd, xqc, xqc-mcp)..."
 cargo build --release --locked --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p xqcode-desktop -p xqcd -p xqcode-cli
 
@@ -35,6 +35,7 @@ mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "${ROOT_DIR}/target/release/xqcode-desktop" "${APP_DIR}/Contents/MacOS/xQcode"
 cp "${ROOT_DIR}/target/release/xqcd" "${APP_DIR}/Contents/MacOS/xqcd"
 cp "${ROOT_DIR}/target/release/xqc" "${APP_DIR}/Contents/MacOS/xqc"
+cp "${ROOT_DIR}/target/release/xqc-mcp" "${APP_DIR}/Contents/MacOS/xqc-mcp"
 chmod +x "${APP_DIR}/Contents/MacOS/"*
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF

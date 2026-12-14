@@ -1,20 +1,25 @@
 use crate::daemon_bridge::{BridgeNotification, DaemonBridge};
 use crate::state::{
-    CenterView, ContextMenuTarget, EffortLevel, RightTab, SettingsTab, WorkspaceState,
+    CenterView, ContextMenuTarget, EffortLevel, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneId, RightTab,
+    SettingsTab, SplitAxis, SplitResizeDrag, WorkspaceState,
 };
-use crate::terminal::TerminalPaneState;
-use crate::theme::CursorStyle;
+use crate::terminal::{TermCellPos, TerminalPaneState};
+use crate::theme::{self, CursorStyle, ModelGroupBy};
 use crate::views;
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    MouseDownEvent, PathPromptOptions, Render, ScrollEvent, ScrollHandle, Subscription, Task,
-    Window,
+    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
+    Render, ScrollEvent, ScrollHandle, Subscription, Task, Window, px,
 };
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 use uuid::Uuid;
 use xqcode_proto::{
-    AgentKind, AgentState, DaemonEvent, SessionId, SessionMode, SessionRole, SwarmId, SwarmPattern,
+    AgentKind, AgentState, DaemonEvent, KnowledgeMode, SessionId, SessionMode, SessionRole,
+    SwarmId, SwarmPattern,
 };
 
 pub struct XqcodeApp {
@@ -22,10 +27,20 @@ pub struct XqcodeApp {
     pub bridge: DaemonBridge,
     pub focus_handle: FocusHandle,
     pub chat_scroll: ScrollHandle,
+    pub pane_chat_scrolls: HashMap<PaneId, ScrollHandle>,
     pub diff_scroll: ScrollHandle,
     pub sidebar_scroll: ScrollHandle,
     pub last_terminal_size: (u16, u16),
+    pub last_pane_terminal_sizes: HashMap<PaneId, (u16, u16)>,
     pub last_viewport_size: (f32, f32),
+    pub installed_fonts: Vec<String>,
+    pub installed_terminal_fonts: Vec<String>,
+    pub measured_term_char_w: f32,
+    pub terminal_grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub pane_terminal_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub pane_split_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub resizing_split: Option<SplitResizeDrag>,
+    pub anim_frame: u64,
     pending_initial_prompt: Option<String>,
     poll_task: Option<Task<()>>,
     _quit_sub: Subscription,
@@ -72,13 +87,21 @@ impl XqcodeApp {
 
     fn new_with_state(
         bridge: DaemonBridge,
-        state: WorkspaceState,
+        mut state: WorkspaceState,
         start_polling: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        let installed_fonts = cx.text_system().all_font_names();
+        let installed_terminal_fonts = theme::discover_terminal_fonts(&installed_fonts);
+        state.terminal_prefs.font_family = theme::resolve_installed_font(
+            &state.terminal_prefs.font_family,
+            &installed_fonts,
+            &installed_terminal_fonts,
+        );
 
         let quit_sub = cx.on_app_quit(|this, _cx| {
             this.poll_task = None;
@@ -105,11 +128,24 @@ impl XqcodeApp {
                                 }
                             )
                         });
+                        let has_animated_session = app.state.sessions.iter().any(|s| {
+                            matches!(
+                                s.state,
+                                AgentState::Working { .. } | AgentState::Blocked { .. }
+                            )
+                        });
                         // Periodic gentle git status refresh every ~5 seconds while connected.
                         if app.state.daemon_connected && tick.is_multiple_of(100) {
                             app.refresh_git_status_quiet();
                         }
-                        if had_notes || (has_quota_countdown && tick.is_multiple_of(20)) {
+                        let anim_tick = has_animated_session && tick.is_multiple_of(3);
+                        if anim_tick {
+                            app.anim_frame = app.anim_frame.wrapping_add(1);
+                        }
+                        if had_notes
+                            || anim_tick
+                            || (has_quota_countdown && tick.is_multiple_of(20))
+                        {
                             cx.notify();
                         }
                     });
@@ -122,48 +158,132 @@ impl XqcodeApp {
             None
         };
 
+        let initial_pane_id = state.focused_pane_id;
+        let mut pane_chat_scrolls = HashMap::new();
+        pane_chat_scrolls.insert(initial_pane_id, ScrollHandle::new());
+
         Self {
             state,
             bridge,
             focus_handle,
             chat_scroll: ScrollHandle::new(),
+            pane_chat_scrolls,
             diff_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             last_terminal_size: (100, 30),
+            last_pane_terminal_sizes: HashMap::new(),
             last_viewport_size: (1380.0, 880.0),
+            installed_fonts,
+            installed_terminal_fonts,
+            measured_term_char_w: 8.0,
+            terminal_grid_bounds: Rc::new(Cell::new(None)),
+            pane_terminal_bounds: Rc::new(RefCell::new(HashMap::new())),
+            pane_split_bounds: Rc::new(RefCell::new(HashMap::new())),
+            resizing_split: None,
+            anim_frame: 0,
             pending_initial_prompt: None,
             poll_task,
             _quit_sub: quit_sub,
         }
     }
 
-    fn sync_terminal_viewport_size(&mut self, window: &Window) {
-        let vp = window.viewport_size();
-        let total_w: f32 = vp.width.into();
-        let total_h: f32 = vp.height.into();
-        if total_w > 0.0 && total_h > 0.0 {
-            self.last_viewport_size = (total_w, total_h);
+    pub fn resolved_terminal_font(&self) -> gpui::Font {
+        theme::terminal_font_with_installed(&self.state.terminal_prefs, &self.installed_fonts)
+    }
+
+    pub fn preview_font(&self, family: &str) -> gpui::Font {
+        theme::preview_font_with_installed(family, &self.installed_fonts)
+    }
+
+    pub fn chat_scroll_for_pane(&self, pane_id: PaneId) -> &ScrollHandle {
+        self.pane_chat_scrolls
+            .get(&pane_id)
+            .unwrap_or(&self.chat_scroll)
+    }
+
+    fn scroll_focused_chat_to_bottom(&self) {
+        if let Some(handle) = self.pane_chat_scrolls.get(&self.state.focused_pane_id) {
+            handle.scroll_to_bottom();
         }
-        let sidebar_w = if self.state.sidebar_open { 260.0 } else { 0.0 };
-        let drawer_w = if self.state.right_panel_open { 368.0 } else { 0.0 };
-        let usable_w = (total_w - sidebar_w - drawer_w - 44.0).max(320.0);
-        let usable_h = (total_h - 44.0 - 36.0 - 32.0).max(200.0);
+        self.chat_scroll.scroll_to_bottom();
+    }
 
-        let char_w = (self.state.terminal_prefs.font_size_px * 0.62).max(6.0);
-        let row_h = (self.state.terminal_prefs.font_size_px * self.state.terminal_prefs.line_height)
-            .max(12.0);
-        let cols = ((usable_w / char_w).floor() as u16).clamp(40, 240);
-        let rows = ((usable_h / row_h).floor() as u16).clamp(12, 80);
+    fn compute_pane_terminal_size(
+        &self,
+        pane_id: PaneId,
+        center_w: f32,
+        center_h: f32,
+        char_w: f32,
+        row_h: f32,
+    ) -> (u16, u16) {
+        let (wf, hf) = self.state.pane_width_height_fraction(pane_id);
+        let extra_pane_header_h = if self.state.pane_count() > 1 {
+            30.0
+        } else {
+            0.0
+        };
+        let pane_w = (center_w * wf - 36.0).max(160.0);
+        let pane_h = (center_h * hf - 32.0 - extra_pane_header_h - 24.0).max(110.0);
+        let cols = ((pane_w / char_w).floor() as u16).clamp(24, 240);
+        let rows = ((pane_h / row_h).floor() as u16).clamp(8, 80);
+        (cols, rows)
+    }
 
-        if (cols, rows) == self.last_terminal_size {
-            return;
+    fn sync_pane_resources(&mut self) {
+        let leaves = self.state.leaf_pane_ids();
+        for &pane_id in &leaves {
+            self.pane_chat_scrolls.entry(pane_id).or_default();
         }
-        self.last_terminal_size = (cols, rows);
-
-        if let Some(session) = self.state.selected_session()
-            && session.mode == SessionMode::Terminal
+        self.pane_chat_scrolls.retain(|id, _| leaves.contains(id));
+        self.last_pane_terminal_sizes
+            .retain(|id, _| leaves.contains(id));
+        self.pane_terminal_bounds
+            .borrow_mut()
+            .retain(|id, _| leaves.contains(id));
+        let split_ids = self.state.split_node_ids();
+        self.pane_split_bounds
+            .borrow_mut()
+            .retain(|id, _| split_ids.contains(id));
+        if let Some(drag) = self.resizing_split
+            && !split_ids.contains(&drag.split_id)
         {
-            let sid = session.id;
+            self.resizing_split = None;
+        }
+    }
+
+    pub fn resize_visible_terminals(&mut self) {
+        let (total_w, total_h) = self.last_viewport_size;
+        let sidebar_w = if self.state.sidebar_open { 262.0 } else { 0.0 };
+        let drawer_w = if self.state.right_panel_open { 368.0 } else { 0.0 };
+        let center_w = (total_w - sidebar_w - drawer_w - 16.0).max(320.0);
+        let center_h = (total_h - 46.0 - 14.0).max(200.0);
+
+        let font_size = self.state.terminal_prefs.font_size_px;
+        let char_w = self.measured_term_char_w.max(6.0);
+        let row_h = (font_size * self.state.terminal_prefs.line_height).max(12.0);
+        let focused_pane_id = self.state.focused_pane_id;
+        let focused_size =
+            self.compute_pane_terminal_size(focused_pane_id, center_w, center_h, char_w, row_h);
+        self.last_terminal_size = focused_size;
+
+        // Resize every visible terminal pane according to its exact split-tree fraction,
+        // processing the focused pane last so it takes priority if a session appears twice.
+        let mut visible_terms = self.state.visible_terminal_panes();
+        visible_terms.sort_by_key(|(pid, _)| *pid == focused_pane_id);
+
+        for (pane_id, sid) in visible_terms {
+            let (cols, rows) =
+                self.compute_pane_terminal_size(pane_id, center_w, center_h, char_w, row_h);
+            let cached_same = self.last_pane_terminal_sizes.get(&pane_id) == Some(&(cols, rows));
+            let grid_same = self
+                .state
+                .terminals
+                .get(&sid)
+                .is_some_and(|t| t.cols() == cols && t.rows() == rows);
+            if cached_same && grid_same {
+                continue;
+            }
+            self.last_pane_terminal_sizes.insert(pane_id, (cols, rows));
             if let Some(term) = self.state.terminals.get_mut(&sid) {
                 term.resize(cols, rows);
             }
@@ -171,6 +291,30 @@ impl XqcodeApp {
                 self.bridge.resize_pty(sid, cols, rows);
             }
         }
+    }
+
+    fn sync_terminal_viewport_size(&mut self, window: &Window) {
+        self.sync_pane_resources();
+        let vp = window.viewport_size();
+        let total_w: f32 = vp.width.into();
+        let total_h: f32 = vp.height.into();
+        if total_w > 0.0 && total_h > 0.0 {
+            self.last_viewport_size = (total_w, total_h);
+        }
+
+        let font = self.resolved_terminal_font();
+        let font_size = self.state.terminal_prefs.font_size_px;
+        let ts = window.text_system();
+        let font_id = ts.resolve_font(&font);
+        let measured = ts
+            .advance(font_id, px(font_size), 'm')
+            .ok()
+            .map(|sz| f32::from(sz.width))
+            .filter(|w| w.is_finite() && *w > 3.0)
+            .unwrap_or(font_size * 0.60);
+        self.measured_term_char_w = measured;
+
+        self.resize_visible_terminals();
     }
 
     pub fn drain_bridge_notifications(&mut self) -> bool {
@@ -275,19 +419,20 @@ impl XqcodeApp {
         }
 
         if should_scroll_chat {
-            self.chat_scroll.scroll_to_bottom();
+            self.scroll_focused_chat_to_bottom();
         }
 
         true
     }
 
-    pub fn select_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        self.state.select_session(id);
+    fn sync_focused_session_with_daemon(&mut self) {
         if self.state.center_view == CenterView::Session
             && let Some(session) = self.state.selected_session().cloned()
         {
-            // Sync active project folder with the session's workspace.
-            if !session.workspace_path.is_empty()
+            let id = session.id;
+            // Sync active project folder with the session's workspace (except app-wide Shepherd assistant).
+            if session.role != SessionRole::Assistant
+                && !session.workspace_path.is_empty()
                 && session.workspace_path != "/"
                 && session.workspace_path != self.state.workspace_path
             {
@@ -314,8 +459,169 @@ impl XqcodeApp {
                 self.refresh_git_status_quiet();
             }
         }
-        self.chat_scroll.scroll_to_bottom();
+    }
+
+    pub fn select_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.state.select_session(id);
+        self.sync_focused_session_with_daemon();
+        self.scroll_focused_chat_to_bottom();
         cx.notify();
+    }
+
+    pub fn split_focused_pane(
+        &mut self,
+        axis: SplitAxis,
+        session_id: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let new_id = self.state.split_focused_pane(axis, session_id);
+        self.pane_chat_scrolls.entry(new_id).or_default();
+        self.last_pane_terminal_sizes.clear();
+        self.sync_focused_session_with_daemon();
+        cx.notify();
+        new_id
+    }
+
+    pub fn split_pane(
+        &mut self,
+        target: PaneId,
+        axis: SplitAxis,
+        session_id: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let new_id = self.state.split_pane(target, axis, session_id);
+        self.pane_chat_scrolls.entry(new_id).or_default();
+        self.last_pane_terminal_sizes.clear();
+        self.sync_focused_session_with_daemon();
+        cx.notify();
+        new_id
+    }
+
+    pub fn open_session_in_split(
+        &mut self,
+        session_id: SessionId,
+        axis: SplitAxis,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        self.split_focused_pane(axis, Some(session_id), cx)
+    }
+
+    pub fn close_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
+        let closed = self.state.close_pane(pane_id);
+        if closed {
+            self.sync_pane_resources();
+            self.last_pane_terminal_sizes.clear();
+            self.sync_focused_session_with_daemon();
+            cx.notify();
+        }
+        closed
+    }
+
+    pub fn close_focused_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        self.close_pane(self.state.focused_pane_id, cx)
+    }
+
+    pub fn focus_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if self.state.focused_pane_id == pane_id && self.state.center_view != CenterView::Settings {
+            return;
+        }
+        self.state.focus_pane(pane_id);
+        self.sync_focused_session_with_daemon();
+        cx.notify();
+    }
+
+    pub fn cycle_focus_pane(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.state.cycle_focus_pane(forward);
+        self.sync_focused_session_with_daemon();
+        cx.notify();
+    }
+
+    pub fn set_split_ratio(
+        &mut self,
+        split_id: PaneId,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.set_split_ratio(split_id, ratio) {
+            self.last_pane_terminal_sizes.clear();
+            self.resize_visible_terminals();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn equalize_splits(&mut self, cx: &mut Context<Self>) {
+        self.state.equalize_splits();
+        self.resizing_split = None;
+        self.last_pane_terminal_sizes.clear();
+        self.resize_visible_terminals();
+        cx.notify();
+    }
+
+    pub fn on_split_divider_mouse_down(
+        &mut self,
+        split_id: PaneId,
+        axis: SplitAxis,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count >= 2 {
+            self.resizing_split = None;
+            self.set_split_ratio(split_id, 0.5, cx);
+            return;
+        }
+        let bounds = self.pane_split_bounds.borrow().get(&split_id).copied();
+        if let Some(bounds) = bounds {
+            let (container_origin, container_extent) = match axis {
+                SplitAxis::Horizontal => (f32::from(bounds.origin.x), f32::from(bounds.size.width)),
+                SplitAxis::Vertical => (f32::from(bounds.origin.y), f32::from(bounds.size.height)),
+            };
+            if container_extent > 1.0 {
+                self.resizing_split = Some(SplitResizeDrag {
+                    split_id,
+                    axis,
+                    container_origin,
+                    container_extent,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn on_workspace_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.resizing_split else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_split_resize(cx);
+            return;
+        }
+        if drag.container_extent <= 1.0 {
+            return;
+        }
+        let mouse_pos = match drag.axis {
+            SplitAxis::Horizontal => f32::from(event.position.x),
+            SplitAxis::Vertical => f32::from(event.position.y),
+        };
+        let ratio = ((mouse_pos - drag.container_origin) / drag.container_extent)
+            .clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        if self.state.set_split_ratio(drag.split_id, ratio) {
+            cx.notify();
+        }
+    }
+
+    pub fn finish_split_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing_split.take().is_some() {
+            self.last_pane_terminal_sizes.clear();
+            self.resize_visible_terminals();
+            cx.notify();
+        }
+    }
+
+    pub fn on_workspace_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.finish_split_resize(cx);
     }
 
     pub fn start_new_thread_view(&mut self, cx: &mut Context<Self>) {
@@ -407,6 +713,30 @@ impl XqcodeApp {
 
     pub fn select_model(&mut self, provider: AgentKind, model_id: String, cx: &mut Context<Self>) {
         self.state.select_model(provider, model_id);
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn toggle_model_hidden(
+        &mut self,
+        provider: AgentKind,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_model_hidden(provider, &model_id);
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn unhide_all_models(&mut self, cx: &mut Context<Self>) {
+        self.state.unhide_all_models();
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn set_model_group_by(&mut self, group_by: ModelGroupBy, cx: &mut Context<Self>) {
+        self.state.set_model_group_by(group_by);
+        self.persist_terminal_prefs();
         cx.notify();
     }
 
@@ -431,6 +761,104 @@ impl XqcodeApp {
         cx.notify();
     }
 
+    pub fn open_assistant(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if let Some(id) = self.state.assistant_session().map(|s| s.id) {
+            self.select_session(id, cx);
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        let agent = self.preferred_gui_agent();
+        let model = self.state.resolve_model_arg();
+        self.bridge
+            .get_or_create_assistant(Some(ws), Some(agent), model);
+        if !self.state.daemon_connected {
+            self.state.status_banner =
+                Some("Starting xqcd daemon — opening Shepherd assistant…".to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_one_for_all_master(&mut self, cx: &mut Context<Self>) {
+        self.state.one_for_all.enabled = !self.state.one_for_all.enabled;
+        self.bridge
+            .set_one_for_all_config(self.state.one_for_all.clone());
+        cx.notify();
+    }
+
+    pub fn toggle_one_for_all_mcp(&mut self, cx: &mut Context<Self>) {
+        self.state.one_for_all.share_mcp = !self.state.one_for_all.share_mcp;
+        self.bridge
+            .set_one_for_all_config(self.state.one_for_all.clone());
+        cx.notify();
+    }
+
+    pub fn toggle_one_for_all_skills(&mut self, cx: &mut Context<Self>) {
+        self.state.one_for_all.share_skills = !self.state.one_for_all.share_skills;
+        self.bridge
+            .set_one_for_all_config(self.state.one_for_all.clone());
+        cx.notify();
+    }
+
+    pub fn toggle_one_for_all_memory(&mut self, cx: &mut Context<Self>) {
+        self.state.one_for_all.share_memory = !self.state.one_for_all.share_memory;
+        self.bridge
+            .set_one_for_all_config(self.state.one_for_all.clone());
+        cx.notify();
+    }
+
+    pub fn set_agent_knowledge_mode(
+        &mut self,
+        agent: AgentKind,
+        mode: KnowledgeMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .one_for_all
+            .agent_modes
+            .insert(agent.as_str().to_string(), mode);
+        self.bridge
+            .set_one_for_all_config(self.state.one_for_all.clone());
+        cx.notify();
+    }
+
+    pub fn toggle_session_knowledge_mode(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let Some(current) = self.state.session_by_id(sid).map(|s| s.knowledge_mode) else {
+            return;
+        };
+        let next = match current {
+            KnowledgeMode::OneForAll => KnowledgeMode::Own,
+            KnowledgeMode::Own => KnowledgeMode::OneForAll,
+        };
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+            sess.knowledge_mode = next;
+        }
+        self.bridge.set_session_knowledge_mode(sid, next);
+        cx.notify();
+    }
+
+    pub fn delete_shared_memory(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.state.shared_memories.retain(|m| m.id != id);
+        self.bridge.delete_memory(id);
+        cx.notify();
+    }
+
+    pub fn copy_mcp_config_snippet(&mut self, cx: &mut Context<Self>) {
+        let snippet = serde_json::json!({
+            "mcpServers": {
+                "xqc-mcp": {
+                    "command": "xqc",
+                    "args": ["mcp"]
+                }
+            }
+        });
+        let formatted = serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| {
+            r#"{"mcpServers":{"xqc-mcp":{"command":"xqc","args":["mcp"]}}}"#.to_string()
+        });
+        self.copy_text(formatted, "xqc-mcp config", cx);
+    }
+
     pub fn open_context_menu(
         &mut self,
         event: &MouseDownEvent,
@@ -451,6 +879,7 @@ impl XqcodeApp {
     pub fn remove_project_from_sidebar(&mut self, path: String, cx: &mut Context<Self>) {
         self.state.close_popovers();
         self.state.remove_project(&path);
+        self.bridge.remove_project(path);
         cx.notify();
     }
 
@@ -469,6 +898,7 @@ impl XqcodeApp {
 
     pub fn select_project(&mut self, path: String, cx: &mut Context<Self>) {
         self.state.add_or_select_project(path.clone());
+        self.bridge.add_project(path.clone(), None);
         self.state.clear_diff_selection();
         // If the currently selected session belongs to another project, switch to top thread in this project (or empty composer).
         let current_matches = self
@@ -476,17 +906,20 @@ impl XqcodeApp {
             .selected_session()
             .is_some_and(|s| s.workspace_path == path);
         if !current_matches {
-            self.state.selected_session_id = self
+            if let Some(sid) = self
                 .state
                 .sessions_for_project(&path)
                 .first()
-                .map(|s| s.id);
+                .map(|s| s.id)
+            {
+                self.state.select_session(sid);
+            } else {
+                self.state
+                    .open_new_agent(Some(path.clone()), self.state.new_session_mode);
+            }
+        } else if self.state.center_view == CenterView::Settings {
+            self.state.close_settings();
         }
-        self.state.center_view = if self.state.selected_session_id.is_some() {
-            CenterView::Session
-        } else {
-            CenterView::NewAgent
-        };
         self.state.new_agent_project = Some(path.clone());
         if self.state.daemon_connected {
             self.bridge
@@ -657,7 +1090,7 @@ impl XqcodeApp {
             }
         }
 
-        self.chat_scroll.scroll_to_bottom();
+        self.scroll_focused_chat_to_bottom();
         cx.notify();
     }
 
@@ -963,10 +1396,121 @@ impl XqcodeApp {
         }
     }
 
-    pub fn on_terminal_scroll(
+    fn terminal_point_to_cell_for_pane(
+        &self,
+        pane_id: PaneId,
+        position: Point<Pixels>,
+        cols: u16,
+        rows: u16,
+    ) -> TermCellPos {
+        const GRID_PAD_X: f32 = 16.0;
+        const GRID_PAD_Y: f32 = 10.0;
+        let bounds = self
+            .pane_terminal_bounds
+            .borrow()
+            .get(&pane_id)
+            .copied()
+            .or_else(|| self.terminal_grid_bounds.get());
+        let (origin_x, origin_y) = bounds
+            .map(|b| (f32::from(b.origin.x), f32::from(b.origin.y)))
+            .unwrap_or_else(|| {
+                let x = if self.state.sidebar_open { 262.0 } else { 8.0 };
+                (x, 84.0)
+            });
+        let rel_x = (f32::from(position.x) - origin_x - GRID_PAD_X).max(0.0);
+        let rel_y = (f32::from(position.y) - origin_y - GRID_PAD_Y).max(0.0);
+        let char_w = self.measured_term_char_w.max(6.0);
+        let row_h = (self.state.terminal_prefs.font_size_px * self.state.terminal_prefs.line_height)
+            .max(12.0);
+        let col = ((rel_x / char_w).floor() as usize).min(usize::from(cols.saturating_sub(1)));
+        let row = ((rel_y / row_h).floor() as usize).min(usize::from(rows.saturating_sub(1)));
+        TermCellPos { row, col }
+    }
+
+    pub fn copy_terminal_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.state.selected_session() else {
+            return false;
+        };
+        if session.mode != SessionMode::Terminal {
+            return false;
+        }
+        let sid = session.id;
+        if let Some(selected) = self
+            .state
+            .terminals
+            .get(&sid)
+            .and_then(|t| t.selected_text())
+        {
+            self.copy_text(selected, "selected terminal text", cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn copy_terminal_all_output(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.state.selected_session() else {
+            return;
+        };
+        if session.mode != SessionMode::Terminal {
+            return;
+        }
+        let sid = session.id;
+        if let Some(term) = self.state.terminals.get(&sid) {
+            let text = term.visible_lines().join("\n");
+            self.copy_text(text.trim_end().to_string(), "terminal output", cx);
+        }
+    }
+
+    pub fn select_all_terminal(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let Some(session) = self.state.selected_session() else {
+            return;
+        };
+        if session.mode != SessionMode::Terminal {
+            return;
+        }
+        let sid = session.id;
+        if let Some(term) = self.state.terminals.get_mut(&sid) {
+            term.select_all();
+            if self.state.terminal_prefs.copy_on_select
+                && let Some(selected) = term.selected_text()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.state.status_banner = Some("Copied all terminal text to clipboard.".into());
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let Some(session) = self.state.selected_session() else {
+            return;
+        };
+        let sid = session.id;
+        if let Some(term) = self.state.terminals.get_mut(&sid) {
+            term.clear_selection();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_terminal_mouse_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        self.state.terminal_prefs.mouse_mode = !self.state.terminal_prefs.mouse_mode;
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn toggle_terminal_copy_on_select(&mut self, cx: &mut Context<Self>) {
+        self.state.terminal_prefs.copy_on_select = !self.state.terminal_prefs.copy_on_select;
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn on_terminal_mouse_down(
         &mut self,
-        event: &ScrollEvent,
-        _window: &mut Window,
+        event: &MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.state.selected_session() else {
@@ -976,6 +1520,263 @@ impl XqcodeApp {
             return;
         }
         let sid = session.id;
+        let pane_id = self.state.focused_pane_id;
+        self.on_pane_terminal_mouse_down(pane_id, sid, event, window, cx);
+    }
+
+    pub fn on_pane_terminal_mouse_down(
+        &mut self,
+        pane_id: PaneId,
+        sid: SessionId,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if self.state.focused_pane_id != pane_id {
+            self.focus_pane(pane_id, cx);
+        }
+        let mouse_mode = self.state.terminal_prefs.mouse_mode;
+        let copy_on_select = self.state.terminal_prefs.copy_on_select;
+        let (cols, rows, reporting) = self
+            .state
+            .terminals
+            .get(&sid)
+            .map(|t| (t.cols(), t.rows(), t.is_mouse_reporting_active()))
+            .unwrap_or((self.last_terminal_size.0, self.last_terminal_size.1, false));
+        let cell = self.terminal_point_to_cell_for_pane(pane_id, event.position, cols, rows);
+
+        match event.button {
+            MouseButton::Right => {
+                if mouse_mode && reporting && !event.modifiers.shift {
+                    self.state.close_popovers();
+                    if let Some(bytes) = self
+                        .state
+                        .terminals
+                        .get(&sid)
+                        .map(|t| t.encode_mouse_event(2, cell.col, cell.row, true, false))
+                    {
+                        self.bridge.send_pty_input(sid, &bytes);
+                    }
+                } else {
+                    self.open_context_menu(event, ContextMenuTarget::Terminal(sid), cx);
+                }
+            }
+            MouseButton::Left => {
+                self.state.close_popovers();
+                if mouse_mode && reporting && !event.modifiers.shift {
+                    if let Some(term) = self.state.terminals.get_mut(&sid) {
+                        term.clear_selection();
+                        let bytes = term.encode_mouse_event(0, cell.col, cell.row, true, false);
+                        self.bridge.send_pty_input(sid, &bytes);
+                    }
+                } else if let Some(term) = self.state.terminals.get_mut(&sid) {
+                    if event.click_count >= 3 {
+                        term.select_line(cell.row);
+                    } else if event.click_count == 2 {
+                        term.select_word_at(cell);
+                    } else {
+                        term.start_selection(cell);
+                    }
+                    if copy_on_select
+                        && event.click_count >= 2
+                        && let Some(selected) = term.selected_text()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        self.state.status_banner =
+                            Some("Copied selected terminal text to clipboard.".into());
+                    }
+                }
+                cx.notify();
+            }
+            MouseButton::Middle => {
+                self.state.close_popovers();
+                if mouse_mode && reporting && !event.modifiers.shift {
+                    if let Some(bytes) = self
+                        .state
+                        .terminals
+                        .get(&sid)
+                        .map(|t| t.encode_mouse_event(1, cell.col, cell.row, true, false))
+                    {
+                        self.bridge.send_pty_input(sid, &bytes);
+                    }
+                } else {
+                    self.paste_into_terminal(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_terminal_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.state.selected_session() else {
+            return;
+        };
+        if session.mode != SessionMode::Terminal {
+            return;
+        }
+        let sid = session.id;
+        let pane_id = self.state.focused_pane_id;
+        self.on_pane_terminal_mouse_move(pane_id, sid, event, window, cx);
+    }
+
+    pub fn on_pane_terminal_mouse_move(
+        &mut self,
+        pane_id: PaneId,
+        sid: SessionId,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resizing_split.is_some() {
+            return;
+        }
+        let mouse_mode = self.state.terminal_prefs.mouse_mode;
+        let (cols, rows, dragging_sel, reporting, wants_motion) = self
+            .state
+            .terminals
+            .get(&sid)
+            .map(|t| {
+                (
+                    t.cols(),
+                    t.rows(),
+                    t.selection().is_some_and(|s| s.dragging),
+                    t.is_mouse_reporting_active(),
+                    t.wants_mouse_motion(),
+                )
+            })
+            .unwrap_or((self.last_terminal_size.0, self.last_terminal_size.1, false, false, false));
+
+        if dragging_sel && event.pressed_button == Some(MouseButton::Left) {
+            let cell = self.terminal_point_to_cell_for_pane(pane_id, event.position, cols, rows);
+            if let Some(term) = self.state.terminals.get_mut(&sid) {
+                term.update_selection(cell);
+                cx.notify();
+            }
+        } else if mouse_mode && reporting && wants_motion && !event.modifiers.shift {
+            let cell = self.terminal_point_to_cell_for_pane(pane_id, event.position, cols, rows);
+            let button = match event.pressed_button {
+                Some(MouseButton::Left) => 0,
+                Some(MouseButton::Middle) => 1,
+                Some(MouseButton::Right) => 2,
+                _ => 3,
+            };
+            if let Some(bytes) = self
+                .state
+                .terminals
+                .get(&sid)
+                .map(|t| t.encode_mouse_event(button, cell.col, cell.row, true, true))
+            {
+                self.bridge.send_pty_input(sid, &bytes);
+            }
+        }
+    }
+
+    pub fn on_terminal_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.state.selected_session() else {
+            return;
+        };
+        if session.mode != SessionMode::Terminal {
+            return;
+        }
+        let sid = session.id;
+        let pane_id = self.state.focused_pane_id;
+        self.on_pane_terminal_mouse_up(pane_id, sid, event, window, cx);
+    }
+
+    pub fn on_pane_terminal_mouse_up(
+        &mut self,
+        pane_id: PaneId,
+        sid: SessionId,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resizing_split.is_some() {
+            return;
+        }
+        let mouse_mode = self.state.terminal_prefs.mouse_mode;
+        let copy_on_select = self.state.terminal_prefs.copy_on_select;
+        let (cols, rows, dragging_sel, reporting) = self
+            .state
+            .terminals
+            .get(&sid)
+            .map(|t| {
+                (
+                    t.cols(),
+                    t.rows(),
+                    t.selection().is_some_and(|s| s.dragging),
+                    t.is_mouse_reporting_active(),
+                )
+            })
+            .unwrap_or((self.last_terminal_size.0, self.last_terminal_size.1, false, false));
+
+        if dragging_sel {
+            if let Some(term) = self.state.terminals.get_mut(&sid) {
+                term.finish_selection();
+                if copy_on_select
+                    && let Some(selected) = term.selected_text()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    self.state.status_banner =
+                        Some("Copied selected terminal text to clipboard.".into());
+                }
+            }
+            cx.notify();
+        } else if mouse_mode && reporting && !event.modifiers.shift {
+            let cell = self.terminal_point_to_cell_for_pane(pane_id, event.position, cols, rows);
+            let button = match event.button {
+                MouseButton::Left => 0,
+                MouseButton::Middle => 1,
+                MouseButton::Right => 2,
+                _ => return,
+            };
+            if let Some(bytes) = self
+                .state
+                .terminals
+                .get(&sid)
+                .map(|t| t.encode_mouse_event(button, cell.col, cell.row, false, false))
+            {
+                self.bridge.send_pty_input(sid, &bytes);
+            }
+        }
+    }
+
+    pub fn on_terminal_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.state.selected_session() else {
+            return;
+        };
+        if session.mode != SessionMode::Terminal {
+            return;
+        }
+        let sid = session.id;
+        let pane_id = self.state.focused_pane_id;
+        self.on_pane_terminal_scroll(pane_id, sid, event, window, cx);
+    }
+
+    pub fn on_pane_terminal_scroll(
+        &mut self,
+        pane_id: PaneId,
+        sid: SessionId,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let delta_y: f32 = match event.delta {
             gpui::ScrollDelta::Lines(pt) => pt.y,
             gpui::ScrollDelta::Pixels(pt) => {
@@ -984,9 +1785,27 @@ impl XqcodeApp {
             }
         };
         let lines = delta_y.round() as i32;
-        if lines != 0
-            && let Some(term) = self.state.terminals.get_mut(&sid)
-        {
+        if lines == 0 {
+            return;
+        }
+        let mouse_mode = self.state.terminal_prefs.mouse_mode;
+        let (cols, rows, reporting) = self
+            .state
+            .terminals
+            .get(&sid)
+            .map(|t| (t.cols(), t.rows(), t.is_mouse_reporting_active()))
+            .unwrap_or((self.last_terminal_size.0, self.last_terminal_size.1, false));
+        if mouse_mode && reporting && !event.modifiers.shift {
+            let cell = self.terminal_point_to_cell_for_pane(pane_id, event.position, cols, rows);
+            let button = if lines > 0 { 64 } else { 65 };
+            let steps = lines.unsigned_abs().clamp(1, 5);
+            if let Some(term) = self.state.terminals.get(&sid) {
+                for _ in 0..steps {
+                    let bytes = term.encode_mouse_event(button, cell.col, cell.row, true, false);
+                    self.bridge.send_pty_input(sid, &bytes);
+                }
+            }
+        } else if let Some(term) = self.state.terminals.get_mut(&sid) {
             term.scroll_display(lines);
             cx.notify();
         }
@@ -1057,8 +1876,21 @@ impl XqcodeApp {
         self.state.command_palette_open = false;
         self.state.command_palette_query.clear();
         match id {
+            "open_assistant" => self.open_assistant(cx),
+            "toggle_one_for_all" => self.toggle_one_for_all_master(cx),
             "new_chat" => self.start_new_thread_view(cx),
             "new_term" => self.create_shell_terminal(cx),
+            "split_right" => {
+                self.split_focused_pane(SplitAxis::Horizontal, None, cx);
+            }
+            "split_down" => {
+                self.split_focused_pane(SplitAxis::Vertical, None, cx);
+            }
+            "close_pane" => {
+                self.close_focused_pane(cx);
+            }
+            "focus_next_pane" => self.cycle_focus_pane(true, cx),
+            "equalize_splits" => self.equalize_splits(cx),
             "open_project" => self.open_project_picker(cx),
             "toggle_sidebar" => self.toggle_sidebar(cx),
             "toggle_changes" => self.open_changes_drawer(cx),
@@ -1100,6 +1932,26 @@ impl XqcodeApp {
                     self.create_shell_terminal(cx);
                     return;
                 }
+                "d" if mods.shift => {
+                    self.split_focused_pane(SplitAxis::Vertical, None, cx);
+                    return;
+                }
+                "d" => {
+                    self.split_focused_pane(SplitAxis::Horizontal, None, cx);
+                    return;
+                }
+                "w" if mods.shift => {
+                    self.close_focused_pane(cx);
+                    return;
+                }
+                "]" => {
+                    self.cycle_focus_pane(true, cx);
+                    return;
+                }
+                "[" => {
+                    self.cycle_focus_pane(false, cx);
+                    return;
+                }
                 "o" => {
                     self.open_project_picker(cx);
                     return;
@@ -1114,6 +1966,10 @@ impl XqcodeApp {
                 }
                 "r" => {
                     self.refresh_git_status(cx);
+                    return;
+                }
+                "=" | "+" if mods.shift => {
+                    self.equalize_splits(cx);
                     return;
                 }
                 "=" | "+" => {
@@ -1234,10 +2090,13 @@ impl XqcodeApp {
                         return;
                     }
                     "c" => {
-                        if let Some(term) = self.state.terminals.get(&sid) {
-                            let text = term.visible_lines().join("\n");
-                            self.copy_text(text.trim_end().to_string(), "terminal output", cx);
+                        if !self.copy_terminal_selection(cx) {
+                            self.copy_terminal_all_output(cx);
                         }
+                        return;
+                    }
+                    "a" => {
+                        self.select_all_terminal(cx);
                         return;
                     }
                     _ => return,
@@ -1265,6 +2124,7 @@ impl XqcodeApp {
                 .or_else(|| TerminalPaneState::encode_key_event(event));
             if let Some(bytes) = encoded {
                 if let Some(term) = self.state.terminals.get_mut(&sid) {
+                    term.clear_selection();
                     term.reset_scroll();
                 }
                 self.bridge.send_pty_input(sid, &bytes);
@@ -1524,6 +2384,7 @@ mod tests {
             model: None,
             state: AgentState::Idle,
             role: xqcode_proto::SessionRole::default(),
+            knowledge_mode: KnowledgeMode::OneForAll,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id: None,
@@ -1569,6 +2430,7 @@ mod tests {
                     installed: true,
                     binary_path: Some("/usr/local/bin/agy".to_string()),
                     version: Some("1.5.30".to_string()),
+                    models: Vec::new(),
                 },
                 ProviderStatus {
                     agent: AgentKind::Codex,
@@ -1576,6 +2438,7 @@ mod tests {
                     installed: true,
                     binary_path: Some("/usr/local/bin/codex".to_string()),
                     version: Some("0.166.0".to_string()),
+                    models: Vec::new(),
                 },
             ]));
             app.bridge.push_local_notification(BridgeNotification::SessionsLoaded(vec![
@@ -1748,6 +2611,7 @@ mod tests {
                         installed: true,
                         binary_path: Some("/usr/local/bin/agy".to_string()),
                         version: Some("1.5.30".to_string()),
+                        models: Vec::new(),
                     },
                     ProviderStatus {
                         agent: AgentKind::Claude,
@@ -1755,6 +2619,7 @@ mod tests {
                         installed: true,
                         binary_path: Some("/usr/local/bin/claude".to_string()),
                         version: Some("2.1.0".to_string()),
+                        models: Vec::new(),
                     },
                 ]));
             app.bridge
@@ -1965,6 +2830,7 @@ mod tests {
                     installed: true,
                     binary_path: Some("/usr/local/bin/agy".into()),
                     version: Some("1.5.30".into()),
+                    models: Vec::new(),
                 },
                 xqcode_proto::ProviderStatus {
                     agent: AgentKind::Claude,
@@ -1972,6 +2838,7 @@ mod tests {
                     installed: true,
                     binary_path: Some("/usr/local/bin/claude".into()),
                     version: Some("1.0".into()),
+                    models: Vec::new(),
                 },
                 xqcode_proto::ProviderStatus {
                     agent: AgentKind::Codex,
@@ -1979,6 +2846,7 @@ mod tests {
                     installed: true,
                     binary_path: Some("/usr/local/bin/codex".into()),
                     version: Some("1.0".into()),
+                    models: Vec::new(),
                 },
             ];
             app
@@ -2096,6 +2964,708 @@ mod tests {
                     ..
                 } if mission == "ship v2 release" && worker_agents.len() >= 2
             )));
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn assistant_live_projects_and_one_for_all_controls_work_and_render(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = "/tmp/xqcode-assistant-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        // 1. Default One-for-All config is enabled; clicking Shepherd requests GetOrCreateAssistant.
+        app.update(vcx, |app, cx| {
+            assert!(app.state.one_for_all.enabled);
+            assert!(app.state.assistant_session().is_none());
+            app.open_assistant(cx);
+        });
+        vcx.refresh().unwrap();
+
+        let reqs = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        assert!(reqs.iter().any(|r| matches!(
+            r,
+            DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some(p),
+                ..
+            } if p == &ws
+        )));
+
+        // 2. Daemon returns Shepherd assistant session -> renders in pinned root slot, NOT under projects.
+        let mut assistant = make_session(&ws, SessionMode::Gui, AgentKind::Agy, "Shepherd");
+        assistant.role = SessionRole::Assistant;
+        let assistant_id = assistant.id;
+
+        let regular = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "Refactor auth");
+        let regular_id = regular.id;
+
+        app.update(vcx, |app, cx| {
+            app.bridge
+                .push_local_notification(BridgeNotification::SessionLoaded(assistant.clone()));
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(
+                    DaemonEvent::SessionCreated {
+                        session: regular.clone(),
+                    },
+                ));
+            assert!(app.drain_bridge_notifications());
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.selected_session_id, Some(assistant_id));
+            assert_eq!(app.state.assistant_session().map(|s| s.id), Some(assistant_id));
+            let roots = app.state.root_sessions_for_project(&ws);
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].id, regular_id);
+        });
+
+        // Calling open_assistant when Shepherd already exists selects it without spawning a second RPC.
+        app.update(vcx, |app, cx| {
+            app.select_session(regular_id, cx);
+            let _ = app.bridge.take_recorded_requests();
+            app.open_assistant(cx);
+            assert_eq!(app.state.selected_session_id, Some(assistant_id));
+            let after = app.bridge.take_recorded_requests();
+            assert!(!after
+                .iter()
+                .any(|r| matches!(r, DaemonRequest::GetOrCreateAssistant { .. })));
+        });
+        vcx.refresh().unwrap();
+
+        // 3. Live ProjectsUpdated from external xqc-mcp merges cleanly into sidebar projects.
+        let mcp_proj = xqcode_proto::ProjectRecord {
+            path: "/tmp/mcp-created-app".into(),
+            name: "mcp-created-app".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        app.update(vcx, |app, cx| {
+            app.bridge.push_local_notification(BridgeNotification::Event(
+                DaemonEvent::ProjectsUpdated {
+                    projects: vec![mcp_proj],
+                },
+            ));
+            assert!(app.drain_bridge_notifications());
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            assert!(
+                app.state
+                    .projects
+                    .iter()
+                    .any(|p| p.path == "/tmp/mcp-created-app" && p.name == "mcp-created-app")
+            );
+        });
+
+        // Adding/removing project from desktop UI syncs AddProject/RemoveProject RPCs.
+        app.update(vcx, |app, cx| {
+            let _ = app.bridge.take_recorded_requests();
+            app.select_project("/tmp/desktop-added".into(), cx);
+            app.remove_project_from_sidebar("/tmp/desktop-added".into(), cx);
+        });
+        let proj_reqs = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        assert!(proj_reqs.iter().any(|r| matches!(
+            r,
+            DaemonRequest::AddProject { path, .. } if path == "/tmp/desktop-added"
+        )));
+        assert!(proj_reqs.iter().any(|r| matches!(
+            r,
+            DaemonRequest::RemoveProject { path } if path == "/tmp/desktop-added"
+        )));
+
+        // 4. Per-thread KnowledgeMode toggle (OneForAll <-> Own) sends SetSessionKnowledgeMode.
+        app.update(vcx, |app, cx| {
+            app.select_session(regular_id, cx);
+            let _ = app.bridge.take_recorded_requests();
+            app.toggle_session_knowledge_mode(regular_id, cx);
+            assert_eq!(
+                app.state.session_by_id(regular_id).unwrap().knowledge_mode,
+                KnowledgeMode::Own
+            );
+        });
+        vcx.refresh().unwrap();
+        let km_reqs = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        assert!(km_reqs.iter().any(|r| matches!(
+            r,
+            DaemonRequest::SetSessionKnowledgeMode {
+                session_id,
+                mode: KnowledgeMode::Own
+            } if *session_id == regular_id
+        )));
+
+        // 5. Settings -> General renders One-for-All card, per-agent toggles, shared memories, and xqc-mcp copy.
+        let mem_id = new_id();
+        app.update(vcx, |app, cx| {
+            app.bridge.push_local_notification(BridgeNotification::MemoriesLoaded(vec![
+                xqcode_proto::MemoryEntry {
+                    id: mem_id,
+                    key: "build-rule".into(),
+                    content: "Always run cargo test --locked".into(),
+                    tags: vec!["rust".into()],
+                    workspace_path: Some(ws.clone()),
+                    source_session_id: Some(assistant_id),
+                    source_agent: Some(AgentKind::Agy),
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                },
+            ]));
+            assert!(app.drain_bridge_notifications());
+            app.open_settings(SettingsTab::General, cx);
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            let _ = app.bridge.take_recorded_requests();
+            app.set_agent_knowledge_mode(AgentKind::Claude, KnowledgeMode::Own, cx);
+            assert_eq!(
+                app.state.one_for_all.mode_for_agent(AgentKind::Claude),
+                KnowledgeMode::Own
+            );
+            assert_eq!(
+                app.state.one_for_all.mode_for_agent(AgentKind::Codex),
+                KnowledgeMode::OneForAll
+            );
+
+            app.toggle_one_for_all_mcp(cx);
+            assert!(!app.state.one_for_all.share_mcp);
+            app.toggle_one_for_all_skills(cx);
+            assert!(!app.state.one_for_all.share_skills);
+            app.toggle_one_for_all_memory(cx);
+            assert!(!app.state.one_for_all.share_memory);
+
+            app.toggle_one_for_all_master(cx);
+            assert!(!app.state.one_for_all.enabled);
+            assert_eq!(
+                app.state.one_for_all.mode_for_agent(AgentKind::Codex),
+                KnowledgeMode::Own
+            );
+
+            app.delete_shared_memory(mem_id, cx);
+            assert!(app.state.shared_memories.is_empty());
+
+            app.copy_mcp_config_snippet(cx);
+        });
+        vcx.refresh().unwrap();
+
+        let ofa_reqs = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        assert!(ofa_reqs.iter().any(|r| matches!(
+            r,
+            DaemonRequest::SetOneForAllConfig { config } if !config.enabled
+        )));
+        assert!(ofa_reqs.iter().any(|r| matches!(
+            r,
+            DaemonRequest::DeleteMemory { id } if *id == mem_id
+        )));
+    }
+
+    #[gpui::test]
+    fn settings_models_tab_hiding_mru_and_grouping_toggle_render_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, vcx) = cx.add_window_view(XqcodeApp::new_headless_test);
+
+        // 1. Open Settings -> Models and render default state.
+        app.update(vcx, |app, cx| {
+            app.open_settings(SettingsTab::Models, cx);
+            assert_eq!(app.state.center_view, CenterView::Settings);
+            assert_eq!(app.state.settings_tab, SettingsTab::Models);
+            assert_eq!(app.state.model_prefs.group_by, ModelGroupBy::Provider);
+        });
+        vcx.refresh().unwrap();
+
+        // 2. Hide a model in Settings -> Models, verify count updates, and toggle grouping.
+        let total_models = app.read_with(vcx, |app, _| app.state.models.len());
+        app.update(vcx, |app, cx| {
+            app.toggle_model_hidden(AgentKind::Codex, "o3".to_string(), cx);
+            assert!(app.state.is_model_hidden(AgentKind::Codex, "o3"));
+            assert_eq!(app.state.visible_models().len(), total_models - 1);
+            app.set_model_group_by(ModelGroupBy::None, cx);
+            assert_eq!(app.state.model_prefs.group_by, ModelGroupBy::None);
+        });
+        vcx.refresh().unwrap();
+
+        // 3. Return to NewAgent, select models to test MRU promotion on top, and open popover
+        //    in both None (flat) and Provider grouped modes.
+        app.update(vcx, |app, cx| {
+            app.close_settings(cx);
+            app.select_model(AgentKind::Codex, "gpt-6.3".to_string(), cx);
+            app.select_model(AgentKind::Claude, "claude-opus-5-5".to_string(), cx);
+            app.toggle_model_menu(cx);
+            assert!(app.state.model_menu_open);
+            let recent_ids: Vec<String> = app
+                .state
+                .recent_visible_models()
+                .iter()
+                .map(|m| WorkspaceState::model_key(m.provider, &m.id))
+                .collect();
+            assert_eq!(
+                recent_ids,
+                vec![
+                    "claude:claude-opus-5-5".to_string(),
+                    "codex:gpt-6.3".to_string()
+                ]
+            );
+        });
+        vcx.refresh().unwrap();
+
+        // Toggle back to Provider grouping while popover is open.
+        app.update(vcx, |app, cx| {
+            app.set_model_group_by(ModelGroupBy::Provider, cx);
+            assert_eq!(app.state.model_prefs.group_by, ModelGroupBy::Provider);
+            assert!(app.state.model_menu_open);
+        });
+        vcx.refresh().unwrap();
+
+        // 4. Hide all models to exercise the popover empty state, then restore all.
+        let all_pairs: Vec<(AgentKind, String)> = app.read_with(vcx, |app, _| {
+            app.state
+                .visible_models()
+                .into_iter()
+                .map(|m| (m.provider, m.id.clone()))
+                .collect()
+        });
+        app.update(vcx, |app, cx| {
+            for (provider, id) in all_pairs {
+                app.toggle_model_hidden(provider, id, cx);
+            }
+            assert!(app.state.visible_models().is_empty());
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.unhide_all_models(cx);
+            assert_eq!(app.state.visible_models().len(), total_models);
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn split_panes_render_mixed_chat_terminal_and_new_agent_with_shortcuts_and_pty_resize(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = "/tmp/xqcode-split-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let chat1 = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "Claude Chat");
+        let chat2 = make_session(&ws, SessionMode::Gui, AgentKind::Agy, "Agy Chat");
+        let term1 = make_session(&ws, SessionMode::Terminal, AgentKind::Shell, "zsh-left");
+        let term2 = make_session(&ws, SessionMode::Terminal, AgentKind::Codex, "codex-tui");
+        let chat1_id = chat1.id;
+        let chat2_id = chat2.id;
+        let term1_id = term1.id;
+        let term2_id = term2.id;
+
+        app.update(vcx, |app, cx| {
+            app.state.daemon_connected = true;
+            app.state.upsert_session(chat1.clone());
+            app.state.upsert_session(chat2.clone());
+            app.state.upsert_session(term1.clone());
+            app.state.upsert_session(term2.clone());
+            app.state.add_message(ChatMessage {
+                id: Uuid::new_v4(),
+                session_id: chat1_id,
+                role: ChatRole::User,
+                content: "Split panes test prompt".into(),
+                tool_name: None,
+                metadata: None,
+                created_at: Utc::now(),
+            });
+            app.state.add_message(ChatMessage {
+                id: Uuid::new_v4(),
+                session_id: chat1_id,
+                role: ChatRole::Assistant,
+                content: "Here is code:\n```rust\nfn split() {}\n```".into(),
+                tool_name: None,
+                metadata: None,
+                created_at: Utc::now(),
+            });
+            app.state.feed_terminal_bytes(
+                term1_id,
+                b"\x1b[32m~/xqc\x1b[0m $ cargo test\r\ntest result: ok.\r\n",
+            );
+            app.state
+                .feed_terminal_bytes(term2_id, b"\x1b[36mcodex>\x1b[0m ready\r\n");
+
+            // 1. Open Chat in pane 1, split horizontally with Terminal 1 -> mixed Chat | Terminal.
+            app.select_session(chat1_id, cx);
+            let p_left = app.state.focused_pane_id;
+            let p_right = app.open_session_in_split(term1_id, SplitAxis::Horizontal, cx);
+            assert_eq!(app.state.pane_count(), 2);
+            assert_eq!(app.state.focused_pane_id, p_right);
+            assert_eq!(app.state.selected_session_id, Some(term1_id));
+            assert_eq!(app.state.pane_width_height_fraction(p_left), (0.5, 1.0));
+            assert_eq!(app.state.pane_width_height_fraction(p_right), (0.5, 1.0));
+        });
+        vcx.refresh().unwrap();
+
+        // 2. Split right pane vertically into 3 mixed panes: Chat left | Terminal top-right / New Agent bottom-right.
+        let (p_left, p_top_right, p_bottom_right) = app.update(vcx, |app, cx| {
+            let leaves = app.state.leaf_pane_ids();
+            let p_left = leaves[0];
+            let p_top_right = leaves[1];
+            let p_bottom_right = app.split_focused_pane(SplitAxis::Vertical, None, cx);
+            assert_eq!(app.state.pane_count(), 3);
+            assert_eq!(app.state.pane_width_height_fraction(p_left), (0.5, 1.0));
+            assert_eq!(
+                app.state.pane_width_height_fraction(p_top_right),
+                (0.5, 0.5)
+            );
+            assert_eq!(
+                app.state.pane_width_height_fraction(p_bottom_right),
+                (0.5, 0.5)
+            );
+            (p_left, p_top_right, p_bottom_right)
+        });
+        vcx.refresh().unwrap();
+
+        // 3. Test keyboard shortcuts: cmd-] / cmd-[ cycle focus; cmd-shift-w closes focused pane.
+        vcx.simulate_keystrokes("cmd-]");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.focused_pane_id, p_left);
+            assert_eq!(app.state.selected_session_id, Some(chat1_id));
+        });
+
+        vcx.simulate_keystrokes("cmd-[");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.focused_pane_id, p_bottom_right);
+            assert_eq!(app.state.selected_session_id, None);
+            assert_eq!(app.state.center_view, CenterView::NewAgent);
+        });
+
+        vcx.simulate_keystrokes("cmd-shift-w");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.pane_count(), 2);
+            assert!(app.state.split_root.find_leaf(p_bottom_right).is_none());
+            assert!(app.state.split_root.find_leaf(app.state.focused_pane_id).is_some());
+        });
+        vcx.refresh().unwrap();
+
+        // 4. Test cmd-d (split right) and cmd-shift-d (split down) + rendering 2 Terminals + 2 Chats simultaneously.
+        vcx.simulate_keystrokes("cmd-d");
+        app.update(vcx, |app, cx| {
+            assert_eq!(app.state.pane_count(), 3);
+            app.select_session(term2_id, cx);
+        });
+        vcx.refresh().unwrap();
+
+        vcx.simulate_keystrokes("cmd-shift-d");
+        app.update(vcx, |app, cx| {
+            assert_eq!(app.state.pane_count(), 4);
+            app.select_session(chat2_id, cx);
+        });
+        vcx.refresh().unwrap();
+
+        // Both visible terminal panes received proportional PTY resize dimensions.
+        app.read_with(vcx, |app, _| {
+            let t1 = app.state.terminals.get(&term1_id).unwrap();
+            let t2 = app.state.terminals.get(&term2_id).unwrap();
+            assert!(t1.cols() >= 24 && t1.rows() >= 8);
+            assert!(t2.cols() >= 24 && t2.rows() >= 8);
+        });
+
+        // 5. Killing a session shown in a split pane cleans up the split tree cleanly.
+        app.update(vcx, |app, cx| {
+            app.kill_session(term1_id, cx);
+            assert_eq!(app.state.pane_count(), 3);
+            assert!(app.state.split_root.find_leaf(p_top_right).is_none());
+            assert!(app.state.split_root.find_leaf(app.state.focused_pane_id).is_some());
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn settings_all_three_tabs_render_cleanly_and_preserve_split_tree(cx: &mut TestAppContext) {
+        let ws = "/tmp/xqcode-settings-audit".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let chat = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "Chat");
+        let term = make_session(&ws, SessionMode::Terminal, AgentKind::Shell, "Shell");
+        let chat_id = chat.id;
+        let term_id = term.id;
+
+        app.update(vcx, |app, cx| {
+            app.state.upsert_session(chat);
+            app.state.upsert_session(term);
+            app.select_session(chat_id, cx);
+            app.open_session_in_split(term_id, SplitAxis::Horizontal, cx);
+            assert_eq!(app.state.pane_count(), 2);
+
+            // Populate >12 shared memories and multiple providers to exercise Settings -> General scroll & truncation.
+            for i in 0..15 {
+                app.state.shared_memories.push(xqcode_proto::MemoryEntry {
+                    id: Uuid::new_v4(),
+                    key: format!("memory-key-with-a-very-long-descriptive-name-{i}"),
+                    content: format!("Long shared memory content entry number {i} across agents."),
+                    tags: vec!["audit".into()],
+                    workspace_path: Some(ws.clone()),
+                    source_session_id: Some(chat_id),
+                    source_agent: Some(AgentKind::Claude),
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                });
+            }
+            app.state.providers = vec![
+                ProviderStatus {
+                    agent: AgentKind::Claude,
+                    binary_name: "claude".into(),
+                    installed: true,
+                    binary_path: Some("/Users/jason/.local/share/mise/installs/node/22/bin/claude".into()),
+                    version: Some("1.0.0".into()),
+                    models: Vec::new(),
+                },
+                ProviderStatus {
+                    agent: AgentKind::Codex,
+                    binary_name: "codex".into(),
+                    installed: false,
+                    binary_path: None,
+                    version: None,
+                    models: Vec::new(),
+                },
+            ];
+
+            app.open_settings(SettingsTab::General, cx);
+            assert_eq!(app.state.center_view, CenterView::Settings);
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.open_settings(SettingsTab::Models, cx);
+            app.toggle_model_hidden(AgentKind::Claude, "claude-opus-5-5".into(), cx);
+            app.set_model_group_by(ModelGroupBy::None, cx);
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.open_settings(SettingsTab::Terminal, cx);
+            app.adjust_font_size(8.0, cx); // Test large font preview overflow clamping
+            app.set_cursor_style(CursorStyle::Underline, cx);
+            app.toggle_bold_as_bright(cx);
+            app.toggle_terminal_mouse_mode(cx);
+            app.toggle_terminal_copy_on_select(cx);
+        });
+        vcx.refresh().unwrap();
+
+        // Closing Settings returns to the exact intact 2-pane split layout!
+        app.update(vcx, |app, cx| {
+            app.close_settings(cx);
+            assert_eq!(app.state.center_view, CenterView::Session);
+            assert_eq!(app.state.pane_count(), 2);
+            assert_eq!(app.state.selected_session_id, Some(term_id));
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn split_ratio_resize_and_equalize_shortcut_render_cleanly_for_mixed_chat_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = "/tmp/xqcode-split-resize-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let chat = make_session(
+            &ws,
+            SessionMode::Gui,
+            AgentKind::Claude,
+            "Very Long Chat Session Title For Narrow Split Pane Truncation Check",
+        );
+        let term = make_session(
+            &ws,
+            SessionMode::Terminal,
+            AgentKind::Shell,
+            "Live Shell Terminal",
+        );
+        let chat_id = chat.id;
+        let term_id = term.id;
+
+        let (p_left, p_right, root_split_id) = app.update(vcx, |app, cx| {
+            app.state.upsert_session(chat);
+            app.state.upsert_session(term);
+            app.state.add_message(ChatMessage {
+                id: Uuid::new_v4(),
+                session_id: chat_id,
+                role: ChatRole::Assistant,
+                content: "Mixed Chat + Terminal split pane resize test.".into(),
+                tool_name: None,
+                metadata: None,
+                created_at: Utc::now(),
+            });
+            app.state.feed_terminal_bytes(
+                term_id,
+                b"\x1b[32m~/xqc\x1b[0m $ echo resized-split-ok\r\nresized-split-ok\r\n",
+            );
+
+            app.select_session(chat_id, cx);
+            let p_left = app.state.focused_pane_id;
+            let p_right = app.open_session_in_split(term_id, SplitAxis::Horizontal, cx);
+            let root_split_id = app.state.split_node_ids()[0];
+            (p_left, p_right, root_split_id)
+        });
+        vcx.refresh().unwrap();
+
+        // Resize the split ratio to 0.30 (Chat narrow 30% | Terminal wide 70%) and verify terminal cols expand.
+        let wide_cols = app.update(vcx, |app, cx| {
+            let cols_before = app.state.terminals.get(&term_id).unwrap().cols();
+            assert!(app.set_split_ratio(root_split_id, 0.30, cx));
+            let (wl, hl) = app.state.pane_width_height_fraction(p_left);
+            let (wr, hr) = app.state.pane_width_height_fraction(p_right);
+            assert!((wl - 0.30).abs() < 1e-4 && (hl - 1.0).abs() < 1e-4);
+            assert!((wr - 0.70).abs() < 1e-4 && (hr - 1.0).abs() < 1e-4);
+            let cols_after = app.state.terminals.get(&term_id).unwrap().cols();
+            assert!(
+                cols_after > cols_before,
+                "expected wider terminal pane to increase cols ({cols_before} -> {cols_after})"
+            );
+            cols_after
+        });
+        vcx.refresh().unwrap();
+
+        // Add a vertical nested split (3 panes total) and adjust its ratio to 0.75 too.
+        let (nested_split_id, p_bottom_right) = app.update(vcx, |app, cx| {
+            let p_bottom_right = app.split_focused_pane(SplitAxis::Vertical, None, cx);
+            let split_ids = app.state.split_node_ids();
+            assert_eq!(split_ids.len(), 2);
+            let nested_split_id = split_ids[1];
+            assert!(app.set_split_ratio(nested_split_id, 0.75, cx));
+            let (w_tr, h_tr) = app.state.pane_width_height_fraction(p_right);
+            let (w_br, h_br) = app.state.pane_width_height_fraction(p_bottom_right);
+            assert!((w_tr - 0.70).abs() < 1e-4 && (h_tr - 0.75).abs() < 1e-4);
+            assert!((w_br - 0.70).abs() < 1e-4 && (h_br - 0.25).abs() < 1e-4);
+            (nested_split_id, p_bottom_right)
+        });
+        vcx.refresh().unwrap();
+
+        // Verify cmd-shift-= shortcut equalizes ALL split ratios back to 0.50!
+        vcx.simulate_keystrokes("cmd-shift-=");
+        app.read_with(vcx, |app, _| {
+            let (wl, hl) = app.state.pane_width_height_fraction(p_left);
+            let (w_tr, h_tr) = app.state.pane_width_height_fraction(p_right);
+            let (w_br, h_br) = app.state.pane_width_height_fraction(p_bottom_right);
+            assert!((wl - 0.5).abs() < 1e-4 && (hl - 1.0).abs() < 1e-4);
+            assert!((w_tr - 0.5).abs() < 1e-4 && (h_tr - 0.5).abs() < 1e-4);
+            assert!((w_br - 0.5).abs() < 1e-4 && (h_br - 0.5).abs() < 1e-4);
+            let eq_cols = app.state.terminals.get(&term_id).unwrap().cols();
+            assert!(
+                eq_cols < wide_cols,
+                "expected equalized 50% terminal cols ({eq_cols}) < 70% wide cols ({wide_cols})"
+            );
+        });
+        vcx.refresh().unwrap();
+
+        // Verify Command Palette "equalize_splits" also works after non-50/50 resize.
+        app.update(vcx, |app, cx| {
+            assert!(app.set_split_ratio(nested_split_id, 0.20, cx));
+            assert!((app.state.pane_width_height_fraction(p_right).1 - 0.20).abs() < 1e-4);
+            app.execute_command_id("equalize_splits", cx);
+            assert!((app.state.pane_width_height_fraction(p_right).1 - 0.50).abs() < 1e-4);
+        });
+        vcx.refresh().unwrap();
+
+        // Verify canvas measured pane_split_bounds, live mouse drag updates ratio + clamps [0.15, 0.85],
+        // mouse up finishes drag & resizes visible terminal PTYs, and double-click resets ratio to 0.50.
+        app.update(vcx, |app, cx| {
+            let bounds = app
+                .pane_split_bounds
+                .borrow()
+                .get(&root_split_id)
+                .copied()
+                .expect("canvas paint callback must record split container bounds");
+            let origin_x: f32 = bounds.origin.x.into();
+            let width: f32 = bounds.size.width.into();
+            assert!(width > 100.0, "expected measured split width > 100px, got {width}");
+
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position: gpui::point(px(origin_x + width * 0.5), bounds.origin.y),
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            app.on_split_divider_mouse_down(root_split_id, SplitAxis::Horizontal, &down, cx);
+            assert!(app.resizing_split.is_some());
+
+            // Drag to 25% of container width.
+            let drag_25 = MouseMoveEvent {
+                position: gpui::point(px(origin_x + width * 0.25), bounds.origin.y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: gpui::Modifiers::default(),
+            };
+            app.on_workspace_mouse_move(&drag_25, cx);
+            assert!((app.state.pane_width_height_fraction(p_left).0 - 0.25).abs() < 1e-3);
+
+            // Drag past left edge -> clamps to MIN_SPLIT_RATIO (0.15).
+            let drag_min = MouseMoveEvent {
+                position: gpui::point(px(origin_x - 40.0), bounds.origin.y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: gpui::Modifiers::default(),
+            };
+            app.on_workspace_mouse_move(&drag_min, cx);
+            assert!((app.state.pane_width_height_fraction(p_left).0 - MIN_SPLIT_RATIO).abs() < 1e-4);
+
+            // Drag back to 35% and release -> clears drag state and resizes visible terminals.
+            let drag_35 = MouseMoveEvent {
+                position: gpui::point(px(origin_x + width * 0.35), bounds.origin.y),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: gpui::Modifiers::default(),
+            };
+            app.on_workspace_mouse_move(&drag_35, cx);
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position: drag_35.position,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+            };
+            app.on_workspace_mouse_up(&up, cx);
+            assert!(app.resizing_split.is_none());
+            assert!((app.state.pane_width_height_fraction(p_left).0 - 0.35).abs() < 1e-3);
+
+            // Double-click on divider immediately resets that split's ratio to 0.50!
+            let dbl = MouseDownEvent {
+                button: MouseButton::Left,
+                position: drag_35.position,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 2,
+                first_mouse: false,
+            };
+            app.on_split_divider_mouse_down(root_split_id, SplitAxis::Horizontal, &dbl, cx);
+            assert!(app.resizing_split.is_none());
+            assert!((app.state.pane_width_height_fraction(p_left).0 - 0.50).abs() < 1e-4);
         });
         vcx.refresh().unwrap();
     }

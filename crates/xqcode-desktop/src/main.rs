@@ -1,29 +1,55 @@
 use futures::StreamExt;
 use gpui::{
     App, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions,
-    WindowBounds, WindowOptions, actions, point, prelude::*, px, size,
+    WindowBounds, WindowHandle, WindowOptions, actions, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use xqcode_desktop::{
     XqcodeApp,
+    state::{SettingsTab, SplitAxis},
     tray::{self, TrayCommand, TrayHandle},
 };
 
-actions!(xqcode, [CloseWindow, Quit, QuitCompletely]);
+actions!(
+    xqcode,
+    [
+        OpenSettings,
+        CloseWindow,
+        Quit,
+        QuitCompletely,
+        SplitPaneRight,
+        SplitPaneDown,
+        CloseFocusedPane,
+        FocusNextPane,
+        FocusPrevPane,
+        EqualizeSplits,
+    ]
+);
 
 struct GlobalTray(#[allow(dead_code)] TrayHandle);
 impl Global for GlobalTray {}
 
-fn open_or_focus_main_window(cx: &mut App) {
+struct GlobalMainWindow(Option<WindowHandle<XqcodeApp>>);
+impl Global for GlobalMainWindow {}
+
+fn open_or_focus_main_window(cx: &mut App, open_settings_after: bool) {
     tray::set_foreground_mode(true);
-    if let Some(existing) = cx.windows().into_iter().next() {
-        let _ = existing.update(cx, |_, window, _| window.activate_window());
+    if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0)
+        && handle
+            .update(cx, |app, window, cx| {
+                window.activate_window();
+                if open_settings_after {
+                    app.open_settings(SettingsTab::General, cx);
+                }
+            })
+            .is_ok()
+    {
         cx.activate(true);
         return;
     }
 
     let bounds = Bounds::centered(None, size(px(1380.0), px(880.0)), cx);
-    cx.open_window(
+    let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -33,10 +59,29 @@ fn open_or_focus_main_window(cx: &mut App) {
             }),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| XqcodeApp::new(window, cx)),
-    )
-    .detach_and_log_err(cx);
+        move |window, cx| {
+            cx.new(|cx| {
+                let mut app = XqcodeApp::new(window, cx);
+                if open_settings_after {
+                    app.open_settings(SettingsTab::General, cx);
+                }
+                app
+            })
+        },
+    );
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = task.await {
+            let _ = cx.update(|cx| {
+                cx.set_global(GlobalMainWindow(Some(handle)));
+            });
+        }
+    })
+    .detach();
     cx.activate(true);
+}
+
+fn open_settings_in_main_window(cx: &mut App) {
+    open_or_focus_main_window(cx, true);
 }
 
 fn stop_local_daemon() {
@@ -62,9 +107,9 @@ fn main() {
         )
         .try_init();
 
-    let app = application();
+    let app = application().with_assets(xqcode_desktop::icons::EmbeddedAssets);
     app.on_reopen(|cx: &mut App| {
-        open_or_focus_main_window(cx);
+        open_or_focus_main_window(cx, false);
     });
 
     app.run(|cx: &mut App| {
@@ -74,7 +119,12 @@ fn main() {
             cx.spawn(async move |cx| {
                 while let Some(cmd) = tray_rx.next().await {
                     let _ = cx.update(|cx| match cmd {
-                        TrayCommand::ShowWindow => open_or_focus_main_window(cx),
+                        TrayCommand::ShowWindow => {
+                            open_or_focus_main_window(cx, false);
+                        }
+                        TrayCommand::OpenSettings => {
+                            open_settings_in_main_window(cx);
+                        }
                         TrayCommand::QuitApp => cx.quit(),
                         TrayCommand::QuitCompletely => {
                             stop_local_daemon();
@@ -86,6 +136,9 @@ fn main() {
             .detach();
         }
 
+        cx.on_action(|_: &OpenSettings, cx: &mut App| {
+            open_settings_in_main_window(cx);
+        });
         cx.on_action(|_: &CloseWindow, cx: &mut App| {
             if let Some(window) = cx.active_window() {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -96,15 +149,65 @@ fn main() {
             stop_local_daemon();
             cx.quit();
         });
+        cx.on_action(|_: &SplitPaneRight, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.split_focused_pane(SplitAxis::Horizontal, None, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &SplitPaneDown, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.split_focused_pane(SplitAxis::Vertical, None, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &CloseFocusedPane, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.close_focused_pane(cx);
+                });
+            }
+        });
+        cx.on_action(|_: &FocusNextPane, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.cycle_focus_pane(true, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &FocusPrevPane, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.cycle_focus_pane(false, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &EqualizeSplits, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.equalize_splits(cx);
+                });
+            }
+        });
 
         cx.bind_keys([
+            KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-d", SplitPaneRight, None),
+            KeyBinding::new("cmd-shift-d", SplitPaneDown, None),
+            KeyBinding::new("cmd-shift-w", CloseFocusedPane, None),
+            KeyBinding::new("cmd-]", FocusNextPane, None),
+            KeyBinding::new("cmd-[", FocusPrevPane, None),
+            KeyBinding::new("cmd-shift-=", EqualizeSplits, None),
         ]);
 
         // Closing the window only hides the foreground UI; xQcode stays alive in the menu bar.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
+                cx.set_global(GlobalMainWindow(None));
                 tray::set_foreground_mode(false);
             }
         })
@@ -112,14 +215,27 @@ fn main() {
 
         cx.set_menus([
             Menu::new("xQcode").items([
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
                 MenuItem::action("Quit xQcode (Keep Daemon)", Quit),
                 MenuItem::action("Quit Completely (App + Daemon)", QuitCompletely),
             ]),
             Menu::new("File").items([MenuItem::action("Close Window to Menu Bar", CloseWindow)]),
+            Menu::new("Pane").items([
+                MenuItem::action("Split Pane Right", SplitPaneRight),
+                MenuItem::action("Split Pane Down", SplitPaneDown),
+                MenuItem::separator(),
+                MenuItem::action("Focus Next Pane", FocusNextPane),
+                MenuItem::action("Focus Previous Pane", FocusPrevPane),
+                MenuItem::separator(),
+                MenuItem::action("Equalize Splits", EqualizeSplits),
+                MenuItem::separator(),
+                MenuItem::action("Close Focused Pane", CloseFocusedPane),
+            ]),
         ]);
 
-        open_or_focus_main_window(cx);
+        open_or_focus_main_window(cx, false);
     });
 }

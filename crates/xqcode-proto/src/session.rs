@@ -166,9 +166,135 @@ impl UsageTelemetry {
 pub enum SessionRole {
     #[default]
     Standard,
+    /// App-wide root orchestrator (Shepherd) sitting above all projects.
+    Assistant,
     Orchestrator,
     Worker,
     Meeting,
+}
+
+/// Controls whether an agent/session uses the shared One-for-All knowledge pool
+/// (shared MCP servers, skills, and memory) or its own isolated knowledge/config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeMode {
+    #[default]
+    OneForAll,
+    Own,
+}
+
+impl KnowledgeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OneForAll => "one_for_all",
+            Self::Own => "own",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::OneForAll => "One-for-All",
+            Self::Own => "Own",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub path: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMcpServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OneForAllConfig {
+    /// Master switch for One-for-All shared MCP, skills, and memory mode (default ON).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub share_mcp: bool,
+    #[serde(default = "default_true")]
+    pub share_skills: bool,
+    #[serde(default = "default_true")]
+    pub share_memory: bool,
+    /// Per-agent selection (`"agy"`, `"claude"`, `"codex"`, `"pi"`, `"opencode"` -> `OneForAll` | `Own`).
+    #[serde(default)]
+    pub agent_modes: std::collections::BTreeMap<String, KnowledgeMode>,
+    /// Shared MCP servers registered across One-for-All agents (includes built-in `xqc-mcp`).
+    #[serde(default)]
+    pub shared_mcp_servers: Vec<SharedMcpServer>,
+}
+
+impl Default for OneForAllConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            share_mcp: true,
+            share_skills: true,
+            share_memory: true,
+            agent_modes: std::collections::BTreeMap::new(),
+            shared_mcp_servers: vec![SharedMcpServer {
+                name: "xqc-mcp".to_string(),
+                command: "xqc".to_string(),
+                args: vec!["mcp".to_string()],
+                enabled: true,
+            }],
+        }
+    }
+}
+
+impl OneForAllConfig {
+    /// Returns the configured default `KnowledgeMode` for a given coding agent.
+    pub fn mode_for_agent(&self, agent: AgentKind) -> KnowledgeMode {
+        if !self.enabled {
+            return KnowledgeMode::Own;
+        }
+        self.agent_modes
+            .get(agent.as_str())
+            .copied()
+            .unwrap_or(KnowledgeMode::OneForAll)
+    }
+
+    /// Resolves the effective `KnowledgeMode` for a concrete session.
+    pub fn effective_mode(&self, session: &SessionInfo) -> KnowledgeMode {
+        if !self.enabled {
+            return KnowledgeMode::Own;
+        }
+        session.knowledge_mode
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: Uuid,
+    pub key: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent: Option<AgentKind>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +310,8 @@ pub struct SessionInfo {
     pub state: AgentState,
     #[serde(default)]
     pub role: SessionRole,
+    #[serde(default)]
+    pub knowledge_mode: KnowledgeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +386,14 @@ pub struct ArtifactRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelInfo {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub supports_effort: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderStatus {
     pub agent: AgentKind,
     pub binary_name: String,
@@ -266,6 +402,8 @@ pub struct ProviderStatus {
     pub binary_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ProviderModelInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

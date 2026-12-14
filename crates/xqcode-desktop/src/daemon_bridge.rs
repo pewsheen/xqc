@@ -10,12 +10,14 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc};
+use uuid::Uuid;
 use xqcode_core::{HubSyncReport, SkillEntry};
 use xqcode_proto::{
     AgentKind, ArtifactRef, ChatMessage, DaemonEvent, DaemonRequest, DaemonResponse,
-    DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, ProviderStatus, QuotaPolicy,
-    RemoteHostConfig, RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo,
-    SessionMode, SwarmId, SwarmPattern, SwarmRun, WireMessage,
+    DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
+    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig,
+    RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo, SessionMode,
+    SwarmId, SwarmPattern, SwarmRun, WireMessage,
 };
 
 /// Prevents background `DaemonBridge` threads from auto-restarting `xqcd` while
@@ -60,6 +62,11 @@ pub enum BridgeNotification {
         packet: Option<HandoffPacket>,
     },
     RollbackAck(SwarmId),
+    ProjectsLoaded(Vec<ProjectRecord>),
+    OneForAllLoaded(OneForAllConfig),
+    MemoriesLoaded(Vec<MemoryEntry>),
+    MemorySaved(MemoryEntry),
+    MemoryDeleted(Uuid),
     ErrorMessage(String),
 }
 
@@ -89,6 +96,17 @@ enum PendingRpcKind {
     AddRemote,
     GetGitStatus(String),
     GetGitDiff,
+    ListProjects,
+    AddProject,
+    RemoveProject,
+    GetOrCreateAssistant,
+    BroadcastPrompt,
+    SetSessionKnowledgeMode,
+    GetOneForAllConfig,
+    SetOneForAllConfig,
+    ListMemories,
+    PutMemory,
+    DeleteMemory(Uuid),
     Shutdown,
     Other,
 }
@@ -122,6 +140,17 @@ impl PendingRpcKind {
                 Self::GetGitStatus(workspace_path.clone().unwrap_or_default())
             }
             DaemonRequest::GetGitDiff { .. } => Self::GetGitDiff,
+            DaemonRequest::ListProjects => Self::ListProjects,
+            DaemonRequest::AddProject { .. } => Self::AddProject,
+            DaemonRequest::RemoveProject { .. } => Self::RemoveProject,
+            DaemonRequest::GetOrCreateAssistant { .. } => Self::GetOrCreateAssistant,
+            DaemonRequest::BroadcastPrompt { .. } => Self::BroadcastPrompt,
+            DaemonRequest::SetSessionKnowledgeMode { .. } => Self::SetSessionKnowledgeMode,
+            DaemonRequest::GetOneForAllConfig => Self::GetOneForAllConfig,
+            DaemonRequest::SetOneForAllConfig { .. } => Self::SetOneForAllConfig,
+            DaemonRequest::ListMemories { .. } => Self::ListMemories,
+            DaemonRequest::PutMemory { .. } => Self::PutMemory,
+            DaemonRequest::DeleteMemory { id } => Self::DeleteMemory(*id),
             DaemonRequest::Shutdown { .. } => Self::Shutdown,
             _ => Self::Other,
         }
@@ -349,6 +378,9 @@ impl DaemonBridge {
     }
 
     pub fn request_refresh_all(&self, workspace_path: &str) {
+        self.list_projects();
+        self.get_one_for_all_config();
+        self.list_memories(None, None, Some(50));
         self.list_sessions();
         self.list_swarms();
         self.list_artifacts();
@@ -581,6 +613,92 @@ impl DaemonBridge {
             staged,
         });
     }
+
+    pub fn list_projects(&self) {
+        self.send_request(DaemonRequest::ListProjects);
+    }
+
+    pub fn add_project(&self, path: String, name: Option<String>) {
+        self.send_request(DaemonRequest::AddProject { path, name });
+    }
+
+    pub fn remove_project(&self, path: String) {
+        self.send_request(DaemonRequest::RemoveProject { path });
+    }
+
+    pub fn get_or_create_assistant(
+        &self,
+        workspace_path: Option<String>,
+        agent: Option<AgentKind>,
+        model: Option<String>,
+    ) {
+        self.send_request(DaemonRequest::GetOrCreateAssistant {
+            workspace_path,
+            agent,
+            model,
+        });
+    }
+
+    pub fn broadcast_prompt(
+        &self,
+        prompt: String,
+        workspace_path: Option<String>,
+        exclude_session_id: Option<SessionId>,
+    ) {
+        self.send_request(DaemonRequest::BroadcastPrompt {
+            prompt,
+            workspace_path,
+            exclude_session_id,
+        });
+    }
+
+    pub fn set_session_knowledge_mode(&self, session_id: SessionId, mode: KnowledgeMode) {
+        self.send_request(DaemonRequest::SetSessionKnowledgeMode { session_id, mode });
+    }
+
+    pub fn get_one_for_all_config(&self) {
+        self.send_request(DaemonRequest::GetOneForAllConfig);
+    }
+
+    pub fn set_one_for_all_config(&self, config: OneForAllConfig) {
+        self.send_request(DaemonRequest::SetOneForAllConfig { config });
+    }
+
+    pub fn list_memories(
+        &self,
+        query: Option<String>,
+        workspace_path: Option<String>,
+        limit: Option<usize>,
+    ) {
+        self.send_request(DaemonRequest::ListMemories {
+            query,
+            workspace_path,
+            limit,
+        });
+    }
+
+    pub fn put_memory(
+        &self,
+        key: String,
+        content: String,
+        tags: Vec<String>,
+        workspace_path: Option<String>,
+        source_session_id: Option<SessionId>,
+        source_agent: Option<AgentKind>,
+    ) {
+        self.send_request(DaemonRequest::PutMemory {
+            key,
+            content,
+            tags,
+            workspace_path,
+            source_session_id,
+            source_agent,
+        });
+    }
+
+    pub fn delete_memory(&self, id: Uuid) {
+        self.send_request(DaemonRequest::DeleteMemory { id });
+    }
 }
 
 fn push_note(inbound: &Arc<Mutex<VecDeque<BridgeNotification>>>, note: BridgeNotification) {
@@ -724,6 +842,13 @@ async fn run_bridge_loop(
                 let initial_requests = vec![
                     DaemonRequest::Subscribe { session_id: None },
                     DaemonRequest::DaemonStatus,
+                    DaemonRequest::ListProjects,
+                    DaemonRequest::GetOneForAllConfig,
+                    DaemonRequest::ListMemories {
+                        query: None,
+                        workspace_path: None,
+                        limit: Some(50),
+                    },
                     DaemonRequest::ListProviders,
                     DaemonRequest::ListRemotes,
                     DaemonRequest::ListSessions,
@@ -1062,8 +1187,60 @@ fn dispatch_ok_payload(
                 BridgeNotification::HandoffAck { session_id, packet },
             );
         }
+        PendingRpcKind::ListProjects
+        | PendingRpcKind::AddProject
+        | PendingRpcKind::RemoveProject => {
+            if let Some(projects) = decode_direct_or_field::<Vec<ProjectRecord>>(&data, "projects")
+            {
+                push_note(inbound, BridgeNotification::ProjectsLoaded(projects));
+            }
+        }
+        PendingRpcKind::GetOrCreateAssistant => {
+            if let Some(session) = decode_direct_or_field::<SessionInfo>(&data, "session")
+                .or_else(|| decode_direct_or_field::<SessionInfo>(&data, "assistant"))
+            {
+                push_note(inbound, BridgeNotification::SessionLoaded(session));
+            }
+        }
+        PendingRpcKind::SetSessionKnowledgeMode => {
+            if let Some(session) = decode_direct_or_field::<SessionInfo>(&data, "session") {
+                push_note(
+                    inbound,
+                    BridgeNotification::Event(DaemonEvent::SessionUpdated { session }),
+                );
+            }
+        }
+        PendingRpcKind::GetOneForAllConfig | PendingRpcKind::SetOneForAllConfig => {
+            if let Some(config) = decode_direct_or_field::<OneForAllConfig>(&data, "config")
+                .or_else(|| decode_direct_or_field::<OneForAllConfig>(&data, "one_for_all"))
+            {
+                push_note(inbound, BridgeNotification::OneForAllLoaded(config));
+            }
+        }
+        PendingRpcKind::ListMemories => {
+            if let Some(memories) = decode_direct_or_field::<Vec<MemoryEntry>>(&data, "memories")
+                .or_else(|| decode_direct_or_field::<Vec<MemoryEntry>>(&data, "entries"))
+            {
+                push_note(inbound, BridgeNotification::MemoriesLoaded(memories));
+            }
+        }
+        PendingRpcKind::PutMemory => {
+            if let Some(entry) = decode_direct_or_field::<MemoryEntry>(&data, "entry")
+                .or_else(|| decode_direct_or_field::<MemoryEntry>(&data, "memory"))
+            {
+                push_note(inbound, BridgeNotification::MemorySaved(entry));
+            }
+        }
+        PendingRpcKind::DeleteMemory(id) => {
+            let deleted_id = data
+                .get("id")
+                .and_then(|v| serde_json::from_value::<Uuid>(v.clone()).ok())
+                .unwrap_or(id);
+            push_note(inbound, BridgeNotification::MemoryDeleted(deleted_id));
+        }
         PendingRpcKind::Ping
         | PendingRpcKind::SendPrompt
+        | PendingRpcKind::BroadcastPrompt
         | PendingRpcKind::ApproveAction
         | PendingRpcKind::KillSession
         | PendingRpcKind::Shutdown
@@ -1149,6 +1326,7 @@ mod tests {
             children: vec![],
             die_with_parent: false,
             role: SessionRole::Standard,
+            knowledge_mode: KnowledgeMode::OneForAll,
             task_summary: None,
             meeting_orchestrator_id: None,
             worktree_branch: None,
@@ -1204,7 +1382,7 @@ mod tests {
                 let (r, mut w) = stream.into_split();
                 let mut lines = BufReader::new(r).lines();
 
-                for _ in 0..10 {
+                for _ in 0..13 {
                     let Some(line) = lines.next_line().await.unwrap() else {
                         break;
                     };
@@ -1213,6 +1391,11 @@ mod tests {
                         DaemonRequest::ListSessions => {
                             serde_json::json!({ "sessions": [session_clone] })
                         }
+                        DaemonRequest::ListProjects => serde_json::json!({ "projects": [] }),
+                        DaemonRequest::GetOneForAllConfig => {
+                            serde_json::json!({ "config": OneForAllConfig::default() })
+                        }
+                        DaemonRequest::ListMemories { .. } => serde_json::json!({ "memories": [] }),
                         DaemonRequest::ListProviders => serde_json::json!([]),
                         DaemonRequest::ListRemotes => serde_json::json!([]),
                         DaemonRequest::ListSwarms => serde_json::json!([]),
@@ -1428,5 +1611,113 @@ mod tests {
                 ..
             } if lbl == "s2" && m == "gemini-4-neon-high"
         ));
+    }
+
+    #[test]
+    fn assistant_projects_one_for_all_and_memory_rpcs_record_and_decode() {
+        let bridge = DaemonBridge::disconnected_mock();
+        let sid = new_id();
+        let mem_id = new_id();
+
+        bridge.list_projects();
+        bridge.add_project("/tmp/p1".into(), Some("p1".into()));
+        bridge.remove_project("/tmp/p1".into());
+        bridge.get_or_create_assistant(Some("/tmp/p1".into()), Some(AgentKind::Agy), None);
+        bridge.broadcast_prompt("status check".into(), Some("/tmp/p1".into()), Some(sid));
+        bridge.set_session_knowledge_mode(sid, KnowledgeMode::Own);
+        bridge.get_one_for_all_config();
+        bridge.set_one_for_all_config(OneForAllConfig::default());
+        bridge.list_memories(None, None, Some(25));
+        bridge.put_memory(
+            "k1".into(),
+            "v1".into(),
+            vec!["tag".into()],
+            Some("/tmp/p1".into()),
+            Some(sid),
+            Some(AgentKind::Claude),
+        );
+        bridge.delete_memory(mem_id);
+
+        let sent = bridge.take_recorded_requests();
+        assert_eq!(sent.len(), 11);
+
+        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let mut pending = HashMap::new();
+
+        // Decode ProjectsLoaded
+        pending.insert(1, PendingRpcKind::ListProjects);
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 1,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({
+                        "projects": [ProjectRecord {
+                            path: "/tmp/p1".into(),
+                            name: "p1".into(),
+                            created_at: Utc::now(),
+                            updated_at: Utc::now(),
+                        }]
+                    }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+
+        // Decode GetOneForAllConfig
+        pending.insert(2, PendingRpcKind::GetOneForAllConfig);
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 2,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({ "config": OneForAllConfig::default() }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+
+        // Decode PutMemory + DeleteMemory
+        let entry = MemoryEntry {
+            id: mem_id,
+            key: "k1".into(),
+            content: "v1".into(),
+            tags: vec!["tag".into()],
+            workspace_path: Some("/tmp/p1".into()),
+            source_session_id: Some(sid),
+            source_agent: Some(AgentKind::Claude),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        pending.insert(3, PendingRpcKind::PutMemory);
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 3,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({ "entry": entry }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+
+        pending.insert(4, PendingRpcKind::DeleteMemory(mem_id));
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 4,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({ "deleted": true }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+
+        let notes: Vec<_> = inbound.lock().drain(..).collect();
+        assert_eq!(notes.len(), 4);
+        assert!(matches!(&notes[0], BridgeNotification::ProjectsLoaded(p) if p.len() == 1));
+        assert!(matches!(&notes[1], BridgeNotification::OneForAllLoaded(c) if c.enabled));
+        assert!(matches!(&notes[2], BridgeNotification::MemorySaved(e) if e.id == mem_id));
+        assert!(matches!(&notes[3], BridgeNotification::MemoryDeleted(id) if *id == mem_id));
     }
 }

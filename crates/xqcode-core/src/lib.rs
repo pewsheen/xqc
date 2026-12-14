@@ -4,6 +4,8 @@ pub mod git;
 pub mod governor;
 pub mod hub;
 pub mod ledger;
+#[cfg(test)]
+mod model_check;
 pub mod quota;
 pub mod spellcaster;
 pub mod voice;

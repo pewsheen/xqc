@@ -1,5 +1,6 @@
 pub mod app;
 pub mod daemon_bridge;
+pub mod icons;
 pub mod state;
 pub mod terminal;
 pub mod theme;
