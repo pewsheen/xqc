@@ -130,9 +130,7 @@ fn is_real_dir(path: &Path) -> bool {
 fn is_real_file_within_limit(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| {
-            !m.file_type().is_symlink()
-                && m.file_type().is_file()
-                && m.len() <= MAX_SYNC_FILE_BYTES
+            !m.file_type().is_symlink() && m.file_type().is_file() && m.len() <= MAX_SYNC_FILE_BYTES
         })
         .unwrap_or(false)
 }
@@ -562,10 +560,8 @@ mod tests {
         // External secret symlink must NOT have been copied to any provider.
         for provider in TARGET_SYNC_PROVIDERS {
             assert!(
-                std::fs::symlink_metadata(
-                    root.join(provider).join("skills/safe-skill/leak.txt")
-                )
-                .is_err()
+                std::fs::symlink_metadata(root.join(provider).join("skills/safe-skill/leak.txt"))
+                    .is_err()
             );
             assert!(
                 std::fs::symlink_metadata(root.join(provider).join("skills/ext-skill")).is_err()

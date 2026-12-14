@@ -653,7 +653,8 @@ pub async fn run_doctor_with_backend<B: DaemonBackend>(
         ..Default::default()
     };
 
-    let ping_res = tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(DaemonRequest::Ping)).await;
+    let ping_res =
+        tokio::time::timeout(DAEMON_RPC_TIMEOUT, backend.call(DaemonRequest::Ping)).await;
     let mut daemon_providers: Option<Vec<ProviderStatus>> = None;
 
     match ping_res {

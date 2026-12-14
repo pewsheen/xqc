@@ -769,7 +769,10 @@ mod tests {
             extra_env: vec![],
         };
         let flag_args = CodexAdapter::build_args(&flag_like_req);
-        let sep_idx = flag_args.iter().position(|a| a == "--").expect("missing --");
+        let sep_idx = flag_args
+            .iter()
+            .position(|a| a == "--")
+            .expect("missing --");
         assert_eq!(
             &flag_args[sep_idx + 1..],
             &["-c", "--dangerously-bypass-approvals-and-sandbox"]

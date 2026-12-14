@@ -42,6 +42,8 @@ impl ClaudeAdapter {
             "--output-format".to_string(),
             "stream-json".to_string(),
             "--verbose".to_string(),
+            "--permission-mode".to_string(),
+            "acceptEdits".to_string(),
         ];
         if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push("--model".to_string());
@@ -652,6 +654,8 @@ mod tests {
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--permission-mode",
+                "acceptEdits",
                 "--model",
                 "claude-opus-4",
                 "--resume",

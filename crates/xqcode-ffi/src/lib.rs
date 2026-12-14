@@ -1,11 +1,31 @@
 use std::sync::Arc;
 use uuid::Uuid;
 use xqcode_proto::{
-    AgentKind, AgentState, DaemonRequest, OscEvent, OscStreamParser, QuotaPolicy, RpcEnvelope,
-    SessionInfo, SessionMode,
+    AgentKind, AgentState, DaemonRequest, OneForAllConfig, OscEvent, OscStreamParser, QuotaPolicy,
+    RpcEnvelope, SessionInfo, SessionMode,
 };
 
 uniffi::setup_scaffolding!();
+
+/// Maximum accepted pairing URI length (mirrors `xqcode_core::pairing`).
+const MAX_PAIRING_URI_LEN: usize = 2048;
+/// Maximum decoded length of any single pairing URI field.
+const MAX_PAIRING_FIELD_LEN: usize = 512;
+/// HTTP path on the paired host that redeems a single-use pairing token.
+pub const PAIR_REDEEM_PATH: &str = "/api/v1/pair/redeem";
+
+/// Decoded `xqcode://pair?...` QR payload, ready for the mobile pairing flow.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePairingConfig {
+    pub host_name: String,
+    /// Base URL of the host's mobile/fleet HTTP API (e.g. `http://studio.tailnet.ts.net:7500`).
+    pub endpoint: String,
+    /// Single-use pairing token to POST to `redeem_url`.
+    pub token: String,
+    pub expires_at_unix: i64,
+    /// Fully-qualified `POST` URL for redeeming the token (`{endpoint}/api/v1/pair/redeem`).
+    pub redeem_url: String,
+}
 
 /// Mobile-optimized session summary for SwiftUI and Jetpack Compose Attention Inbox views.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -173,6 +193,327 @@ impl XqcodeMobileBridge {
 
         Ok(serde_json::to_string(&envelope)?)
     }
+
+    /// Strictly parse a scanned `xqcode://pair?host=..&endpoint=..&token=..&exp=..` URI.
+    /// Rejects malformed, duplicate/unknown parameters, unsafe characters, non-HTTP endpoints,
+    /// and already-expired tickets.
+    pub fn parse_pairing_uri(&self, uri: String) -> Result<MobilePairingConfig, MobileFfiError> {
+        parse_pairing_uri_at(&uri, unix_now())
+    }
+
+    /// Build a serialized `RpcEnvelope` JSON string for `DaemonRequest::RedeemPairingTicket`.
+    pub fn build_redeem_pairing_rpc(
+        &self,
+        req_id: u64,
+        token: String,
+        device_name: String,
+        platform: String,
+    ) -> Result<String, MobileFfiError> {
+        let token = token.trim().to_string();
+        validate_pairing_token(&token)?;
+        let device_name = non_empty_field("device_name", &device_name, 128)?;
+        let platform = non_empty_field("platform", &platform, 64)?;
+        envelope_json(
+            req_id,
+            DaemonRequest::RedeemPairingTicket {
+                token,
+                device_name,
+                platform,
+            },
+        )
+    }
+
+    /// Build a serialized `RpcEnvelope` JSON string for `DaemonRequest::GetOrCreateAssistant`
+    /// (the Shepherd app-wide assistant). Empty strings are treated as "use daemon defaults".
+    pub fn build_assistant_rpc(
+        &self,
+        req_id: u64,
+        workspace_path: Option<String>,
+        agent: Option<String>,
+    ) -> Result<String, MobileFfiError> {
+        let workspace_path = workspace_path.filter(|p| !p.trim().is_empty());
+        let agent = agent
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| parse_agent_kind(&a))
+            .transpose()?;
+        envelope_json(
+            req_id,
+            DaemonRequest::GetOrCreateAssistant {
+                workspace_path,
+                agent,
+                model: None,
+            },
+        )
+    }
+
+    /// Build a serialized `RpcEnvelope` JSON string for `DaemonRequest::SetSessionPartyMode`.
+    pub fn build_set_party_mode_rpc(
+        &self,
+        req_id: u64,
+        session_id: String,
+        enabled: bool,
+    ) -> Result<String, MobileFfiError> {
+        let session_id = parse_session_id(&session_id)?;
+        envelope_json(
+            req_id,
+            DaemonRequest::SetSessionPartyMode {
+                session_id,
+                enabled,
+            },
+        )
+    }
+
+    /// Build a serialized `RpcEnvelope` JSON string for `DaemonRequest::ListProjects`.
+    pub fn build_list_projects_rpc(&self, req_id: u64) -> Result<String, MobileFfiError> {
+        envelope_json(req_id, DaemonRequest::ListProjects)
+    }
+
+    /// Build a One-for-All RPC: `GetOneForAllConfig` when `config_json` is `None`/blank, otherwise
+    /// `SetOneForAllConfig` with the given `OneForAllConfig` JSON.
+    pub fn build_one_for_all_rpc(
+        &self,
+        req_id: u64,
+        config_json: Option<String>,
+    ) -> Result<String, MobileFfiError> {
+        let request = match config_json.filter(|c| !c.trim().is_empty()) {
+            None => DaemonRequest::GetOneForAllConfig,
+            Some(raw) => DaemonRequest::SetOneForAllConfig {
+                config: serde_json::from_str::<OneForAllConfig>(&raw)?,
+            },
+        };
+        envelope_json(req_id, request)
+    }
+
+    /// Clean up raw on-device speech-to-text "slop" before sending it as a prompt: collapses
+    /// whitespace and applies xQcode's Spellcaster dictation fixes (`astrid` -> `Astra'd`,
+    /// `aggy` -> `agy`, `cloud code` -> `Claude Code`). The daemon re-runs full Spellcaster.
+    pub fn normalize_voice_slop_prompt(&self, transcript: String) -> String {
+        normalize_voice_slop(&transcript)
+    }
+}
+
+fn envelope_json(req_id: u64, request: DaemonRequest) -> Result<String, MobileFfiError> {
+    Ok(serde_json::to_string(&RpcEnvelope {
+        id: req_id,
+        request,
+    })?)
+}
+
+fn invalid(message: impl Into<String>) -> MobileFfiError {
+    MobileFfiError::InvalidInput {
+        message: message.into(),
+    }
+}
+
+fn non_empty_field(name: &str, raw: &str, max_len: usize) -> Result<String, MobileFfiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "{name} must be 1..={max_len} bytes without control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn is_shell_metachar(c: char) -> bool {
+    matches!(
+        c,
+        ';' | '|' | '`' | '$' | '<' | '>' | '(' | ')' | '{' | '}' | '\\' | '\'' | '"' | '!'
+    )
+}
+
+fn is_forbidden_decoded(c: char) -> bool {
+    c.is_control() || is_shell_metachar(c) || matches!(c, '&' | '*' | '?' | '#')
+}
+
+fn validate_pairing_token(token: &str) -> Result<(), MobileFfiError> {
+    if token.is_empty()
+        || token.len() > MAX_PAIRING_FIELD_LEN
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(invalid(
+            "pairing token is empty, too long, or has forbidden characters",
+        ));
+    }
+    Ok(())
+}
+
+fn percent_decode(raw: &str) -> Result<String, MobileFfiError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = bytes
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or_else(|| invalid("malformed percent-encoding in pairing URI"))?;
+                out.push(hex);
+                i += 3;
+            }
+            b'+' => {
+                return Err(invalid("`+` is not allowed in pairing URI; use %20"));
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| invalid("pairing URI field is not valid UTF-8"))
+}
+
+fn parse_pairing_uri_at(uri: &str, now_unix: i64) -> Result<MobilePairingConfig, MobileFfiError> {
+    if uri.is_empty() || uri.len() > MAX_PAIRING_URI_LEN {
+        return Err(invalid("pairing URI is empty or exceeds maximum length"));
+    }
+    if uri
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || is_shell_metachar(c))
+    {
+        return Err(invalid(
+            "pairing URI contains control, whitespace, or shell metacharacters",
+        ));
+    }
+    let query = uri
+        .strip_prefix("xqcode://pair?")
+        .filter(|q| !q.is_empty())
+        .ok_or_else(|| invalid("pairing URI must use the `xqcode://pair?...` scheme"))?;
+
+    let (mut host, mut endpoint, mut token, mut exp) = (None, None, None, None);
+    for pair in query.split('&') {
+        let (raw_k, raw_v) = pair
+            .split_once('=')
+            .ok_or_else(|| invalid("malformed query parameter in pairing URI"))?;
+        let key = percent_decode(raw_k)?;
+        let value = percent_decode(raw_v)?;
+        let slot = match key.as_str() {
+            "host" => &mut host,
+            "endpoint" => &mut endpoint,
+            "token" => &mut token,
+            "exp" => &mut exp,
+            other => {
+                return Err(invalid(format!(
+                    "unexpected query parameter `{other}` in pairing URI"
+                )));
+            }
+        };
+        if slot.replace(value).is_some() {
+            return Err(invalid(format!(
+                "duplicate `{key}` parameter in pairing URI"
+            )));
+        }
+    }
+
+    let host_name = host.ok_or_else(|| invalid("missing `host` in pairing URI"))?;
+    let endpoint = endpoint.ok_or_else(|| invalid("missing `endpoint` in pairing URI"))?;
+    let token = token.ok_or_else(|| invalid("missing `token` in pairing URI"))?;
+    let exp = exp.ok_or_else(|| invalid("missing `exp` in pairing URI"))?;
+
+    if host_name.trim().is_empty()
+        || host_name.len() > MAX_PAIRING_FIELD_LEN
+        || host_name.chars().any(is_forbidden_decoded)
+    {
+        return Err(invalid(
+            "pairing `host` is empty, too long, or has forbidden characters",
+        ));
+    }
+    if endpoint.len() > MAX_PAIRING_FIELD_LEN
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || is_forbidden_decoded(c))
+    {
+        return Err(invalid(
+            "pairing `endpoint` is too long or has forbidden characters",
+        ));
+    }
+    let endpoint = endpoint.trim_end_matches('/').to_string();
+    let authority = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .unwrap_or_default();
+    if authority.is_empty() || authority.contains('/') || authority.contains('@') {
+        return Err(invalid(
+            "pairing `endpoint` must be an http(s)://host[:port] base URL",
+        ));
+    }
+    validate_pairing_token(&token)?;
+
+    let expires_at_unix: i64 = exp
+        .parse()
+        .ok()
+        .filter(|ts| *ts >= 0)
+        .ok_or_else(|| invalid("invalid `exp` unix timestamp in pairing URI"))?;
+    if expires_at_unix <= now_unix {
+        return Err(invalid(
+            "pairing ticket has expired; generate a new QR code",
+        ));
+    }
+
+    Ok(MobilePairingConfig {
+        redeem_url: format!("{endpoint}{PAIR_REDEEM_PATH}"),
+        host_name,
+        endpoint,
+        token,
+        expires_at_unix,
+    })
+}
+
+/// Spellcaster dictation fixes (kept in sync with `xqcode_core::spellcaster::dictation_rules`).
+const DICTATION_FIXES: &[(&str, &str)] = &[
+    ("astrid", "Astra'd"),
+    ("aggy", "agy"),
+    ("cloud code", "Claude Code"),
+];
+
+fn normalize_voice_slop(transcript: &str) -> String {
+    let mut text = transcript.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (needle, replacement) in DICTATION_FIXES {
+        text = replace_word_ci(&text, needle, replacement);
+    }
+    text
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Case-insensitive, word-boundary-aware replacement of an ASCII `needle_lower`.
+fn replace_word_ci(input: &str, needle_lower: &str, replacement: &str) -> String {
+    // ASCII lowercasing preserves byte offsets, so match positions map 1:1 onto `input`.
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let (mut last, mut search) = (0, 0);
+    while let Some(rel) = lower[search..].find(needle_lower) {
+        let start = search + rel;
+        let end = start + needle_lower.len();
+        let before_ok = input[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        let after_ok = input[end..].chars().next().is_none_or(|c| !is_word_char(c));
+        if before_ok && after_ok {
+            out.push_str(&input[last..start]);
+            out.push_str(replacement);
+            last = end;
+            search = end;
+        } else {
+            // `needle_lower` is ASCII, so `start + 1` is always a char boundary.
+            search = start + 1;
+        }
+    }
+    out.push_str(&input[last..]);
+    out
 }
 
 fn session_to_mobile_summary(session: SessionInfo) -> MobileSessionSummary {
@@ -582,5 +923,201 @@ mod tests {
             bad_approve_sid,
             MobileFfiError::InvalidSessionId { .. }
         ));
+    }
+
+    const FUTURE_EXP: i64 = 4_102_444_800; // 2100-01-01
+
+    fn pairing_uri(host: &str, endpoint: &str, token: &str, exp: i64) -> String {
+        format!("xqcode://pair?host={host}&endpoint={endpoint}&token={token}&exp={exp}")
+    }
+
+    #[test]
+    fn parses_valid_pairing_uri_into_mobile_config() {
+        let bridge = XqcodeMobileBridge::new();
+        let uri = pairing_uri(
+            "studio%20mac",
+            "http%3A%2F%2Fstudio.tailnet.ts.net%3A7500%2F",
+            "abc123_XYZ-09",
+            FUTURE_EXP,
+        );
+        let cfg = bridge.parse_pairing_uri(uri).expect("valid pairing URI");
+        assert_eq!(
+            cfg,
+            MobilePairingConfig {
+                host_name: "studio mac".into(),
+                endpoint: "http://studio.tailnet.ts.net:7500".into(),
+                token: "abc123_XYZ-09".into(),
+                expires_at_unix: FUTURE_EXP,
+                redeem_url: "http://studio.tailnet.ts.net:7500/api/v1/pair/redeem".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_unsafe_and_expired_pairing_uris() {
+        let ep = "http%3A%2F%2F127.0.0.1%3A7500";
+        let cases = [
+            String::new(),
+            "https://evil.example/pair?token=x".to_string(),
+            "xqcode://pair?".to_string(),
+            pairing_uri("h", ep, "tok", FUTURE_EXP) + "&extra=1",
+            pairing_uri("h", ep, "tok", FUTURE_EXP) + "&token=again",
+            format!("xqcode://pair?host=h&endpoint={ep}&exp={FUTURE_EXP}"),
+            pairing_uri("h", ep, "tok%3Bid", FUTURE_EXP),
+            pairing_uri("h%26x", ep, "tok", FUTURE_EXP),
+            pairing_uri("h", "ftp%3A%2F%2Fhost", "tok", FUTURE_EXP),
+            pairing_uri("h", "http%3A%2F%2Fu%40host", "tok", FUTURE_EXP),
+            pairing_uri("h", "http%3A%2F%2Fhost%2Fpath", "tok", FUTURE_EXP),
+            pairing_uri("h", ep, "tok", 1_000),
+            pairing_uri("h", ep, "tok", -5),
+            pairing_uri("h", ep, "tok", FUTURE_EXP).replace("exp=", "exp=x"),
+            pairing_uri("h;id", ep, "tok", FUTURE_EXP),
+            pairing_uri("h", ep, "t%ZZ", FUTURE_EXP),
+            pairing_uri("h+x", ep, "tok", FUTURE_EXP),
+            pairing_uri("h", ep, "tok", FUTURE_EXP).replace("host=h", "host=h x"),
+            format!(
+                "xqcode://pair?host=h&endpoint={ep}&token={}&exp={FUTURE_EXP}",
+                "a".repeat(600)
+            ),
+        ];
+        for uri in cases {
+            let err = parse_pairing_uri_at(&uri, 2_000_000_000).unwrap_err();
+            assert!(
+                matches!(err, MobileFfiError::InvalidInput { .. }),
+                "expected InvalidInput for `{uri}`, got {err:?}"
+            );
+        }
+        // Expiry is evaluated against the supplied clock.
+        assert!(parse_pairing_uri_at(&pairing_uri("h", ep, "tok", 100), 99).is_ok());
+        assert!(parse_pairing_uri_at(&pairing_uri("h", ep, "tok", 100), 100).is_err());
+    }
+
+    #[test]
+    fn builds_phase3_rpc_envelopes() {
+        let bridge = XqcodeMobileBridge::new();
+        let sid = "01950000-0000-7000-8000-000000000042";
+
+        let env: RpcEnvelope = serde_json::from_str(
+            &bridge
+                .build_redeem_pairing_rpc(1, " tok_1 ".into(), " Pixel 9 ".into(), "android".into())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(env.id, 1);
+        assert_eq!(
+            env.request,
+            DaemonRequest::RedeemPairingTicket {
+                token: "tok_1".into(),
+                device_name: "Pixel 9".into(),
+                platform: "android".into(),
+            }
+        );
+        assert!(
+            bridge
+                .build_redeem_pairing_rpc(2, "bad token".into(), "x".into(), "ios".into())
+                .is_err()
+        );
+        assert!(
+            bridge
+                .build_redeem_pairing_rpc(2, "tok".into(), "  ".into(), "ios".into())
+                .is_err()
+        );
+
+        let env: RpcEnvelope = serde_json::from_str(
+            &bridge
+                .build_assistant_rpc(3, Some("/repo".into()), Some("claude".into()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            env.request,
+            DaemonRequest::GetOrCreateAssistant {
+                workspace_path: Some("/repo".into()),
+                agent: Some(AgentKind::Claude),
+                model: None,
+            }
+        );
+        let env: RpcEnvelope = serde_json::from_str(
+            &bridge
+                .build_assistant_rpc(4, Some(" ".into()), Some(String::new()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            env.request,
+            DaemonRequest::GetOrCreateAssistant {
+                workspace_path: None,
+                agent: None,
+                model: None,
+            }
+        );
+        assert!(matches!(
+            bridge.build_assistant_rpc(5, None, Some("nope".into())),
+            Err(MobileFfiError::InvalidAgent { .. })
+        ));
+
+        let env: RpcEnvelope = serde_json::from_str(
+            &bridge
+                .build_set_party_mode_rpc(6, sid.into(), true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            env.request,
+            DaemonRequest::SetSessionPartyMode {
+                session_id: Uuid::parse_str(sid).unwrap(),
+                enabled: true,
+            }
+        );
+        assert!(matches!(
+            bridge.build_set_party_mode_rpc(7, "x".into(), false),
+            Err(MobileFfiError::InvalidSessionId { .. })
+        ));
+
+        let env: RpcEnvelope =
+            serde_json::from_str(&bridge.build_list_projects_rpc(8).unwrap()).unwrap();
+        assert_eq!(env.request, DaemonRequest::ListProjects);
+
+        let env: RpcEnvelope =
+            serde_json::from_str(&bridge.build_one_for_all_rpc(9, None).unwrap()).unwrap();
+        assert_eq!(env.request, DaemonRequest::GetOneForAllConfig);
+        let cfg = OneForAllConfig {
+            share_memory: false,
+            ..OneForAllConfig::default()
+        };
+        let env: RpcEnvelope = serde_json::from_str(
+            &bridge
+                .build_one_for_all_rpc(10, Some(serde_json::to_string(&cfg).unwrap()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            env.request,
+            DaemonRequest::SetOneForAllConfig { config: cfg }
+        );
+        assert!(matches!(
+            bridge.build_one_for_all_rpc(11, Some("{not json".into())),
+            Err(MobileFfiError::Json { .. })
+        ));
+    }
+
+    #[test]
+    fn normalizes_voice_slop_with_word_boundaries() {
+        let bridge = XqcodeMobileBridge::new();
+        assert_eq!(
+            bridge.normalize_voice_slop_prompt(
+                "  ASTRID   swarm it harder\n with Cloud  Code ".into()
+            ),
+            "Astra'd swarm it harder with Claude Code"
+        );
+        assert_eq!(
+            bridge.normalize_voice_slop_prompt("ask aggy, not shaggy or astrids".into()),
+            "ask agy, not shaggy or astrids"
+        );
+        assert_eq!(bridge.normalize_voice_slop_prompt("   ".into()), "");
+        assert_eq!(
+            bridge.normalize_voice_slop_prompt("café astrid ☕".into()),
+            "café Astra'd ☕"
+        );
     }
 }

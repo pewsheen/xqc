@@ -1,7 +1,8 @@
+use crate::pairing::{PairedDevice, VoiceCaptureStatus};
 use crate::session::{
     AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig,
-    RemoteTransport, SessionId, SessionInfo, SessionMode, UsageTelemetry,
+    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig, RemoteTransport,
+    SessionId, SessionInfo, SessionMode, UsageTelemetry,
 };
 use crate::swarm::{HandoffPacket, SwarmId, SwarmPattern, SwarmRun};
 use chrono::{DateTime, Utc};
@@ -172,6 +173,10 @@ pub enum DaemonRequest {
         session_id: SessionId,
         mode: KnowledgeMode,
     },
+    SetSessionPartyMode {
+        session_id: SessionId,
+        enabled: bool,
+    },
     GetOneForAllConfig,
     SetOneForAllConfig {
         config: OneForAllConfig,
@@ -198,6 +203,36 @@ pub enum DaemonRequest {
     },
     DeleteMemory {
         id: Uuid,
+    },
+    CreatePairingTicket {
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    RedeemPairingTicket {
+        token: String,
+        device_name: String,
+        platform: String,
+    },
+    ListPairedDevices,
+    RevokePairedDevice {
+        device_id: Uuid,
+    },
+    VoiceStatus,
+    StartVoiceCapture,
+    StopVoiceCapture {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        auto_send: bool,
+    },
+    TranscribeVoiceFile {
+        audio_path: String,
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        auto_send: bool,
     },
 }
 
@@ -279,6 +314,18 @@ pub enum DaemonEvent {
     },
     MemoryDeleted {
         id: Uuid,
+    },
+    PairedDevicesUpdated {
+        devices: Vec<PairedDevice>,
+    },
+    VoiceCaptureStateChanged {
+        status: VoiceCaptureStatus,
+    },
+    VoiceTranscriptReady {
+        raw_transcript: String,
+        normalized_prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
     },
 }
 

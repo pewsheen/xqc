@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use gpui::{
-    App, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions,
-    WindowBounds, WindowHandle, WindowOptions, actions, point, prelude::*, px, size,
+    App, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowOptions, actions, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use xqcode_desktop::{
@@ -23,6 +23,7 @@ actions!(
         FocusNextPane,
         FocusPrevPane,
         EqualizeSplits,
+        ToggleVoiceCapture,
     ]
 );
 
@@ -72,7 +73,7 @@ fn open_or_focus_main_window(cx: &mut App, open_settings_after: bool) {
     );
     cx.spawn(async move |cx| {
         if let Ok(handle) = task.await {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 cx.set_global(GlobalMainWindow(Some(handle)));
             });
             if let Ok(cmd_path) = std::env::var("XQCODE_TLA_CMD_FILE")
@@ -103,9 +104,7 @@ fn open_or_focus_main_window(cx: &mut App, open_settings_after: bool) {
                     if let Some(ref sp) = state_path
                         && (ran_any || !std::path::Path::new(sp).exists())
                     {
-                        let snap = handle
-                            .read_with(cx, |app, _| app.tla_state_snapshot())
-                            .ok();
+                        let snap = handle.read_with(cx, |app, _| app.tla_state_snapshot()).ok();
                         if let Some(val) = snap
                             && let Ok(text) = serde_json::to_string_pretty(&val)
                         {
@@ -116,7 +115,7 @@ fn open_or_focus_main_window(cx: &mut App, open_settings_after: bool) {
                         }
                     }
                     if should_quit {
-                        let _ = cx.update(|cx| cx.quit());
+                        cx.update(|cx| cx.quit());
                         break;
                     }
                 }
@@ -181,7 +180,7 @@ fn main() {
             cx.set_global(GlobalTray(handle));
             cx.spawn(async move |cx| {
                 while let Some(cmd) = tray_rx.next().await {
-                    let _ = cx.update(|cx| match cmd {
+                    cx.update(|cx| match cmd {
                         TrayCommand::ShowWindow => {
                             open_or_focus_main_window(cx, false);
                         }
@@ -254,6 +253,13 @@ fn main() {
                 });
             }
         });
+        cx.on_action(|_: &ToggleVoiceCapture, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.toggle_voice_capture(cx);
+                });
+            }
+        });
 
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
@@ -265,6 +271,7 @@ fn main() {
             KeyBinding::new("cmd-]", FocusNextPane, None),
             KeyBinding::new("cmd-[", FocusPrevPane, None),
             KeyBinding::new("cmd-shift-=", EqualizeSplits, None),
+            KeyBinding::new("cmd-shift-v", ToggleVoiceCapture, None),
         ]);
 
         // Closing the window only hides the foreground UI; xQcode stays alive in the menu bar.
@@ -285,7 +292,11 @@ fn main() {
                 MenuItem::action("Quit xQcode (Keep Daemon)", Quit),
                 MenuItem::action("Quit Completely (App + Daemon)", QuitCompletely),
             ]),
-            Menu::new("File").items([MenuItem::action("Close Window to Menu Bar", CloseWindow)]),
+            Menu::new("File").items([
+                MenuItem::action("Close Window to Menu Bar", CloseWindow),
+                MenuItem::separator(),
+                MenuItem::action("Voice Push-to-Talk", ToggleVoiceCapture),
+            ]),
             Menu::new("Pane").items([
                 MenuItem::action("Split Pane Right", SplitPaneRight),
                 MenuItem::action("Split Pane Down", SplitPaneDown),

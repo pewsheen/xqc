@@ -7,7 +7,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use uuid::Uuid;
 use xqcode_proto::{
     AgentKind, AgentState, ChatMessage, ChatRole, DaemonRequest, KnowledgeMode, OneForAllConfig,
@@ -220,7 +222,9 @@ fn parse_swarm_pattern(raw: &str) -> std::result::Result<SwarmPattern, String> {
         "tournament" | "best_of_n" | "best-of-n" | "megacook" => {
             Ok(SwarmPattern::TournamentBestOfN { versions: 3 })
         }
-        "rat" | "fuzz" | "adversarial_rat_fuzz" => Ok(SwarmPattern::AdversarialRatFuzz { seeds: 5 }),
+        "rat" | "fuzz" | "adversarial_rat_fuzz" => {
+            Ok(SwarmPattern::AdversarialRatFuzz { seeds: 5 })
+        }
         "redteam" | "red_team" | "red-team" | "cross_model_red_team" => {
             Ok(SwarmPattern::CrossModelRedTeam)
         }
@@ -339,6 +343,18 @@ fn optional_usize(args: &Map<String, Value>, key: &str) -> Result<Option<usize>>
     }
 }
 
+fn optional_positive_u64(args: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => bail!("parameter '{key}' must be at least 1"),
+            Some(v) => Ok(Some(v)),
+            None => bail!("parameter '{key}' must be a positive integer"),
+        },
+        Some(_) => bail!("parameter '{key}' must be a positive integer"),
+    }
+}
+
 fn required_uuid(args: &Map<String, Value>, key: &str) -> Result<Uuid> {
     let raw = required_non_empty_str(args, key)?;
     Uuid::parse_str(raw.trim()).map_err(|e| anyhow!("invalid UUID for parameter '{key}': {e}"))
@@ -348,10 +364,11 @@ fn optional_uuid(args: &Map<String, Value>, key: &str) -> Result<Option<Uuid>> {
     match optional_str(args, key)? {
         None => Ok(None),
         Some(raw) if raw.trim().is_empty() => Ok(None),
-        Some(raw) => Ok(Some(
-            Uuid::parse_str(raw.trim())
-                .map_err(|e| anyhow!("invalid UUID for parameter '{key}': {e}"))?,
-        )),
+        Some(raw) => {
+            Ok(Some(Uuid::parse_str(raw.trim()).map_err(|e| {
+                anyhow!("invalid UUID for parameter '{key}': {e}")
+            })?))
+        }
     }
 }
 
@@ -434,12 +451,10 @@ pub fn extract_session_info(data: &Value) -> Result<SessionInfo> {
 
 pub fn extract_chat_messages(data: &Value) -> Result<Vec<ChatMessage>> {
     if data.is_array() {
-        return serde_json::from_value(data.clone())
-            .context("failed to decode chat messages list");
+        return serde_json::from_value(data.clone()).context("failed to decode chat messages list");
     }
     if let Some(inner) = data.get("messages") {
-        return serde_json::from_value(inner.clone())
-            .context("failed to decode 'messages' list");
+        return serde_json::from_value(inner.clone()).context("failed to decode 'messages' list");
     }
     bail!("unexpected chat messages response shape: {data}");
 }
@@ -575,7 +590,7 @@ pub async fn wait_for_session_reply<B: DaemonBackend>(
     }
 }
 
-/// Complete MCP tool catalog (31 tools) for xQcode app control & One-for-All orchestration.
+/// Complete MCP tool catalog (37 tools) for xQcode app control & One-for-All orchestration.
 pub fn tool_definitions() -> Vec<Value> {
     let agent_enum = json!(["agy", "claude", "codex", "pi", "opencode", "shell", "mock"]);
     let knowledge_enum = json!(["one_for_all", "own"]);
@@ -1237,6 +1252,100 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "xqcode_set_party_mode",
+            "description": "Enable or disable Party Mode for a specific thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the thread."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "True to enable Party Mode, false to disable it."
+                    }
+                },
+                "required": ["session_id", "enabled"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_create_pairing_ticket",
+            "description": "Create a single-use pairing ticket (URI + UTF-8 QR code) so a mobile/remote companion device can pair with this xqcd host.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ttl_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional ticket lifetime in seconds (daemon default when omitted)."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional human-readable label for the pairing ticket."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_list_paired_devices",
+            "description": "List companion devices paired with this xqcd host, including revocation status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_revoke_device",
+            "description": "Revoke a paired companion device so it can no longer talk to xqcd.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": {
+                        "type": "string",
+                        "description": "UUID of the paired device to revoke."
+                    }
+                },
+                "required": ["device_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_voice_status",
+            "description": "Inspect the local microphone capture + speech-to-text pipeline status (recording, backend, STT provider availability).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_transcribe_voice",
+            "description": "Transcribe a local audio file with the on-device STT pipeline, returning the raw and normalized transcript; optionally send it as a prompt to a thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "audio_path": {
+                        "type": "string",
+                        "description": "Path to the audio file on the xqcd host."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional UUID of the thread to associate (and send) the transcript to."
+                    },
+                    "auto_send": {
+                        "type": "boolean",
+                        "description": "If true, send the normalized transcript as a prompt to 'session_id' (default: false)."
+                    }
+                },
+                "required": ["audio_path"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1807,6 +1916,48 @@ impl<B: DaemonBackend> McpServer<B> {
                     .call(DaemonRequest::Shutdown { clear_sessions })
                     .await
             }
+            "xqcode_set_party_mode" => {
+                let session_id = required_uuid(args, "session_id")?;
+                let enabled = required_bool(args, "enabled")?;
+                self.backend
+                    .call(DaemonRequest::SetSessionPartyMode {
+                        session_id,
+                        enabled,
+                    })
+                    .await
+            }
+            "xqcode_create_pairing_ticket" => {
+                let ttl_secs = optional_positive_u64(args, "ttl_secs")?;
+                let label = optional_str(args, "label")?.filter(|l| !l.trim().is_empty());
+                self.backend
+                    .call(DaemonRequest::CreatePairingTicket { ttl_secs, label })
+                    .await
+            }
+            "xqcode_list_paired_devices" => {
+                self.backend.call(DaemonRequest::ListPairedDevices).await
+            }
+            "xqcode_revoke_device" => {
+                let device_id = required_uuid(args, "device_id")?;
+                self.backend
+                    .call(DaemonRequest::RevokePairedDevice { device_id })
+                    .await
+            }
+            "xqcode_voice_status" => self.backend.call(DaemonRequest::VoiceStatus).await,
+            "xqcode_transcribe_voice" => {
+                let audio_path = required_non_empty_str(args, "audio_path")?;
+                let session_id = optional_uuid(args, "session_id")?;
+                let auto_send = optional_bool(args, "auto_send")?.unwrap_or(false);
+                if auto_send && session_id.is_none() {
+                    bail!("parameter 'auto_send' requires 'session_id'");
+                }
+                self.backend
+                    .call(DaemonRequest::TranscribeVoiceFile {
+                        audio_path,
+                        session_id,
+                        auto_send,
+                    })
+                    .await
+            }
             other => bail!("Unknown tool: {other}"),
         }
     }
@@ -1941,8 +2092,7 @@ async fn read_rpc_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Optio
                 .read_exact(&mut body)
                 .await
                 .context("failed to read Content-Length framed MCP body")?;
-            let payload =
-                String::from_utf8(body).context("MCP framed body was not valid UTF-8")?;
+            let payload = String::from_utf8(body).context("MCP framed body was not valid UTF-8")?;
             return Ok(Some(payload));
         }
 
@@ -2043,7 +2193,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_exposes_all_31_tools_with_valid_schemas() {
+    async fn tools_list_exposes_all_37_tools_with_valid_schemas() {
         let mut server = McpServer::new(MockDaemon::empty());
         let resp = server
             .handle_raw(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
@@ -2053,7 +2203,7 @@ mod tests {
         let tools = resp["result"]["tools"]
             .as_array()
             .expect("tools must be an array");
-        assert_eq!(tools.len(), 31, "expected exactly 31 MCP tools");
+        assert_eq!(tools.len(), 37, "expected exactly 37 MCP tools");
 
         let expected: HashSet<&str> = [
             "xqcode_status",
@@ -2087,6 +2237,12 @@ mod tests {
             "xqcode_list_skills",
             "xqcode_sync_skills",
             "xqcode_shutdown",
+            "xqcode_set_party_mode",
+            "xqcode_create_pairing_ticket",
+            "xqcode_list_paired_devices",
+            "xqcode_revoke_device",
+            "xqcode_voice_status",
+            "xqcode_transcribe_voice",
         ]
         .into_iter()
         .collect();
@@ -2337,17 +2493,17 @@ mod tests {
         expected_cfg.agent_modes = BTreeMap::from([("codex".to_string(), KnowledgeMode::Own)]);
 
         let mut server = McpServer::new(MockDaemon::with_responses(vec![
-            Ok(json!({ "ok": true })),                                 // create_project
-            Ok(json!({ "ok": true })),                                 // send_terminal_input
-            Ok(json!({ "session": { "id": assistant_id } })),          // assistant get/create
-            Ok(json!({ "queued": true })),                             // assistant send prompt
-            Ok(serde_json::to_value(&base_cfg).unwrap()),              // set_one_for_all get
-            Ok(serde_json::to_value(&expected_cfg).unwrap()),          // set_one_for_all set
-            Ok(json!({ "ok": true })),                                 // set_knowledge_mode
-            Ok(json!({ "ok": true })),                                 // start_swarm
-            Ok(json!({ "ok": true })),                                 // memory_put
-            Ok(json!({ "ok": true })),                                 // memory_delete
-            Ok(json!({ "ok": true })),                                 // sync_skills
+            Ok(json!({ "ok": true })),                        // create_project
+            Ok(json!({ "ok": true })),                        // send_terminal_input
+            Ok(json!({ "session": { "id": assistant_id } })), // assistant get/create
+            Ok(json!({ "queued": true })),                    // assistant send prompt
+            Ok(serde_json::to_value(&base_cfg).unwrap()),     // set_one_for_all get
+            Ok(serde_json::to_value(&expected_cfg).unwrap()), // set_one_for_all set
+            Ok(json!({ "ok": true })),                        // set_knowledge_mode
+            Ok(json!({ "ok": true })),                        // start_swarm
+            Ok(json!({ "ok": true })),                        // memory_put
+            Ok(json!({ "ok": true })),                        // memory_delete
+            Ok(json!({ "ok": true })),                        // sync_skills
         ]));
 
         let calls = vec![
@@ -3004,7 +3160,9 @@ mod tests {
             Ok(serde_json::to_value(OneForAllConfig::default()).unwrap()),
             Ok(json!([{ "path": "/tmp/p1", "name": "p1" }])),
             Ok(json!([{ "id": Uuid::now_v7() }, { "id": Uuid::now_v7() }])),
-            Ok(json!([{ "id": Uuid::now_v7() }, { "id": Uuid::now_v7() }, { "id": Uuid::now_v7() }])),
+            Ok(
+                json!([{ "id": Uuid::now_v7() }, { "id": Uuid::now_v7() }, { "id": Uuid::now_v7() }]),
+            ),
         ]));
 
         let doc_resp = doc_server
@@ -3054,5 +3212,227 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn tools_call(id: u64, name: &str, arguments: Value) -> String {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn phase3_tool_schemas_are_strict_and_exact() {
+        let tools = tool_definitions();
+        let find = |name: &str| -> Value {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("tool {name} missing"))
+        };
+
+        let cases: [(&str, &[&str], &[&str]); 6] = [
+            (
+                "xqcode_set_party_mode",
+                &["session_id", "enabled"],
+                &["session_id", "enabled"],
+            ),
+            ("xqcode_create_pairing_ticket", &["ttl_secs", "label"], &[]),
+            ("xqcode_list_paired_devices", &[], &[]),
+            ("xqcode_revoke_device", &["device_id"], &["device_id"]),
+            ("xqcode_voice_status", &[], &[]),
+            (
+                "xqcode_transcribe_voice",
+                &["audio_path", "session_id", "auto_send"],
+                &["audio_path"],
+            ),
+        ];
+
+        for (name, props, required) in cases {
+            let schema = find(name)["inputSchema"].clone();
+            assert_eq!(schema["type"], "object", "{name}");
+            assert_eq!(
+                schema["additionalProperties"], false,
+                "{name} must be strict"
+            );
+            let actual_props: HashSet<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let expected_props: HashSet<&str> = props.iter().copied().collect();
+            assert_eq!(actual_props, expected_props, "{name} properties");
+            let actual_required: Vec<&str> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            assert_eq!(actual_required, required.to_vec(), "{name} required");
+        }
+
+        let party = find("xqcode_set_party_mode");
+        assert_eq!(
+            party["inputSchema"]["properties"]["session_id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            party["inputSchema"]["properties"]["enabled"]["type"],
+            "boolean"
+        );
+        let ticket = find("xqcode_create_pairing_ticket");
+        assert_eq!(
+            ticket["inputSchema"]["properties"]["ttl_secs"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            ticket["inputSchema"]["properties"]["ttl_secs"]["minimum"],
+            1
+        );
+        assert_eq!(
+            ticket["inputSchema"]["properties"]["label"]["type"],
+            "string"
+        );
+        let voice = find("xqcode_transcribe_voice");
+        assert_eq!(
+            voice["inputSchema"]["properties"]["audio_path"]["type"],
+            "string"
+        );
+        assert_eq!(
+            voice["inputSchema"]["properties"]["auto_send"]["type"],
+            "boolean"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase3_tools_dispatch_exact_daemon_requests() {
+        let sid = Uuid::now_v7();
+        let did = Uuid::now_v7();
+        let mut server = McpServer::new(MockDaemon::with_responses(vec![
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "pairing_uri": "xqcode://pair?token=t" })),
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "devices": [] })),
+            Ok(json!({ "revoked": true })),
+            Ok(json!({ "recording": false })),
+            Ok(json!({ "raw_transcript": "hi", "normalized_prompt": "Hi" })),
+            Ok(json!({ "raw_transcript": "go", "normalized_prompt": "Go" })),
+        ]));
+
+        let calls = vec![
+            tools_call(
+                1,
+                "xqcode_set_party_mode",
+                json!({ "session_id": sid.to_string(), "enabled": true }),
+            ),
+            tools_call(
+                2,
+                "xqcode_create_pairing_ticket",
+                json!({ "ttl_secs": 300, "label": "iPhone" }),
+            ),
+            tools_call(3, "xqcode_create_pairing_ticket", json!({})),
+            tools_call(4, "xqcode_list_paired_devices", json!({})),
+            tools_call(
+                5,
+                "xqcode_revoke_device",
+                json!({ "device_id": did.to_string() }),
+            ),
+            tools_call(6, "xqcode_voice_status", json!({})),
+            tools_call(
+                7,
+                "xqcode_transcribe_voice",
+                json!({ "audio_path": "/tmp/a.wav" }),
+            ),
+            tools_call(
+                8,
+                "xqcode_transcribe_voice",
+                json!({
+                    "audio_path": "/tmp/b.wav",
+                    "session_id": sid.to_string(),
+                    "auto_send": true
+                }),
+            ),
+        ];
+
+        for call in &calls {
+            let resp = server.handle_raw(call).await.unwrap();
+            assert_eq!(resp["result"]["isError"], false, "call {call} got: {resp}");
+        }
+
+        assert_eq!(
+            server.backend().recorded,
+            vec![
+                DaemonRequest::SetSessionPartyMode {
+                    session_id: sid,
+                    enabled: true,
+                },
+                DaemonRequest::CreatePairingTicket {
+                    ttl_secs: Some(300),
+                    label: Some("iPhone".to_string()),
+                },
+                DaemonRequest::CreatePairingTicket {
+                    ttl_secs: None,
+                    label: None,
+                },
+                DaemonRequest::ListPairedDevices,
+                DaemonRequest::RevokePairedDevice { device_id: did },
+                DaemonRequest::VoiceStatus,
+                DaemonRequest::TranscribeVoiceFile {
+                    audio_path: "/tmp/a.wav".to_string(),
+                    session_id: None,
+                    auto_send: false,
+                },
+                DaemonRequest::TranscribeVoiceFile {
+                    audio_path: "/tmp/b.wav".to_string(),
+                    session_id: Some(sid),
+                    auto_send: true,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn phase3_tools_validate_parameters_before_dispatching() {
+        let sid = Uuid::now_v7().to_string();
+        let mut server = McpServer::new(MockDaemon::empty());
+
+        let bad_calls = vec![
+            tools_call(1, "xqcode_set_party_mode", json!({ "session_id": sid })),
+            tools_call(
+                2,
+                "xqcode_set_party_mode",
+                json!({ "session_id": sid, "enabled": "yes" }),
+            ),
+            tools_call(
+                3,
+                "xqcode_set_party_mode",
+                json!({ "session_id": "nope", "enabled": true }),
+            ),
+            tools_call(4, "xqcode_create_pairing_ticket", json!({ "ttl_secs": 0 })),
+            tools_call(5, "xqcode_create_pairing_ticket", json!({ "ttl_secs": -5 })),
+            tools_call(6, "xqcode_create_pairing_ticket", json!({ "label": 42 })),
+            tools_call(7, "xqcode_revoke_device", json!({})),
+            tools_call(8, "xqcode_revoke_device", json!({ "device_id": "bad" })),
+            tools_call(9, "xqcode_transcribe_voice", json!({})),
+            tools_call(10, "xqcode_transcribe_voice", json!({ "audio_path": "  " })),
+            tools_call(
+                11,
+                "xqcode_transcribe_voice",
+                json!({ "audio_path": "/tmp/a.wav", "auto_send": true }),
+            ),
+            tools_call(
+                12,
+                "xqcode_transcribe_voice",
+                json!({ "audio_path": "/tmp/a.wav", "session_id": "bad" }),
+            ),
+        ];
+
+        for call in &bad_calls {
+            let resp = server.handle_raw(call).await.unwrap();
+            assert_eq!(resp["result"]["isError"], true, "call {call} got: {resp}");
+        }
+        assert!(server.backend().recorded.is_empty());
     }
 }

@@ -12,10 +12,10 @@ use tokio::task::AbortHandle;
 use xqcode_adapters::discovery::find_binary_in_path;
 use xqcode_adapters::{AdapterRegistry, AdapterRunRequest, AgentEvent, build_handoff_packet};
 use xqcode_core::{
-    ArtifactServer, CustomizationHub, GovernorConfig, GovernorDecision, Ledger, QuotaConfig,
-    RetryDecision, SkillEntry, SwarmGovernor, WorktreeHandle, WorktreeManager, evaluate_failure,
-    get_git_diff, inspect_git_status, is_usage_limit_error, normalize_prompt,
-    parse_retry_after_seconds,
+    ArtifactServer, AudioRecorder, CustomizationHub, GovernorConfig, GovernorDecision, Ledger,
+    PairingTicketStore, QuotaConfig, RetryDecision, SkillEntry, SwarmGovernor, SystemAudioRecorder,
+    VoicePipeline, WorktreeHandle, WorktreeManager, evaluate_failure, get_git_diff,
+    inspect_git_status, is_usage_limit_error, normalize_prompt, parse_retry_after_seconds,
 };
 use xqcode_plugins::{OverlayPipeline, discover_antigravity_hooks, discover_plugins};
 use xqcode_proto::{
@@ -26,8 +26,9 @@ use xqcode_proto::{
     UsageTelemetry, WorkerSpec, WorkerState, new_id,
 };
 
+use crate::mobile_http::MobileHttpServer;
 use crate::pty_mux::PtyManager;
-use crate::remote;
+use crate::remote::{self, LocalAdvertHost};
 
 /// Maximum decoded byte length accepted per `DaemonRequest::PtyInput` RPC (64 KiB).
 pub const MAX_PTY_INPUT_BYTES: usize = 64 * 1024;
@@ -45,6 +46,19 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const OVERLAY_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Canonical label for the singleton App Assistant session.
 pub const SHEPHERD_ASSISTANT_LABEL: &str = "Shepherd · App Assistant";
+/// Marker heading of the Party Mode creative directive injected into GUI agent prompts.
+pub const PARTY_MODE_MARKER: &str = "[PARTY MODE · WILD & CREATIVE DIRECTIVE]";
+/// Audio file extensions accepted by `DaemonRequest::TranscribeVoiceFile`.
+const VOICE_FILE_EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "m4a", "ogg", "oga", "opus", "flac", "webm", "aac", "caf",
+];
+
+/// Swappable microphone recorder + STT pipeline (real system backends in production, mocks in tests).
+#[derive(Clone)]
+struct VoiceBackends {
+    recorder: Arc<dyn AudioRecorder>,
+    pipeline: Arc<VoicePipeline>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -119,6 +133,12 @@ pub struct DaemonState {
     closed_sessions: Arc<Mutex<HashSet<SessionId>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    pairing: PairingTicketStore,
+    voice: parking_lot::RwLock<VoiceBackends>,
+    mobile_http: MobileHttpServer,
+    advert_host: tokio::sync::OnceCell<LocalAdvertHost>,
+    /// When `false`, pairing tickets never probe Tailscale and always advertise loopback.
+    tailscale_probe_enabled: AtomicBool,
 }
 
 impl Drop for DaemonState {
@@ -130,6 +150,7 @@ impl Drop for DaemonState {
         }
         self.pty.kill_all();
         self.artifact_server.shutdown();
+        self.mobile_http.shutdown();
     }
 }
 
@@ -163,7 +184,9 @@ impl DaemonState {
                     continue;
                 }
                 let mut needs_upsert = false;
-                if session.role == SessionRole::Assistant && session.label != SHEPHERD_ASSISTANT_LABEL {
+                if session.role == SessionRole::Assistant
+                    && session.label != SHEPHERD_ASSISTANT_LABEL
+                {
                     session.label = SHEPHERD_ASSISTANT_LABEL.to_string();
                     needs_upsert = true;
                 }
@@ -222,6 +245,9 @@ impl DaemonState {
                 .await
                 .context("failed starting artifact preview server")?,
         );
+        let (mobile_http, mobile_listener) = MobileHttpServer::bind_loopback()
+            .await
+            .context("failed starting mobile/fleet HTTP API server")?;
         let governor = SwarmGovernor::new(config.governor_config.clone());
         let quota_config = config.quota_config.clone();
 
@@ -244,7 +270,23 @@ impl DaemonState {
             closed_sessions,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
+            pairing: PairingTicketStore::new(),
+            voice: parking_lot::RwLock::new(VoiceBackends {
+                recorder: Arc::new(SystemAudioRecorder::new()),
+                pipeline: Arc::new(VoicePipeline::with_default_whisper()),
+            }),
+            mobile_http,
+            advert_host: tokio::sync::OnceCell::new(),
+            tailscale_probe_enabled: AtomicBool::new(!cfg!(test)),
         });
+
+        state
+            .mobile_http
+            .serve(mobile_listener, Arc::downgrade(&state));
+        tracing::info!(
+            url = %state.mobile_http.loopback_base_url(),
+            "xqcd mobile/fleet HTTP API listening"
+        );
 
         spawn_quota_retry_loop(&state);
 
@@ -273,6 +315,25 @@ impl DaemonState {
 
     pub fn overlays(&self) -> &Arc<OverlayPipeline> {
         &self.overlays
+    }
+
+    /// Loopback base URL of the authenticated mobile/fleet HTTP API (`http://127.0.0.1:<port>`).
+    pub fn mobile_api_base_url(&self) -> String {
+        self.mobile_http.loopback_base_url()
+    }
+
+    /// Enables/disables Tailscale self-discovery when advertising pairing endpoints.
+    pub fn set_tailscale_probe_enabled(&self, enabled: bool) {
+        self.tailscale_probe_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// Replace the microphone recorder and STT pipeline (used by tests and embedders).
+    pub fn set_voice_backends(&self, recorder: Arc<dyn AudioRecorder>, pipeline: VoicePipeline) {
+        *self.voice.write() = VoiceBackends {
+            recorder,
+            pipeline: Arc::new(pipeline),
+        };
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
@@ -309,6 +370,7 @@ impl DaemonState {
         }
         self.pty.kill_all();
         self.artifact_server.shutdown();
+        self.mobile_http.shutdown();
     }
 
     pub fn shutdown(&self) {
@@ -924,7 +986,289 @@ impl DaemonState {
             ),
 
             DaemonRequest::DeleteMemory { id } => self.delete_memory(id),
+            DaemonRequest::SetSessionPartyMode {
+                session_id,
+                enabled,
+            } => self.set_session_party_mode(session_id, enabled),
+
+            DaemonRequest::CreatePairingTicket { ttl_secs, label } => {
+                self.create_pairing_ticket(ttl_secs, label).await
+            }
+
+            DaemonRequest::RedeemPairingTicket {
+                token,
+                device_name,
+                platform,
+            } => self.redeem_pairing_ticket_rpc(&token, &device_name, &platform),
+
+            DaemonRequest::ListPairedDevices => {
+                let devices = self.ledger.list_paired_devices()?;
+                Ok(serde_json::json!({ "devices": devices }))
+            }
+
+            DaemonRequest::RevokePairedDevice { device_id } => {
+                let revoked = self.ledger.revoke_paired_device(device_id)?;
+                if revoked {
+                    self.emit_paired_devices_updated();
+                }
+                Ok(serde_json::json!({ "revoked": revoked }))
+            }
+
+            DaemonRequest::VoiceStatus => {
+                let status = self.voice_status().await;
+                Ok(serde_json::json!({ "status": status }))
+            }
+
+            DaemonRequest::StartVoiceCapture => self.start_voice_capture().await,
+
+            DaemonRequest::StopVoiceCapture {
+                session_id,
+                auto_send,
+            } => self.stop_voice_capture(session_id, auto_send).await,
+
+            DaemonRequest::TranscribeVoiceFile {
+                audio_path,
+                session_id,
+                auto_send,
+            } => {
+                self.transcribe_voice_file(audio_path, session_id, auto_send)
+                    .await
+            }
         }
+    }
+
+    // --- Party Mode ---
+
+    fn set_session_party_mode(
+        &self,
+        session_id: SessionId,
+        enabled: bool,
+    ) -> Result<serde_json::Value, RpcError> {
+        let mut session = self
+            .ledger
+            .get_session(session_id)?
+            .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
+        session.party_mode = enabled;
+        session.updated_at = Utc::now();
+        self.ledger.upsert_session(&session)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        Ok(serde_json::json!({ "session": session }))
+    }
+
+    // --- Pairing ---
+
+    async fn advertised_host(&self) -> LocalAdvertHost {
+        if !self.tailscale_probe_enabled.load(Ordering::SeqCst) {
+            return remote::loopback_advert_host(&self.config.host_name);
+        }
+        self.advert_host
+            .get_or_init(|| async {
+                let fallback = self.config.host_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    remote::discover_tailscale_local_host(&fallback)
+                })
+                .await
+                .unwrap_or_else(|_| remote::loopback_advert_host(&self.config.host_name))
+            })
+            .await
+            .clone()
+    }
+
+    async fn create_pairing_ticket(
+        self: &Arc<Self>,
+        ttl_secs: Option<u64>,
+        label: Option<String>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let advert = self.advertised_host().await;
+        let endpoint = self
+            .mobile_http
+            .advertised_base_url(&advert, Arc::downgrade(self))
+            .await;
+        let ticket = self
+            .pairing
+            .create_ticket(&advert.host_name, &endpoint, ttl_secs)?;
+        tracing::info!(
+            ticket_id = %ticket.ticket_id,
+            endpoint = %ticket.endpoint,
+            expires_at = %ticket.expires_at,
+            label = label.as_deref().unwrap_or(""),
+            "created single-use pairing ticket"
+        );
+        Ok(serde_json::json!({ "ticket": ticket }))
+    }
+
+    fn redeem_pairing_ticket_rpc(
+        &self,
+        token: &str,
+        device_name: &str,
+        platform: &str,
+    ) -> Result<serde_json::Value, RpcError> {
+        let (device, bearer_token, token_hash) = self
+            .pairing
+            .redeem_ticket(token, device_name, platform, Utc::now())
+            .map_err(|err| RpcError::unauthorized(format!("pairing redemption rejected: {err}")))?;
+        self.ledger.upsert_paired_device(&device, &token_hash)?;
+        tracing::info!(
+            device_id = %device.device_id,
+            platform = %device.platform,
+            "paired new companion device"
+        );
+        self.emit_paired_devices_updated();
+        Ok(serde_json::json!({ "device": device, "bearer_token": bearer_token }))
+    }
+
+    /// Redeems a pairing ticket for the HTTP API, returning `(http_status, message)` on failure.
+    pub(crate) fn redeem_pairing_ticket(
+        &self,
+        token: &str,
+        device_name: &str,
+        platform: &str,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        self.redeem_pairing_ticket_rpc(token, device_name, platform)
+            .map_err(|err| (u16::try_from(err.code).unwrap_or(500), err.message))
+    }
+
+    fn emit_paired_devices_updated(&self) {
+        match self.ledger.list_paired_devices() {
+            Ok(devices) => {
+                let _ = self
+                    .events_tx
+                    .send(DaemonEvent::PairedDevicesUpdated { devices });
+            }
+            Err(err) => tracing::warn!("failed listing paired devices for event: {err}"),
+        }
+    }
+
+    // --- Voice ---
+
+    fn voice_backends(&self) -> VoiceBackends {
+        self.voice.read().clone()
+    }
+
+    async fn voice_status(&self) -> xqcode_proto::VoiceCaptureStatus {
+        let backends = self.voice_backends();
+        let provider = backends.pipeline.provider();
+        let stt_available = provider.is_available().await;
+        backends.recorder.status(provider.name(), stt_available)
+    }
+
+    async fn emit_voice_state(&self) -> xqcode_proto::VoiceCaptureStatus {
+        let status = self.voice_status().await;
+        let _ = self.events_tx.send(DaemonEvent::VoiceCaptureStateChanged {
+            status: status.clone(),
+        });
+        status
+    }
+
+    async fn start_voice_capture(&self) -> Result<serde_json::Value, RpcError> {
+        let backends = self.voice_backends();
+        backends
+            .recorder
+            .start_recording()
+            .await
+            .map_err(voice_error)?;
+        let status = self.emit_voice_state().await;
+        Ok(serde_json::json!({ "status": status }))
+    }
+
+    async fn stop_voice_capture(
+        self: &Arc<Self>,
+        session_id: Option<SessionId>,
+        auto_send: bool,
+    ) -> Result<serde_json::Value, RpcError> {
+        let backends = self.voice_backends();
+        // `stop_and_transcribe` always deletes the temporary WAV, even when STT fails.
+        let result = backends
+            .pipeline
+            .stop_and_transcribe(&*backends.recorder)
+            .await;
+        let status = self.emit_voice_state().await;
+        let norm = result.map_err(voice_error)?;
+        let mut out = self
+            .finish_voice_transcript(norm, session_id, auto_send)
+            .await?;
+        out["status"] = serde_json::to_value(status)?;
+        Ok(out)
+    }
+
+    async fn transcribe_voice_file(
+        self: &Arc<Self>,
+        audio_path: String,
+        session_id: Option<SessionId>,
+        auto_send: bool,
+    ) -> Result<serde_json::Value, RpcError> {
+        let path = PathBuf::from(audio_path.trim());
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| VOICE_FILE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        if !ext_ok {
+            return Err(RpcError::invalid(format!(
+                "audio_path must be an audio file ({})",
+                VOICE_FILE_EXTENSIONS.join(", ")
+            )));
+        }
+        let meta = tokio::fs::metadata(&path).await.map_err(|err| {
+            RpcError::invalid(format!(
+                "audio_path `{}` is not accessible: {err}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(RpcError::invalid(format!(
+                "audio_path `{}` must be a regular file",
+                path.display()
+            )));
+        }
+
+        let backends = self.voice_backends();
+        let norm = backends
+            .pipeline
+            .transcribe_and_normalize(&path)
+            .await
+            .map_err(voice_error)?;
+        let mut out = self
+            .finish_voice_transcript(norm, session_id, auto_send)
+            .await?;
+        out["status"] = serde_json::to_value(self.voice_status().await)?;
+        Ok(out)
+    }
+
+    /// Emits `VoiceTranscriptReady` and optionally auto-dispatches the transcript to a session.
+    async fn finish_voice_transcript(
+        self: &Arc<Self>,
+        norm: xqcode_core::NormalizedPrompt,
+        session_id: Option<SessionId>,
+        auto_send: bool,
+    ) -> Result<serde_json::Value, RpcError> {
+        let raw_transcript = norm.original.trim().to_string();
+        let normalized_prompt = norm.normalized.trim().to_string();
+        let _ = self.events_tx.send(DaemonEvent::VoiceTranscriptReady {
+            raw_transcript: raw_transcript.clone(),
+            normalized_prompt: normalized_prompt.clone(),
+            session_id,
+        });
+
+        let mut dispatched = serde_json::Value::Null;
+        if auto_send
+            && let Some(sid) = session_id
+            && !raw_transcript.is_empty()
+        {
+            // `send_prompt` runs Spellcaster itself, so pass the raw transcript to normalize once
+            // and preserve directive extraction exactly as for typed prompts.
+            dispatched = self.send_prompt(sid, raw_transcript.clone()).await?;
+        }
+
+        Ok(serde_json::json!({
+            "raw_transcript": raw_transcript,
+            "normalized_prompt": normalized_prompt,
+            "directives": norm.directives,
+            "session_id": session_id,
+            "auto_sent": !dispatched.is_null(),
+            "dispatched": dispatched,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1035,6 +1379,7 @@ impl DaemonState {
             state: AgentState::Idle,
             role: SessionRole::Standard,
             knowledge_mode,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id,
@@ -1290,8 +1635,12 @@ impl DaemonState {
             }
             SessionRole::Orchestrator => {
                 let children = self.list_child_sessions(session_id)?;
-                let roster =
-                    self.build_swarm_roster_block(&session, &children, "[SWARM STATUS ROSTER]", None);
+                let roster = self.build_swarm_roster_block(
+                    &session,
+                    &children,
+                    "[SWARM STATUS ROSTER]",
+                    None,
+                );
                 match ofa_block {
                     Some(ofa) => {
                         format!("{roster}\n\n{ofa}\n\n[USER DIRECTIVE]\n{effective_prompt}")
@@ -1357,7 +1706,9 @@ impl DaemonState {
                             "{context}\n\n{ofa}\n\n[MEETING PARTICIPANT MESSAGE]\n{effective_prompt}"
                         ),
                         None => {
-                            format!("{context}\n\n[MEETING PARTICIPANT MESSAGE]\n{effective_prompt}")
+                            format!(
+                                "{context}\n\n[MEETING PARTICIPANT MESSAGE]\n{effective_prompt}"
+                            )
                         }
                     }
                 } else {
@@ -1463,6 +1814,15 @@ impl DaemonState {
         } else {
             self.wrap_with_one_for_all(&session, prompt.clone()).await
         };
+        // Re-read the persisted flag so a Party Mode toggle applies to retries/failovers too.
+        let party_mode = self
+            .ledger
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map_or(session.party_mode, |s| s.party_mode);
+        session.party_mode = party_mode;
+        let adapter_prompt = apply_party_mode(party_mode, adapter_prompt);
         let req = AdapterRunRequest {
             session_id,
             workspace_path: session.workspace_path.clone(),
@@ -2414,6 +2774,7 @@ impl DaemonState {
                 state: session_state,
                 role: SessionRole::Worker,
                 knowledge_mode: ofa_config.mode_for_agent(agent),
+                party_mode: false,
                 task_summary: Some(summarize_text(&worker_prompt, 120)),
                 meeting_orchestrator_id: None,
                 parent_id: None,
@@ -2657,6 +3018,7 @@ impl DaemonState {
                 state: session_state,
                 role: SessionRole::Worker,
                 knowledge_mode: ofa_config.mode_for_agent(plan.agent),
+                party_mode: false,
                 task_summary: Some(plan.task_summary.clone()),
                 meeting_orchestrator_id: None,
                 parent_id: Some(root_id),
@@ -2712,7 +3074,9 @@ impl DaemonState {
                         "role": plan.slug,
                     }),
                 ));
-                self.last_prompts.lock().insert(sess_id, plan.prompt.clone());
+                self.last_prompts
+                    .lock()
+                    .insert(sess_id, plan.prompt.clone());
                 turns_to_spawn.push((sess.clone(), plan.prompt.clone()));
             }
 
@@ -2744,6 +3108,7 @@ impl DaemonState {
             state: AgentState::Idle,
             role: SessionRole::Orchestrator,
             knowledge_mode: ofa_config.mode_for_agent(root_agent),
+            party_mode: false,
             task_summary: Some(mission.clone()),
             meeting_orchestrator_id: None,
             parent_id: None,
@@ -2831,10 +3196,9 @@ impl DaemonState {
         orchestrator_id: SessionId,
         topic: String,
     ) -> Result<SessionInfo, RpcError> {
-        let orchestrator = self
-            .ledger
-            .get_session(orchestrator_id)?
-            .ok_or_else(|| RpcError::not_found(format!("orchestrator {orchestrator_id} not found")))?;
+        let orchestrator = self.ledger.get_session(orchestrator_id)?.ok_or_else(|| {
+            RpcError::not_found(format!("orchestrator {orchestrator_id} not found"))
+        })?;
 
         let clean_topic = {
             let t = topic.trim();
@@ -2864,6 +3228,7 @@ impl DaemonState {
             state: AgentState::Idle,
             role: SessionRole::Meeting,
             knowledge_mode,
+            party_mode: false,
             task_summary: Some(clean_topic.clone()),
             meeting_orchestrator_id: Some(orchestrator_id),
             parent_id: None,
@@ -2883,7 +3248,10 @@ impl DaemonState {
             session: meeting.clone(),
         });
 
-        let header = format!("## Emergency Meeting Brief · {}", summarize_text(&clean_topic, 80));
+        let header = format!(
+            "## Emergency Meeting Brief · {}",
+            summarize_text(&clean_topic, 80)
+        );
         let brief = self.build_swarm_roster_block(&orchestrator, &children, &header, None);
         self.append_and_emit_message(
             meeting_id,
@@ -2911,7 +3279,11 @@ impl DaemonState {
         Ok(children)
     }
 
-    fn last_session_output_snippet(&self, session_id: SessionId, max_chars: usize) -> Option<String> {
+    fn last_session_output_snippet(
+        &self,
+        session_id: SessionId,
+        max_chars: usize,
+    ) -> Option<String> {
         let messages = self.ledger.list_messages(session_id).ok()?;
         let msg = messages
             .iter()
@@ -3042,7 +3414,9 @@ impl DaemonState {
             let _ = self.ledger.clear_retry(worker_id);
             self.pending_retries.lock().remove(&worker_id);
             self.retry_attempts.lock().remove(&worker_id);
-            self.last_prompts.lock().insert(worker_id, directive.clone());
+            self.last_prompts
+                .lock()
+                .insert(worker_id, directive.clone());
 
             worker.state = AgentState::Working {
                 progress: None,
@@ -3518,6 +3892,7 @@ impl DaemonState {
             state: AgentState::Idle,
             role: SessionRole::Assistant,
             knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: Some(
                 "App-wide orchestrator across all projects, threads, and One-for-All knowledge"
                     .into(),
@@ -3612,9 +3987,7 @@ impl DaemonState {
                 })),
             )?;
 
-            let adapter_prompt = self
-                .wrap_with_one_for_all(&session, user_msg.clone())
-                .await;
+            let adapter_prompt = self.wrap_with_one_for_all(&session, user_msg.clone()).await;
             let _ = self.ledger.clear_retry(sid);
             self.pending_retries.lock().remove(&sid);
             self.retry_attempts.lock().remove(&sid);
@@ -3738,7 +4111,10 @@ impl DaemonState {
             .filter(|s| !closed.contains(&s.id))
             .collect();
         let ofa = self.ledger.get_one_for_all_config().unwrap_or_default();
-        let memories = self.ledger.list_memories(None, None, 500).unwrap_or_default();
+        let memories = self
+            .ledger
+            .list_memories(None, None, 500)
+            .unwrap_or_default();
 
         let mut out = String::new();
         out.push_str("[APP ASSISTANT · SHEPHERD CONTEXT]\n");
@@ -4285,7 +4661,8 @@ fn plan_orchestrated_workers(
                 .map(|i| {
                     let agent = agents[i % agents.len()];
                     let slug = format!("rat-{}", i + 1);
-                    let task_summary = format!("Adversarial fuzz/edge-case hunt ({slug}): {short_mission}");
+                    let task_summary =
+                        format!("Adversarial fuzz/edge-case hunt ({slug}): {short_mission}");
                     OrchestratedWorkerPlan {
                         slug: slug.clone(),
                         label: format!("Rat {} · {}", i + 1, agent.as_str()),
@@ -4368,9 +4745,7 @@ fn format_state_brief(state: &AgentState) -> (String, Option<String>) {
                 .unwrap_or_else(|| "done".to_string());
             (desc, None)
         }
-        AgentState::Error { message } => {
-            ("error".to_string(), Some(summarize_text(message, 96)))
-        }
+        AgentState::Error { message } => ("error".to_string(), Some(summarize_text(message, 96))),
     }
 }
 
@@ -4437,7 +4812,15 @@ fn match_redirected_workers(prompt: &str, children: &[SessionInfo]) -> Vec<Sessi
     }
 
     const STOPWORDS: &[&str] = &[
-        "worker", "workers", "agent", "agents", "swarm", "session", "task", "track", "mock",
+        "worker",
+        "workers",
+        "agent",
+        "agents",
+        "swarm",
+        "session",
+        "task",
+        "track",
+        "mock",
         "candidate",
     ];
 
@@ -4525,8 +4908,16 @@ impl RpcError {
         Self { code: 400, message }
     }
 
+    fn unauthorized(message: String) -> Self {
+        Self { code: 401, message }
+    }
+
     fn forbidden(message: String) -> Self {
         Self { code: 403, message }
+    }
+
+    fn unavailable(message: String) -> Self {
+        Self { code: 503, message }
     }
 
     fn not_found(message: String) -> Self {
@@ -4540,6 +4931,42 @@ impl RpcError {
     fn internal(message: String) -> Self {
         Self { code: 500, message }
     }
+}
+
+fn voice_error(err: xqcode_core::CoreError) -> RpcError {
+    match err {
+        xqcode_core::CoreError::SttUnavailable(msg) => RpcError::unavailable(msg),
+        other => other.into(),
+    }
+}
+
+/// Builds the Party Mode creative directive block prepended to GUI agent prompts.
+fn party_mode_directive() -> String {
+    format!(
+        "{PARTY_MODE_MARKER}\n\
+         🎉 Party Mode is ON for this session. Bring the confetti energy while you work:\n\
+         - Narrate with playful, surreal metaphors (bugs are gremlins at a disco, refactors are \
+         origami for the codebase, tests are bouncers checking every guest list).\n\
+         - Celebrate wins with tasteful ASCII flair, e.g. `\\(^o^)/  *:･ﾟ✧ ALL GREEN ✧ﾟ･:*`, \
+         confetti lines like `~*~*~*~`, or a tiny banner when a milestone lands.\n\
+         - Look for at least one clever creative twist: an elegant shortcut, a delightful naming \
+         idea, or a bonus insight the user did not ask for but will love.\n\
+         - When brainstorming, riff boldly: offer wild-card options alongside the sensible ones \
+         and label which is which.\n\
+         NON-NEGOTIABLE GUARDRAILS: still complete the user's actual request accurately and \
+         completely; keep code, file edits, commands, and tests correct and green; never let flair \
+         leak into source code, commit messages, or tool arguments unless the user asks for it; \
+         keep facts precise. Fun is the seasoning, correctness is the meal.\n\
+         [/PARTY MODE]"
+    )
+}
+
+/// Prepends the Party Mode directive to `prompt` when `party_mode` is enabled (idempotent).
+fn apply_party_mode(party_mode: bool, prompt: String) -> String {
+    if !party_mode || prompt.contains(PARTY_MODE_MARKER) {
+        return prompt;
+    }
+    format!("{}\n\n{prompt}", party_mode_directive())
 }
 
 impl From<xqcode_core::CoreError> for RpcError {
@@ -4601,11 +5028,19 @@ mod tests {
         run_git_sync(&repo, &["config", "user.name", "xQcode Tester"]);
         run_git_sync(&repo, &["config", "commit.gpgsign", "false"]);
 
-        std::fs::write(repo.join("app.rs"), "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
+        std::fs::write(
+            repo.join("app.rs"),
+            "fn main() {\n    println!(\"v1\");\n}\n",
+        )
+        .unwrap();
         run_git_sync(&repo, &["add", "app.rs"]);
         run_git_sync(&repo, &["commit", "-m", "initial"]);
 
-        std::fs::write(repo.join("app.rs"), "fn main() {\n    println!(\"v2\");\n}\n").unwrap();
+        std::fs::write(
+            repo.join("app.rs"),
+            "fn main() {\n    println!(\"v2\");\n}\n",
+        )
+        .unwrap();
         std::fs::write(repo.join("extra.txt"), "new line\n").unwrap();
 
         // Daemon default workspace is `repo`
@@ -4624,8 +5059,16 @@ mod tests {
         let snap: GitStatusSnapshot = serde_json::from_value(data).unwrap();
         assert!(snap.is_git_repo);
         assert_eq!(snap.branch.as_deref(), Some("main"));
-        assert!(snap.files.iter().any(|f| f.path == "app.rs" && f.status == "M"));
-        assert!(snap.files.iter().any(|f| f.path == "extra.txt" && f.status == "?"));
+        assert!(
+            snap.files
+                .iter()
+                .any(|f| f.path == "app.rs" && f.status == "M")
+        );
+        assert!(
+            snap.files
+                .iter()
+                .any(|f| f.path == "extra.txt" && f.status == "?")
+        );
 
         // 2) Create a session whose workspace_path is `repo`, then resolve via session_id
         let sess_resp = state
@@ -4731,7 +5174,8 @@ mod tests {
                     _ => {}
                 },
                 Ok(Ok(DaemonEvent::SessionUpdated { session }))
-                    if session.id == sess.id && matches!(session.state, AgentState::Done { .. }) =>
+                    if session.id == sess.id
+                        && matches!(session.state, AgentState::Done { .. }) =>
                 {
                     saw_done = true;
                 }
@@ -4860,6 +5304,7 @@ mod tests {
                 state,
                 role: SessionRole::Standard,
                 knowledge_mode: KnowledgeMode::OneForAll,
+                party_mode: false,
                 task_summary: None,
                 meeting_orchestrator_id: None,
                 parent_id: None,
@@ -4978,7 +5423,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
 
-        for bad in ["-oProxyCommand=id", "user@-evil", "host with space", "host;id"] {
+        for bad in [
+            "-oProxyCommand=id",
+            "user@-evil",
+            "host with space",
+            "host;id",
+        ] {
             let resp = state
                 .handle_request(DaemonRequest::AddRemote {
                     name: "evil".into(),
@@ -5203,7 +5653,10 @@ mod tests {
                 pattern: SwarmPattern::ParallelFanOut,
             })
             .await;
-        assert!(matches!(empty_resp, DaemonResponse::Error { code: 400, .. }));
+        assert!(matches!(
+            empty_resp,
+            DaemonResponse::Error { code: 400, .. }
+        ));
 
         let too_many_resp = state
             .handle_request(DaemonRequest::StartOrchestratedSwarm {
@@ -5235,7 +5688,8 @@ mod tests {
             panic!("StartOrchestratedSwarm failed: {resp:?}");
         };
 
-        let orchestrator: SessionInfo = serde_json::from_value(data["orchestrator"].clone()).unwrap();
+        let orchestrator: SessionInfo =
+            serde_json::from_value(data["orchestrator"].clone()).unwrap();
         let workers: Vec<SessionInfo> = serde_json::from_value(data["workers"].clone()).unwrap();
 
         assert_eq!(orchestrator.role, SessionRole::Orchestrator);
@@ -5404,7 +5858,11 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             let w0 = state.ledger().get_session(core_worker.id).unwrap().unwrap();
-            let w1 = state.ledger().get_session(tests_worker.id).unwrap().unwrap();
+            let w1 = state
+                .ledger()
+                .get_session(tests_worker.id)
+                .unwrap()
+                .unwrap();
             if matches!(w0.state, AgentState::Done { .. })
                 && matches!(w1.state, AgentState::Done { .. })
             {
@@ -5467,7 +5925,8 @@ mod tests {
 
         // 3) Speaking in the meeting room with a worker redirect dispatches to the responsible child
         //    AND runs the meeting coordinator turn with [EMERGENCY MEETING CONTEXT].
-        let redirect_prompt = "Have Tests focus on reconnect edge cases and fix the flaky assertion";
+        let redirect_prompt =
+            "Have Tests focus on reconnect edge cases and fix the flaky assertion";
         let meeting_turn_resp = state
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: meeting.id,
@@ -5607,6 +6066,7 @@ mod tests {
                     die_with_parent: false,
                     role: SessionRole::Standard,
                     knowledge_mode: KnowledgeMode::OneForAll,
+                    party_mode: false,
                     task_summary: None,
                     meeting_orchestrator_id: None,
                     worktree_branch: None,
@@ -5732,7 +6192,10 @@ mod tests {
                 path: "/tmp/workspace/alpha".into(),
             })
             .await;
-        let DaemonResponse::Ok { data: rm_again_data } = rm_again else {
+        let DaemonResponse::Ok {
+            data: rm_again_data,
+        } = rm_again
+        else {
             panic!("RemoveProject second call failed: {rm_again:?}");
         };
         assert_eq!(rm_again_data["removed"].as_bool(), Some(false));
@@ -5925,7 +6388,8 @@ mod tests {
         );
         assert!(
             msgs.iter().any(|m| {
-                m.role == ChatRole::Assistant && m.content.contains("[APP ASSISTANT · SHEPHERD CONTEXT]")
+                m.role == ChatRole::Assistant
+                    && m.content.contains("[APP ASSISTANT · SHEPHERD CONTEXT]")
             }),
             "Shepherd adapter turn should receive [APP ASSISTANT · SHEPHERD CONTEXT]"
         );
@@ -6156,6 +6620,7 @@ mod tests {
             state: AgentState::Idle,
             role: SessionRole::Assistant,
             knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id: None,
@@ -6231,10 +6696,14 @@ mod tests {
                 model: None,
             })
             .await;
-        let DaemonResponse::Ok { data: shepherd_data } = shepherd_resp else {
+        let DaemonResponse::Ok {
+            data: shepherd_data,
+        } = shepherd_resp
+        else {
             panic!("GetOrCreateAssistant failed: {shepherd_resp:?}");
         };
-        let shepherd: SessionInfo = serde_json::from_value(shepherd_data["session"].clone()).unwrap();
+        let shepherd: SessionInfo =
+            serde_json::from_value(shepherd_data["session"].clone()).unwrap();
 
         let mk = |label: &str, ws: &str| DaemonRequest::CreateSession {
             label: Some(label.into()),
@@ -6292,7 +6761,8 @@ mod tests {
         assert!(
             s1_msgs
                 .iter()
-                .any(|m| m.role == ChatRole::User && m.content == "[Broadcast] Run workspace A checks")
+                .any(|m| m.role == ChatRole::User
+                    && m.content == "[Broadcast] Run workspace A checks")
         );
         assert!(s1_msgs.iter().any(|m| m.role == ChatRole::Assistant));
         assert!(state.ledger().list_messages(s2.id).unwrap().is_empty());
@@ -6347,7 +6817,8 @@ mod tests {
                 .list_messages(s2.id)
                 .unwrap()
                 .iter()
-                .any(|m| m.role == ChatRole::User && m.content == "[Broadcast] Sync all branches now")
+                .any(|m| m.role == ChatRole::User
+                    && m.content == "[Broadcast] Sync all branches now")
         );
         assert!(
             state
@@ -6355,7 +6826,8 @@ mod tests {
                 .list_messages(s3.id)
                 .unwrap()
                 .iter()
-                .any(|m| m.role == ChatRole::User && m.content == "[Broadcast] Sync all branches now")
+                .any(|m| m.role == ChatRole::User
+                    && m.content == "[Broadcast] Sync all branches now")
         );
 
         state.shutdown();
@@ -6363,7 +6835,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_for_all_shared_memory_injects_only_for_one_for_all_sessions_and_isolates_own_sessions()
-    {
+     {
         use xqcode_proto::OneForAllConfig;
 
         let tmp = TempDir::new().unwrap();
@@ -6429,12 +6901,17 @@ mod tests {
             .await;
         assert!(matches!(set_cfg, DaemonResponse::Ok { .. }));
 
-        let get_cfg_resp = state.handle_request(DaemonRequest::GetOneForAllConfig).await;
+        let get_cfg_resp = state
+            .handle_request(DaemonRequest::GetOneForAllConfig)
+            .await;
         let DaemonResponse::Ok { data: cfg_data } = get_cfg_resp else {
             panic!("GetOneForAllConfig failed: {get_cfg_resp:?}");
         };
         let loaded_cfg: OneForAllConfig = serde_json::from_value(cfg_data).unwrap();
-        assert_eq!(loaded_cfg.mode_for_agent(AgentKind::Codex), KnowledgeMode::Own);
+        assert_eq!(
+            loaded_cfg.mode_for_agent(AgentKind::Codex),
+            KnowledgeMode::Own
+        );
         assert_eq!(
             loaded_cfg.mode_for_agent(AgentKind::Mock),
             KnowledgeMode::OneForAll
@@ -6627,7 +7104,9 @@ mod tests {
 
         // Seed several skills so discover_skills performs real filesystem reads.
         for i in 0..8 {
-            let skill_dir = tmp.path().join(format!(".agents/skills/nonblock-skill-{i}"));
+            let skill_dir = tmp
+                .path()
+                .join(format!(".agents/skills/nonblock-skill-{i}"));
             std::fs::create_dir_all(&skill_dir).unwrap();
             std::fs::write(
                 skill_dir.join("SKILL.md"),
@@ -6734,6 +7213,600 @@ mod tests {
         assert!(ofa_text.contains("nonblock-skill-0"));
         assert!(matches!(send_resp, DaemonResponse::Ok { .. }));
         assert_eq!(pings_ok, 15, "all concurrent Ping requests must succeed");
+
+        state.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod phase3_tests {
+    use super::*;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use xqcode_core::{MockAudioRecorder, MockSttProvider};
+    use xqcode_proto::{PairedDevice, PairingTicket, QuotaPolicy, VoiceCaptureStatus};
+
+    async fn test_state(dir: &Path) -> Arc<DaemonState> {
+        let config = DaemonConfig {
+            socket_path: dir.join("xqcd.sock"),
+            db_path: PathBuf::from(":memory:"),
+            workspace_path: dir.to_path_buf(),
+            ..DaemonConfig::default()
+        };
+        DaemonState::new(config).await.expect("start DaemonState")
+    }
+
+    async fn ok(state: &Arc<DaemonState>, req: DaemonRequest) -> serde_json::Value {
+        match state.handle_request(req.clone()).await {
+            DaemonResponse::Ok { data } => data,
+            other => panic!("expected Ok for {req:?}, got {other:?}"),
+        }
+    }
+
+    async fn err_code(state: &Arc<DaemonState>, req: DaemonRequest) -> i32 {
+        match state.handle_request(req.clone()).await {
+            DaemonResponse::Error { code, .. } => code,
+            other => panic!("expected Error for {req:?}, got {other:?}"),
+        }
+    }
+
+    async fn create_mock_session(state: &Arc<DaemonState>, dir: &Path, label: &str) -> SessionInfo {
+        let data = ok(
+            state,
+            DaemonRequest::CreateSession {
+                label: Some(label.into()),
+                workspace_path: dir.display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            },
+        )
+        .await;
+        serde_json::from_value(data).unwrap()
+    }
+
+    async fn wait_for_assistant_message(state: &Arc<DaemonState>, sid: SessionId) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let msgs = state.ledger().list_messages(sid).unwrap();
+            if let Some(m) = msgs.iter().find(|m| m.role == ChatRole::Assistant) {
+                return m.content.clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for assistant message; msgs={msgs:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn drain(rx: &mut broadcast::Receiver<DaemonEvent>) -> Vec<DaemonEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    async fn create_ticket(state: &Arc<DaemonState>) -> PairingTicket {
+        let data = ok(
+            state,
+            DaemonRequest::CreatePairingTicket {
+                ttl_secs: Some(120),
+                label: Some("test phone".into()),
+            },
+        )
+        .await;
+        serde_json::from_value(data["ticket"].clone()).unwrap()
+    }
+
+    async fn http_call(
+        base_url: &str,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: &str,
+    ) -> (u16, serde_json::Value) {
+        let addr = base_url.trim_start_matches("http://");
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(tok) = bearer {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+            .await
+            .expect("HTTP response timed out")
+            .unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let status: u16 = text
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("bad status line: {text}"));
+        let (_, body) = text.split_once("\r\n\r\n").expect("header/body split");
+        (status, serde_json::from_str(body).unwrap())
+    }
+
+    // --- Party Mode ---
+
+    #[test]
+    fn apply_party_mode_injects_marker_guardrails_and_is_idempotent() {
+        let prompt = "Add a retry to the uploader".to_string();
+        assert_eq!(apply_party_mode(false, prompt.clone()), prompt);
+
+        let partied = apply_party_mode(true, prompt.clone());
+        assert!(partied.starts_with(PARTY_MODE_MARKER));
+        assert!(
+            partied.ends_with(&prompt),
+            "user request must be preserved verbatim"
+        );
+        for needle in [
+            "surreal metaphors",
+            "ASCII",
+            "creative twist",
+            "brainstorming",
+            "green",
+        ] {
+            assert!(partied.contains(needle), "directive missing `{needle}`");
+        }
+        assert_eq!(apply_party_mode(true, partied.clone()), partied);
+    }
+
+    #[tokio::test]
+    async fn party_mode_toggle_persists_emits_and_reaches_agent_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        let party = create_mock_session(&state, tmp.path(), "party").await;
+        let plain = create_mock_session(&state, tmp.path(), "plain").await;
+        assert!(!party.party_mode);
+
+        let mut rx = state.subscribe();
+        let data = ok(
+            &state,
+            DaemonRequest::SetSessionPartyMode {
+                session_id: party.id,
+                enabled: true,
+            },
+        )
+        .await;
+        let toggled: SessionInfo = serde_json::from_value(data["session"].clone()).unwrap();
+        assert!(toggled.party_mode);
+        assert!(
+            state
+                .ledger()
+                .get_session(party.id)
+                .unwrap()
+                .unwrap()
+                .party_mode
+        );
+        assert!(drain(&mut rx).iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::SessionUpdated { session } if session.id == party.id && session.party_mode
+        )));
+
+        assert_eq!(
+            err_code(
+                &state,
+                DaemonRequest::SetSessionPartyMode {
+                    session_id: new_id(),
+                    enabled: true,
+                },
+            )
+            .await,
+            404
+        );
+
+        // The Mock adapter echoes the head of the prompt it received.
+        for (sid, prompt) in [
+            (party.id, "ship the feature"),
+            (plain.id, "ship the feature"),
+        ] {
+            ok(
+                &state,
+                DaemonRequest::SendPrompt {
+                    session_id: sid,
+                    prompt: prompt.into(),
+                },
+            )
+            .await;
+        }
+        let party_reply = wait_for_assistant_message(&state, party.id).await;
+        let plain_reply = wait_for_assistant_message(&state, plain.id).await;
+        assert!(
+            party_reply.contains(PARTY_MODE_MARKER),
+            "party session prompt must carry the directive: {party_reply}"
+        );
+        assert!(!plain_reply.contains(PARTY_MODE_MARKER));
+
+        // ChatRole::User stays clean.
+        let party_msgs = state.ledger().list_messages(party.id).unwrap();
+        assert!(
+            party_msgs
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == "ship the feature")
+        );
+
+        // Party flag survives the turn and can be turned off again.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while matches!(
+            state.ledger().get_session(party.id).unwrap().unwrap().state,
+            AgentState::Working { .. } | AgentState::Idle
+        ) && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            state
+                .ledger()
+                .get_session(party.id)
+                .unwrap()
+                .unwrap()
+                .party_mode
+        );
+        let data = ok(
+            &state,
+            DaemonRequest::SetSessionPartyMode {
+                session_id: party.id,
+                enabled: false,
+            },
+        )
+        .await;
+        assert_eq!(data["session"]["party_mode"], serde_json::json!(false));
+
+        state.shutdown();
+    }
+
+    // --- Pairing ---
+
+    #[tokio::test]
+    async fn pairing_ticket_create_redeem_replay_reject_and_revoke() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        let mut rx = state.subscribe();
+
+        let ticket = create_ticket(&state).await;
+        assert!(ticket.single_use);
+        assert_eq!(ticket.endpoint, state.mobile_api_base_url());
+        assert!(ticket.endpoint.starts_with("http://127.0.0.1:"));
+        assert!(!ticket.qr_ascii.is_empty() && !ticket.qr_matrix.is_empty());
+        let parsed = xqcode_core::parse_pairing_uri(&ticket.pairing_uri).unwrap();
+        assert_eq!(parsed.token, ticket.token);
+        assert_eq!(parsed.endpoint, ticket.endpoint);
+
+        let redeem = DaemonRequest::RedeemPairingTicket {
+            token: ticket.token.clone(),
+            device_name: "Test iPhone".into(),
+            platform: "ios".into(),
+        };
+        let data = ok(&state, redeem.clone()).await;
+        let device: PairedDevice = serde_json::from_value(data["device"].clone()).unwrap();
+        let bearer = data["bearer_token"].as_str().unwrap().to_string();
+        assert_eq!(device.device_name, "Test iPhone");
+        assert_ne!(bearer, ticket.token);
+        assert!(drain(&mut rx).iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::PairedDevicesUpdated { devices } if devices.iter().any(|d| d.device_id == device.device_id)
+        )));
+
+        // Single-use: replay and unknown tokens are rejected as unauthorized.
+        assert_eq!(err_code(&state, redeem).await, 401);
+        assert_eq!(
+            err_code(
+                &state,
+                DaemonRequest::RedeemPairingTicket {
+                    token: "definitely-not-a-ticket".into(),
+                    device_name: "x".into(),
+                    platform: "ios".into(),
+                },
+            )
+            .await,
+            401
+        );
+
+        let listed = ok(&state, DaemonRequest::ListPairedDevices).await;
+        let devices: Vec<PairedDevice> = serde_json::from_value(listed["devices"].clone()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert!(!devices[0].revoked);
+        assert!(
+            state
+                .ledger()
+                .authenticate_device_token(&bearer)
+                .unwrap()
+                .is_some()
+        );
+
+        let data = ok(
+            &state,
+            DaemonRequest::RevokePairedDevice {
+                device_id: device.device_id,
+            },
+        )
+        .await;
+        assert_eq!(data["revoked"], serde_json::json!(true));
+        assert!(drain(&mut rx).iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::PairedDevicesUpdated { devices } if devices.iter().all(|d| d.revoked)
+        )));
+        assert!(
+            state
+                .ledger()
+                .authenticate_device_token(&bearer)
+                .unwrap()
+                .is_none()
+        );
+
+        let data = ok(
+            &state,
+            DaemonRequest::RevokePairedDevice {
+                device_id: new_id(),
+            },
+        )
+        .await;
+        assert_eq!(data["revoked"], serde_json::json!(false));
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mobile_http_api_enforces_bearer_auth_and_revocation() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        let base = state.mobile_api_base_url();
+        let sess = create_mock_session(&state, tmp.path(), "http-visible").await;
+
+        // Unauthenticated access is rejected.
+        let (status, _) = http_call(&base, "GET", "/api/v1/sessions", None, "").await;
+        assert_eq!(status, 401);
+        let (status, _) = http_call(&base, "GET", "/api/v1/sessions", Some("bogus"), "").await;
+        assert_eq!(status, 401);
+        let (status, _) = http_call(&base, "POST", "/api/v1/rpc", None, r#""ping""#).await;
+        assert_eq!(status, 401);
+
+        // Redeem over HTTP.
+        let ticket = create_ticket(&state).await;
+        let redeem_body = serde_json::json!({
+            "token": ticket.token,
+            "device_name": "Pixel 9",
+            "platform": "android",
+        })
+        .to_string();
+        let (status, body) =
+            http_call(&base, "POST", "/api/v1/pair/redeem", None, &redeem_body).await;
+        assert_eq!(status, 200, "redeem failed: {body}");
+        let bearer = body["bearer_token"].as_str().unwrap().to_string();
+        assert_eq!(body["device"]["platform"], "android");
+
+        let (status, _) = http_call(&base, "POST", "/api/v1/pair/redeem", None, &redeem_body).await;
+        assert_eq!(status, 401, "replayed pairing token must be rejected");
+        let (status, _) = http_call(&base, "POST", "/api/v1/pair/redeem", None, "{oops").await;
+        assert_eq!(status, 400);
+
+        // Authenticated reads + RPC.
+        let (status, body) = http_call(&base, "GET", "/api/v1/sessions", Some(&bearer), "").await;
+        assert_eq!(status, 200);
+        let sessions: Vec<SessionInfo> = serde_json::from_value(body["sessions"].clone()).unwrap();
+        assert!(sessions.iter().any(|s| s.id == sess.id));
+
+        let ping = serde_json::to_string(&DaemonRequest::Ping).unwrap();
+        let (status, body) = http_call(&base, "POST", "/api/v1/rpc", Some(&bearer), &ping).await;
+        assert_eq!(status, 200);
+        let resp: DaemonResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            resp,
+            DaemonResponse::Ok {
+                data: serde_json::json!({ "pong": true })
+            }
+        );
+
+        let envelope = serde_json::to_string(&xqcode_proto::RpcEnvelope {
+            id: 42,
+            request: DaemonRequest::ListPairedDevices,
+        })
+        .unwrap();
+        let (status, body) =
+            http_call(&base, "POST", "/api/v1/rpc", Some(&bearer), &envelope).await;
+        assert_eq!(status, 200);
+        let env: xqcode_proto::RpcResponseEnvelope = serde_json::from_value(body).unwrap();
+        assert_eq!(env.id, 42);
+        assert!(matches!(env.result, DaemonResponse::Ok { .. }));
+
+        let shutdown = serde_json::to_string(&DaemonRequest::Shutdown {
+            clear_sessions: true,
+        })
+        .unwrap();
+        let (status, body) =
+            http_call(&base, "POST", "/api/v1/rpc", Some(&bearer), &shutdown).await;
+        assert_eq!(status, 200);
+        assert!(matches!(
+            serde_json::from_value::<DaemonResponse>(body).unwrap(),
+            DaemonResponse::Error { code: 403, .. }
+        ));
+        assert!(!state.is_shutdown());
+
+        let (status, _) = http_call(&base, "POST", "/api/v1/rpc", Some(&bearer), "{bad").await;
+        assert_eq!(status, 400);
+        let (status, _) = http_call(&base, "DELETE", "/api/v1/sessions", Some(&bearer), "").await;
+        assert_eq!(status, 405);
+        let (status, _) = http_call(&base, "GET", "/nope", Some(&bearer), "").await;
+        assert_eq!(status, 404);
+
+        // Revocation immediately cuts off the device.
+        let device_id: uuid::Uuid = state.ledger().list_paired_devices().unwrap()[0].device_id;
+        ok(&state, DaemonRequest::RevokePairedDevice { device_id }).await;
+        let (status, _) = http_call(&base, "GET", "/api/v1/sessions", Some(&bearer), "").await;
+        assert_eq!(status, 401);
+        let (status, _) = http_call(&base, "POST", "/api/v1/rpc", Some(&bearer), &ping).await;
+        assert_eq!(status, 401);
+
+        state.shutdown();
+    }
+
+    // --- Voice ---
+
+    #[tokio::test]
+    async fn voice_status_reports_real_backends_shape() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        let data = ok(&state, DaemonRequest::VoiceStatus).await;
+        let status: VoiceCaptureStatus = serde_json::from_value(data["status"].clone()).unwrap();
+        assert!(!status.recording);
+        assert_eq!(status.duration_ms, 0);
+        assert!(!status.backend.is_empty());
+        assert!(!status.stt_provider.is_empty());
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn voice_capture_start_stop_transcribes_normalizes_and_auto_sends() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        state.set_voice_backends(
+            Arc::new(MockAudioRecorder::new()),
+            VoicePipeline::new(Arc::new(MockSttProvider::new("astrid swarm it harder"))),
+        );
+        let sess = create_mock_session(&state, tmp.path(), "voice").await;
+        let mut rx = state.subscribe();
+
+        let data = ok(&state, DaemonRequest::VoiceStatus).await;
+        let status: VoiceCaptureStatus = serde_json::from_value(data["status"].clone()).unwrap();
+        assert_eq!(status.backend, "mock-audio");
+        assert_eq!(status.stt_provider, "mock-stt");
+        assert!(status.stt_available && !status.recording);
+
+        assert_eq!(
+            err_code(
+                &state,
+                DaemonRequest::StopVoiceCapture {
+                    session_id: None,
+                    auto_send: false,
+                },
+            )
+            .await,
+            400
+        );
+
+        let data = ok(&state, DaemonRequest::StartVoiceCapture).await;
+        assert_eq!(data["status"]["recording"], serde_json::json!(true));
+        assert_eq!(
+            err_code(&state, DaemonRequest::StartVoiceCapture).await,
+            400
+        );
+        assert!(drain(&mut rx).iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::VoiceCaptureStateChanged { status } if status.recording
+        )));
+
+        let data = ok(
+            &state,
+            DaemonRequest::StopVoiceCapture {
+                session_id: Some(sess.id),
+                auto_send: true,
+            },
+        )
+        .await;
+        assert_eq!(data["raw_transcript"], "astrid swarm it harder");
+        let normalized = data["normalized_prompt"].as_str().unwrap();
+        assert!(normalized.contains("Astra'd"), "normalized: {normalized}");
+        assert_eq!(data["status"]["recording"], serde_json::json!(false));
+        assert_eq!(data["auto_sent"], serde_json::json!(true));
+
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::VoiceCaptureStateChanged { status } if !status.recording
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::VoiceTranscriptReady { raw_transcript, session_id, .. }
+                if raw_transcript == "astrid swarm it harder" && *session_id == Some(sess.id)
+        )));
+        let reply = wait_for_assistant_message(&state, sess.id).await;
+        assert!(reply.starts_with("Mock response"), "reply: {reply}");
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn transcribe_voice_file_validates_path_and_skips_send_without_session() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        state.set_voice_backends(
+            Arc::new(MockAudioRecorder::new()),
+            VoicePipeline::new(Arc::new(MockSttProvider::new("cloud code fix the build"))),
+        );
+        let mut rx = state.subscribe();
+
+        let wav = tmp.path().join("memo.WAV");
+        std::fs::write(&wav, b"RIFF....WAVE").unwrap();
+        let data = ok(
+            &state,
+            DaemonRequest::TranscribeVoiceFile {
+                audio_path: wav.display().to_string(),
+                session_id: None,
+                auto_send: true,
+            },
+        )
+        .await;
+        assert_eq!(data["normalized_prompt"], "Claude Code fix the build");
+        assert_eq!(data["auto_sent"], serde_json::json!(false));
+        assert!(wav.exists(), "caller-owned audio files must not be deleted");
+        assert!(drain(&mut rx).iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::VoiceTranscriptReady { normalized_prompt, session_id: None, .. }
+                if normalized_prompt == "Claude Code fix the build"
+        )));
+
+        let txt = tmp.path().join("notes.txt");
+        std::fs::write(&txt, b"hi").unwrap();
+        for bad in [
+            txt.display().to_string(),
+            tmp.path().join("missing.wav").display().to_string(),
+            tmp.path().display().to_string(),
+        ] {
+            assert_eq!(
+                err_code(
+                    &state,
+                    DaemonRequest::TranscribeVoiceFile {
+                        audio_path: bad,
+                        session_id: None,
+                        auto_send: false,
+                    },
+                )
+                .await,
+                400
+            );
+        }
+
+        // Unavailable STT surfaces as 503.
+        state.set_voice_backends(
+            Arc::new(MockAudioRecorder::new()),
+            VoicePipeline::new(Arc::new(MockSttProvider::unavailable())),
+        );
+        assert_eq!(
+            err_code(
+                &state,
+                DaemonRequest::TranscribeVoiceFile {
+                    audio_path: wav.display().to_string(),
+                    session_id: None,
+                    auto_send: false,
+                },
+            )
+            .await,
+            503
+        );
 
         state.shutdown();
     }

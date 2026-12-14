@@ -73,9 +73,12 @@ impl WorktreeManager {
 
         if let Some(canonical_wt) = verified_path {
             let wt_str = canonical_wt.to_string_lossy().into_owned();
-            if run_git(&repo_root, &["worktree", "remove", "--force", "--", &wt_str])
-                .await
-                .is_err()
+            if run_git(
+                &repo_root,
+                &["worktree", "remove", "--force", "--", &wt_str],
+            )
+            .await
+            .is_err()
             {
                 let _ = tokio::fs::remove_dir_all(&canonical_wt).await;
             }
@@ -537,7 +540,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::PathTraversal(_)));
-        assert!(sentinel.exists(), "external directory must never be deleted");
+        assert!(
+            sentinel.exists(),
+            "external directory must never be deleted"
+        );
 
         // Trying to remove `.xqcode/worktrees` itself must also be rejected.
         let wt_base = repo.join(".xqcode").join("worktrees");

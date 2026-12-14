@@ -309,7 +309,121 @@ PY
 log_ok "NoDanglingPaneSession & FocusedPaneValid PROVEN when split session killed"
 
 # ---------------------------------------------------------------------------
-gui_cmd "banner TLA+ Case 5/5: CleanShutdown (xqc shutdown --clear)"
+gui_cmd "banner TLA+ Case 6/6: Party Mode Toggle + Phase 3 QR Pairing & Revocation"
+log_case "TLA+ CASE 6: Toggleable Party Mode + Phase 3 QR Pairing & Device Revocation"
+
+# 6a. Toggle Party Mode ON on Shepherd -> verify prompt receives PARTY MODE directive -> toggle OFF
+gui_cmd "open_assistant"
+sleep 0.6
+gui_cmd "toggle_party_mode"
+sleep "$STEP_DELAY"
+gui_snapshot
+SHEPHERD_ID=$(python3 - "$STATE_FILE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["party_mode_active"] is True, f"Party mode toggle failed: {d}"
+# Find Shepherd's session id from focused pane
+fp = d["focused_pane_id"]
+print(d["pane_sessions"][fp])
+PY
+)
+PARTY_REPLY=$("$XQC" --socket "$SOCK" send "$SHEPHERD_ID" --wait --timeout 20 "Celebrate Phase 3 launch")
+python3 - "$PARTY_REPLY" <<'PY'
+import sys
+assert "PARTY MODE" in sys.argv[1], f"Party mode directive missing from agent prompt: {sys.argv[1]}"
+PY
+"$XQC" --socket "$SOCK" session party "$SHEPHERD_ID" off
+sleep 0.5
+gui_snapshot
+python3 - "$STATE_FILE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["party_mode_active"] is False, "Party mode should toggle OFF cleanly"
+PY
+log_ok "Party Mode toggled ON (directive injected + neon UI) and OFF cleanly"
+
+# 6b. Open Settings -> Remote & Pairing -> Generate Scannable QR live on screen!
+gui_cmd "open_settings remote"
+sleep 0.7
+gui_cmd "generate_pairing_qr"
+sleep "$STEP_DELAY"
+gui_snapshot
+python3 - "$STATE_FILE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["settings_open"] is True and d["settings_tab"] == "Remote", f"Expected Remote settings tab: {d}"
+assert d["pairing_qr_rendered"] is True, f"QR code matrix did not render in Settings -> Remote: {d}"
+PY
+log_ok "Settings -> Remote & Pairing rendered real scannable ISO-18004 QR matrix live"
+
+# 6c. CLI xqc remote pair -> HTTP redeem (200) -> Bearer auth (200) -> Replay token (401) -> Revoke -> Bearer auth (401)
+PAIR_JSON=$("$XQC" --socket "$SOCK" remote pair --ttl 120 --json)
+"$XQC" --socket "$SOCK" remote pair --ttl 120 | head -n 14
+python3 - "$PAIR_JSON" "$SOCK" "$XQC" <<'PY'
+import json, subprocess, sys, urllib.request, urllib.error
+
+raw = json.loads(sys.argv[1])
+ticket = raw.get("ticket", raw)
+endpoint = ticket["endpoint"].rstrip("/")
+token = ticket["token"]
+sock, xqc = sys.argv[2], sys.argv[3]
+
+def post_json(url, payload, bearer=None):
+    data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+
+def get_json(url, bearer=None):
+    headers = {}
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+
+# 1) First redemption succeeds (200) and issues bearer token
+st1, body1 = post_json(f"{endpoint}/api/v1/pair/redeem", {
+    "token": token,
+    "device_name": "Jason iPhone 17 Pro",
+    "platform": "ios",
+})
+assert st1 == 200, f"Expected 200 on first pairing redeem, got {st1}: {body1}"
+bearer = body1["bearer_token"]
+device_id = body1["device"]["device_id"]
+
+# 2) Replay of same single-use token MUST fail (401)
+st_replay, body_replay = post_json(f"{endpoint}/api/v1/pair/redeem", {
+    "token": token,
+    "device_name": "Replay Attacker",
+    "platform": "android",
+})
+assert st_replay == 401, f"PairingSingleUse VIOLATED: replay returned {st_replay}: {body_replay}"
+
+# 3) Authenticated GET /api/v1/sessions succeeds (200)
+st_auth, _ = get_json(f"{endpoint}/api/v1/sessions", bearer=bearer)
+assert st_auth == 200, f"Expected 200 on authenticated /api/v1/sessions, got {st_auth}"
+
+# 4) Revoke device via CLI -> immediate 401 on subsequent call
+subprocess.run([xqc, "--socket", sock, "remote", "revoke", device_id], check=True)
+st_revoked, _ = get_json(f"{endpoint}/api/v1/sessions", bearer=bearer)
+assert st_revoked == 401, f"RevokedDeviceDenied VIOLATED: revoked bearer returned {st_revoked}"
+PY
+sleep "$STEP_DELAY"
+gui_cmd "close_settings"
+log_ok "PairingSingleUse (replay 401) & RevokedDeviceDenied (revoked 401) PROVEN live over HTTP + GUI"
+
+# ---------------------------------------------------------------------------
+gui_cmd "banner TLA+ Case 5/6: CleanShutdown (xqc shutdown --clear)"
 log_case "TLA+ CASE 5: CleanShutdown"
 "$XQC" --socket "$SOCK" shutdown --clear
 sleep "$STEP_DELAY"
@@ -319,11 +433,11 @@ if "$XQC" --socket "$SOCK" status >/dev/null 2>&1; then
 fi
 log_ok "CleanShutdown PROVEN (all sessions cleared, xqcd exited cleanly)"
 
-gui_cmd "banner ALL 5 TLA+ CASES PROVEN LIVE ON DESKTOP APP & CLI"
+gui_cmd "banner ALL 6 TLA+ CASES PROVEN LIVE ON DESKTOP APP & CLI"
 sleep 2.0
 gui_cmd "quit"
 
 echo ""
 echo -e "${C_GREEN}==================================================${C_RESET}"
-echo -e "${C_GREEN}ALL 5 TLA+ CASES PASSED LIVE ON DESKTOP APP & CLI!${C_RESET}"
+echo -e "${C_GREEN}ALL 6 TLA+ CASES PASSED LIVE ON DESKTOP APP & CLI!${C_RESET}"
 echo -e "${C_GREEN}==================================================${C_RESET}"

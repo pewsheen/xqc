@@ -312,6 +312,8 @@ pub struct SessionInfo {
     pub role: SessionRole,
     #[serde(default)]
     pub knowledge_mode: KnowledgeMode,
+    #[serde(default)]
+    pub party_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

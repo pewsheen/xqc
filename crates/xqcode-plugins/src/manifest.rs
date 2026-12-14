@@ -28,7 +28,10 @@ impl LoadedPlugin {
     pub fn entrypoint_path_checked(&self) -> Result<PathBuf> {
         let raw_entry = self.manifest.entrypoint.trim();
         if raw_entry.is_empty() || raw_entry.contains('\0') {
-            bail!("plugin `{}` has empty or invalid entrypoint", self.manifest.id);
+            bail!(
+                "plugin `{}` has empty or invalid entrypoint",
+                self.manifest.id
+            );
         }
 
         let entry = Path::new(raw_entry);

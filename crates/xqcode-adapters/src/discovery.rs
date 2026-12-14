@@ -11,8 +11,9 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
 
-static AGY_MODELS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<ProviderModelInfo>)>>> =
-    OnceLock::new();
+type AgyModelsCache = OnceLock<Mutex<Option<(Instant, Vec<ProviderModelInfo>)>>>;
+
+static AGY_MODELS_CACHE: AgyModelsCache = OnceLock::new();
 
 static ENRICHED_PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -358,9 +359,7 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<ProviderModelInfo> {
                 label: base_label,
                 supports_effort,
             });
-        } else if supports_effort
-            && let Some(existing) = out.iter_mut().find(|m| m.id == base_id)
-        {
+        } else if supports_effort && let Some(existing) = out.iter_mut().find(|m| m.id == base_id) {
             existing.supports_effort = true;
         }
     }

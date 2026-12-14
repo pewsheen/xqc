@@ -16,8 +16,9 @@ use xqcode_cli::mcp::{
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, DaemonRequest,
     DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig, RemoteTransport,
-    SessionId, SessionInfo, SessionMode, SwarmId, SwarmPattern, SwarmRun,
+    OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, QuotaPolicy,
+    RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode, SwarmId, SwarmPattern,
+    SwarmRun, VoiceCaptureStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -120,10 +121,15 @@ enum Command {
         #[command(subcommand)]
         action: OneForAllCommand,
     },
-    /// Manage per-session settings (such as knowledge mode)
+    /// Manage per-session settings (knowledge mode, party mode)
     Session {
         #[command(subcommand)]
         action: SessionCommand,
+    },
+    /// Local microphone capture and on-device speech-to-text
+    Voice {
+        #[command(subcommand)]
+        action: VoiceCommand,
     },
     /// Spawn an emergency meeting room attached to an orchestrator thread
     Meeting(MeetingArgs),
@@ -410,6 +416,29 @@ enum RemoteCommand {
     Ls,
     /// Add a remote host configuration
     Add(RemoteAddArgs),
+    /// Create a single-use pairing ticket (QR code + URI) for a companion device
+    Pair(RemotePairArgs),
+    /// List paired companion devices
+    Devices,
+    /// Revoke a paired companion device
+    Revoke(RemoteRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+struct RemotePairArgs {
+    /// Ticket lifetime in seconds (daemon default when omitted)
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+    ttl: Option<u64>,
+
+    /// Optional human-readable label for the ticket
+    #[arg(long, value_name = "NAME")]
+    label: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RemoteRevokeArgs {
+    /// Paired device UUID (or unique prefix)
+    device_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -527,7 +556,12 @@ struct MemorySetArgs {
     content: Vec<String>,
 
     /// Optional tags (repeatable or comma-separated; also accepts --tags)
-    #[arg(long = "tag", alias = "tags", value_delimiter = ',', value_name = "TAG")]
+    #[arg(
+        long = "tag",
+        alias = "tags",
+        value_delimiter = ',',
+        value_name = "TAG"
+    )]
     tags: Vec<String>,
 
     /// Optional workspace path scoping this memory
@@ -568,6 +602,57 @@ struct OneForAllAgentArgs {
 enum SessionCommand {
     /// Set a session's knowledge mode (one-for-all or own)
     Knowledge(SessionKnowledgeArgs),
+    /// Turn a session's party mode on or off
+    Party(SessionPartyArgs),
+}
+
+#[derive(Debug, Args)]
+struct SessionPartyArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Party mode state: on or off
+    #[arg(action = clap::ArgAction::Set, value_parser = parse_on_off, value_name = "on|off")]
+    enabled: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceCommand {
+    /// Show microphone capture and speech-to-text backend status
+    Status,
+    /// Transcribe an existing audio file
+    Transcribe(VoiceTranscribeArgs),
+    /// Record from the microphone for a fixed duration, then transcribe
+    Record(VoiceRecordArgs),
+}
+
+#[derive(Debug, Args)]
+struct VoiceTranscribeArgs {
+    /// Path to the audio file (on the xqcd host)
+    audio_path: String,
+
+    /// Session UUID (or unique prefix) to associate the transcript with
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+
+    /// Send the normalized transcript as a prompt to --session
+    #[arg(long, requires = "session")]
+    send: bool,
+}
+
+#[derive(Debug, Args)]
+struct VoiceRecordArgs {
+    /// Recording duration in seconds (Ctrl-C stops early)
+    #[arg(long, default_value_t = 5, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+    duration: u64,
+
+    /// Session UUID (or unique prefix) to associate the transcript with
+    #[arg(long, value_name = "ID")]
+    session: Option<String>,
+
+    /// Send the normalized transcript as a prompt to --session
+    #[arg(long, requires = "session")]
+    send: bool,
 }
 
 #[derive(Debug, Args)]
@@ -605,6 +690,14 @@ fn parse_quota_policy(raw: &str) -> std::result::Result<QuotaPolicy, String> {
         _ => Err(format!(
             "invalid quota policy '{raw}'; expected wait, pause, or failover:<agent>"
         )),
+    }
+}
+
+fn parse_on_off(raw: &str) -> std::result::Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "enable" | "enabled" => Ok(true),
+        "off" | "false" | "no" | "0" | "disable" | "disabled" => Ok(false),
+        _ => Err(format!("invalid state '{raw}'; expected on or off")),
     }
 }
 
@@ -1644,6 +1737,108 @@ async fn main() -> Result<()> {
                     print_json(&data)?;
                 }
             }
+            RemoteCommand::Pair(args) => {
+                let data = client
+                    .call(DaemonRequest::CreatePairingTicket {
+                        ttl_secs: args.ttl,
+                        label: args.label,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(ticket) = extract_object::<PairingTicket>(&data, "ticket") {
+                    print_pairing_ticket(&ticket);
+                } else {
+                    print_json(&data)?;
+                }
+            }
+            RemoteCommand::Devices => {
+                let data = client.call(DaemonRequest::ListPairedDevices).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let devices: Vec<PairedDevice> = extract_list(&data, "devices")?;
+                    print_paired_devices(&devices);
+                }
+            }
+            RemoteCommand::Revoke(args) => {
+                let device_id = resolve_device_id(&mut client, &args.device_id).await?;
+                let data = client
+                    .call(DaemonRequest::RevokePairedDevice { device_id })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(device) = extract_object::<PairedDevice>(&data, "device") {
+                    println!(
+                        "Revoked device {} ({}, {})",
+                        device.device_id, device.device_name, device.platform
+                    );
+                } else {
+                    println!("Revoked device {device_id}");
+                }
+            }
+        },
+        Command::Voice { action } => match action {
+            VoiceCommand::Status => {
+                let data = client.call(DaemonRequest::VoiceStatus).await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(status) = extract_object::<VoiceCaptureStatus>(&data, "status") {
+                    print_voice_status(&status);
+                } else {
+                    print_json(&data)?;
+                }
+            }
+            VoiceCommand::Transcribe(args) => {
+                let session_id = match &args.session {
+                    Some(raw) => Some(resolve_session_id(&mut client, raw).await?),
+                    None => None,
+                };
+                let data = client
+                    .call(DaemonRequest::TranscribeVoiceFile {
+                        audio_path: args.audio_path,
+                        session_id,
+                        auto_send: args.send,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_transcript(&data, session_id, args.send)?;
+                }
+            }
+            VoiceCommand::Record(args) => {
+                let session_id = match &args.session {
+                    Some(raw) => Some(resolve_session_id(&mut client, raw).await?),
+                    None => None,
+                };
+                let start = client.call(DaemonRequest::StartVoiceCapture).await?;
+                if !cli.json {
+                    eprintln!("Recording for {}s... (Ctrl-C to stop early)", args.duration);
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(args.duration)) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        if !cli.json {
+                            eprintln!("Stopping early.");
+                        }
+                    }
+                }
+                let data = client
+                    .call(DaemonRequest::StopVoiceCapture {
+                        session_id,
+                        auto_send: args.send,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "capture": start,
+                        "transcript": data,
+                    }))?;
+                } else {
+                    print_transcript(&data, session_id, args.send)?;
+                }
+            }
         },
         Command::Project { action } => match action {
             ProjectCommand::List => {
@@ -1701,9 +1896,7 @@ async fn main() -> Result<()> {
             if args.wait && args.timeout == 0 {
                 bail!("--timeout must be at least 1 second");
             }
-            let workspace_path = args
-                .workspace
-                .map(|p| p.to_string_lossy().into_owned());
+            let workspace_path = args.workspace.map(|p| p.to_string_lossy().into_owned());
             let assistant_data = client
                 .call(DaemonRequest::GetOrCreateAssistant {
                     workspace_path,
@@ -1981,6 +2174,23 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            SessionCommand::Party(args) => {
+                let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+                let data = client
+                    .call(DaemonRequest::SetSessionPartyMode {
+                        session_id,
+                        enabled: args.enabled,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!(
+                        "Party mode {} for session {session_id}",
+                        if args.enabled { "ON" } else { "OFF" }
+                    );
+                }
+            }
         },
         Command::Meeting(args) => {
             let orchestrator_id = resolve_session_id(&mut client, &args.orchestrator_id).await?;
@@ -2077,11 +2287,7 @@ fn print_git_status(snapshot: &GitStatusSnapshot) {
     let branch = snapshot.branch.as_deref().unwrap_or("(detached)");
     println!(
         "Branch: {} (ahead {}, behind {}, +{} -{})",
-        branch,
-        snapshot.ahead,
-        snapshot.behind,
-        snapshot.total_additions,
-        snapshot.total_deletions
+        branch, snapshot.ahead, snapshot.behind, snapshot.total_additions, snapshot.total_deletions
     );
     if let Some(root) = &snapshot.repo_root {
         println!("Root:   {root}");
@@ -2167,6 +2373,161 @@ fn print_skills_sync_output(data: &serde_json::Value) -> Result<()> {
         return Ok(());
     }
     print_json(data)
+}
+
+async fn resolve_device_id(client: &mut XqClient, raw: &str) -> Result<Uuid> {
+    let trimmed = raw.trim();
+    if let Ok(id) = Uuid::parse_str(trimmed) {
+        return Ok(id);
+    }
+
+    let data = client.call(DaemonRequest::ListPairedDevices).await?;
+    let devices: Vec<PairedDevice> = extract_list(&data, "devices")?;
+    let prefix = trimmed.to_ascii_lowercase();
+    let matches: Vec<&PairedDevice> = devices
+        .iter()
+        .filter(|d| {
+            d.device_id
+                .to_string()
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+        })
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].device_id),
+        0 => bail!("no paired device found matching '{raw}'"),
+        n => bail!("ambiguous device prefix '{raw}' matched {n} devices"),
+    }
+}
+
+/// Human-friendly "in 4m 30s" / "expired" relative to now for a unix timestamp.
+fn describe_expiry(expires_unix: i64, now_unix: i64) -> String {
+    let remaining = expires_unix - now_unix;
+    if remaining <= 0 {
+        return "expired".to_string();
+    }
+    let (m, s) = (remaining / 60, remaining % 60);
+    if m == 0 {
+        format!("in {s}s")
+    } else {
+        format!("in {m}m {s}s")
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn print_pairing_ticket(ticket: &PairingTicket) {
+    if !ticket.qr_ascii.is_empty() {
+        println!("{}", ticket.qr_ascii.trim_end_matches('\n'));
+        println!();
+    }
+    println!("Scan the QR code above with the xQcode companion app, or open:");
+    println!("  {}", ticket.pairing_uri);
+    println!();
+    println!("Host:       {}", ticket.host_name);
+    println!("Endpoint:   {}", ticket.endpoint);
+    println!(
+        "Expires:    {} ({})",
+        ticket.expires_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        describe_expiry(ticket.expires_at.timestamp(), now_unix())
+    );
+    let single_use = if ticket.single_use { "yes" } else { "no" };
+    println!("Single-use: {single_use}");
+    println!("Ticket ID:  {}", ticket.ticket_id);
+}
+
+fn paired_device_rows(devices: &[PairedDevice]) -> Vec<Vec<String>> {
+    devices
+        .iter()
+        .map(|d| {
+            vec![
+                d.device_id.to_string(),
+                d.device_name.clone(),
+                d.platform.clone(),
+                if d.revoked { "revoked" } else { "active" }.to_string(),
+                d.paired_at.format("%Y-%m-%d %H:%M").to_string(),
+                d.last_seen_at.format("%Y-%m-%d %H:%M").to_string(),
+            ]
+        })
+        .collect()
+}
+
+fn print_paired_devices(devices: &[PairedDevice]) {
+    if devices.is_empty() {
+        println!("No paired devices. Run `xqc remote pair` to pair one.");
+        return;
+    }
+    print_table(
+        &["ID", "DEVICE", "PLATFORM", "STATUS", "PAIRED", "LAST SEEN"],
+        &paired_device_rows(devices),
+    );
+}
+
+fn print_voice_status(status: &VoiceCaptureStatus) {
+    if status.recording {
+        let secs = status.duration_ms as f64 / 1000.0;
+        println!("Recording:  yes ({secs:.1}s)");
+    } else {
+        println!("Recording:  no");
+    }
+    let or_none = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    let none = || "(none)".to_string();
+    println!(
+        "Backend:    {}",
+        or_none(&status.backend).unwrap_or_else(none)
+    );
+    println!(
+        "STT:        {} ({})",
+        or_none(&status.stt_provider).unwrap_or_else(none),
+        if status.stt_available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+}
+
+/// Pulls `(raw_transcript, normalized_prompt)` out of a daemon transcription response,
+/// accepting either a flat object or one nested under `transcript`.
+fn extract_transcript(data: &serde_json::Value) -> Option<(String, String)> {
+    let obj = match data.get("transcript") {
+        Some(inner) if inner.is_object() => inner,
+        _ => data,
+    };
+    let raw = obj
+        .get("raw_transcript")
+        .or_else(|| obj.get("raw"))
+        .or_else(|| obj.get("text"))
+        .or_else(|| data.get("transcript").filter(|v| v.is_string()))
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let normalized = obj
+        .get("normalized_prompt")
+        .or_else(|| obj.get("normalized"))
+        .and_then(|v| v.as_str())
+        .map_or_else(|| raw.clone(), str::to_string);
+    Some((raw, normalized))
+}
+
+fn print_transcript(
+    data: &serde_json::Value,
+    session_id: Option<SessionId>,
+    sent: bool,
+) -> Result<()> {
+    let Some((raw, normalized)) = extract_transcript(data) else {
+        return print_json(data);
+    };
+    println!("Raw:        {raw}");
+    println!("Normalized: {normalized}");
+    if sent && let Some(sid) = session_id {
+        println!("Sent to session {sid}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2751,7 +3112,14 @@ mod tests {
 
         // send --wait and --timeout (both flag positions)
         let cli = Cli::try_parse_from([
-            "xqc", "send", &sid, "hello", "agent", "--wait", "--timeout", "45",
+            "xqc",
+            "send",
+            &sid,
+            "hello",
+            "agent",
+            "--wait",
+            "--timeout",
+            "45",
         ])
         .unwrap();
         match cli.command {
@@ -2857,15 +3225,9 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let cli = Cli::try_parse_from([
-            "xqc",
-            "git",
-            "diff",
-            "/tmp/repo",
-            "src/main.rs",
-            "--staged",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["xqc", "git", "diff", "/tmp/repo", "src/main.rs", "--staged"])
+                .unwrap();
         match cli.command {
             Command::Git {
                 action: GitCommand::Diff(args),
@@ -2900,9 +3262,15 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let cli =
-            Cli::try_parse_from(["xqc", "skills", "--workspace", "/tmp/ws", "--sync", "--json"])
-                .unwrap();
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "skills",
+            "--workspace",
+            "/tmp/ws",
+            "--sync",
+            "--json",
+        ])
+        .unwrap();
         assert!(cli.json);
         match cli.command {
             Command::Skills(args) => {
@@ -2939,8 +3307,8 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["xqc", "doctor", "--workspace", "/tmp/ws", "--json"])
-            .unwrap();
+        let cli =
+            Cli::try_parse_from(["xqc", "doctor", "--workspace", "/tmp/ws", "--json"]).unwrap();
         assert!(cli.json);
         match cli.command {
             Command::Doctor(args) => assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws"))),
@@ -2982,5 +3350,243 @@ mod tests {
                 other => panic!("unexpected command for '{verb}': {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn cli_parses_session_party_on_off() {
+        let id = Uuid::now_v7().to_string();
+        for (raw, expected) in [("on", true), ("off", false), ("ON", true), ("Off", false)] {
+            let cli = Cli::try_parse_from(["xqc", "session", "party", &id, raw]).unwrap();
+            match cli.command {
+                Command::Session {
+                    action: SessionCommand::Party(args),
+                } => {
+                    assert_eq!(args.session_id, id);
+                    assert_eq!(args.enabled, expected, "state '{raw}'");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["xqc", "session", "party", &id, "maybe"]).is_err());
+        assert!(Cli::try_parse_from(["xqc", "session", "party", &id]).is_err());
+        assert!(parse_on_off("true").unwrap());
+        assert!(!parse_on_off("disable").unwrap());
+    }
+
+    #[test]
+    fn cli_parses_remote_pair_devices_and_revoke() {
+        let cli = Cli::try_parse_from(["xqc", "remote", "pair"]).unwrap();
+        match cli.command {
+            Command::Remote {
+                action: RemoteCommand::Pair(args),
+            } => {
+                assert_eq!(args.ttl, None);
+                assert_eq!(args.label, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc", "remote", "pair", "--ttl", "300", "--label", "iPhone", "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Remote {
+                action: RemoteCommand::Pair(args),
+            } => {
+                assert_eq!(args.ttl, Some(300));
+                assert_eq!(args.label.as_deref(), Some("iPhone"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["xqc", "remote", "pair", "--ttl", "0"]).is_err());
+        assert!(Cli::try_parse_from(["xqc", "remote", "pair", "--ttl", "soon"]).is_err());
+
+        let cli = Cli::try_parse_from(["xqc", "remote", "devices"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Remote {
+                action: RemoteCommand::Devices
+            }
+        ));
+
+        let did = Uuid::now_v7().to_string();
+        let cli = Cli::try_parse_from(["xqc", "remote", "revoke", &did]).unwrap();
+        match cli.command {
+            Command::Remote {
+                action: RemoteCommand::Revoke(args),
+            } => assert_eq!(args.device_id, did),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["xqc", "remote", "revoke"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_voice_status_transcribe_and_record() {
+        let sid = Uuid::now_v7().to_string();
+
+        let cli = Cli::try_parse_from(["xqc", "voice", "status"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Voice {
+                action: VoiceCommand::Status
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["xqc", "voice", "transcribe", "/tmp/a.wav"]).unwrap();
+        match cli.command {
+            Command::Voice {
+                action: VoiceCommand::Transcribe(args),
+            } => {
+                assert_eq!(args.audio_path, "/tmp/a.wav");
+                assert_eq!(args.session, None);
+                assert!(!args.send);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "voice",
+            "transcribe",
+            "/tmp/a.wav",
+            "--session",
+            &sid,
+            "--send",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Voice {
+                action: VoiceCommand::Transcribe(args),
+            } => {
+                assert_eq!(args.session.as_deref(), Some(sid.as_str()));
+                assert!(args.send);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let send_without_session = ["xqc", "voice", "transcribe", "/tmp/a.wav", "--send"];
+        assert!(Cli::try_parse_from(send_without_session).is_err());
+        assert!(Cli::try_parse_from(["xqc", "voice", "transcribe"]).is_err());
+
+        let cli = Cli::try_parse_from(["xqc", "voice", "record"]).unwrap();
+        match cli.command {
+            Command::Voice {
+                action: VoiceCommand::Record(args),
+            } => {
+                assert_eq!(args.duration, 5);
+                assert_eq!(args.session, None);
+                assert!(!args.send);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "voice",
+            "record",
+            "--duration",
+            "12",
+            "--session",
+            &sid,
+            "--send",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Voice {
+                action: VoiceCommand::Record(args),
+            } => {
+                assert_eq!(args.duration, 12);
+                assert_eq!(args.session.as_deref(), Some(sid.as_str()));
+                assert!(args.send);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["xqc", "voice", "record", "--duration", "0"]).is_err());
+        assert!(Cli::try_parse_from(["xqc", "voice", "record", "--send"]).is_err());
+    }
+
+    #[test]
+    fn transcript_and_expiry_helpers() {
+        let flat = serde_json::json!({
+            "raw_transcript": "astrid swarm it",
+            "normalized_prompt": "Astra'd swarm it",
+        });
+        assert_eq!(
+            extract_transcript(&flat),
+            Some((
+                "astrid swarm it".to_string(),
+                "Astra'd swarm it".to_string()
+            ))
+        );
+        let nested = serde_json::json!({ "transcript": { "raw_transcript": "hi" } });
+        assert_eq!(
+            extract_transcript(&nested),
+            Some(("hi".to_string(), "hi".to_string()))
+        );
+        let string_form = serde_json::json!({ "transcript": "yo" });
+        assert_eq!(
+            extract_transcript(&string_form),
+            Some(("yo".to_string(), "yo".to_string()))
+        );
+        assert_eq!(extract_transcript(&serde_json::json!({ "ok": true })), None);
+
+        assert_eq!(describe_expiry(100, 100), "expired");
+        assert_eq!(describe_expiry(130, 100), "in 30s");
+        assert_eq!(describe_expiry(370, 100), "in 4m 30s");
+    }
+
+    #[test]
+    fn pairing_payloads_decode_from_daemon_shapes() {
+        let ticket = serde_json::json!({
+            "ticket_id": Uuid::now_v7(),
+            "token": "tok",
+            "pairing_uri": "xqcode://pair?token=tok",
+            "host_name": "studio",
+            "endpoint": "http://127.0.0.1:7500",
+            "expires_at": "2030-01-01T00:00:00Z",
+            "single_use": true,
+            "qr_ascii": "██",
+            "qr_matrix": [[true]],
+        });
+        let wrapped = serde_json::json!({ "ticket": ticket.clone() });
+        for data in [&ticket, &wrapped] {
+            let t = extract_object::<PairingTicket>(data, "ticket").unwrap();
+            assert_eq!(t.host_name, "studio");
+            assert_eq!(t.expires_at.timestamp(), 1_893_456_000);
+        }
+
+        let did = Uuid::now_v7();
+        let devices = serde_json::json!({ "devices": [{
+            "device_id": did,
+            "device_name": "Pixel",
+            "platform": "android",
+            "paired_at": "2026-12-01T10:00:00Z",
+            "last_seen_at": "2026-12-14T09:30:00Z",
+            "revoked": true,
+        }]});
+        let list: Vec<PairedDevice> = extract_list(&devices, "devices").unwrap();
+        assert_eq!(
+            paired_device_rows(&list),
+            vec![vec![
+                did.to_string(),
+                "Pixel".to_string(),
+                "android".to_string(),
+                "revoked".to_string(),
+                "2026-12-01 10:00".to_string(),
+                "2026-12-14 09:30".to_string(),
+            ]]
+        );
+
+        let status = serde_json::json!({ "status": {
+            "recording": false,
+            "backend": "sox/rec",
+            "stt_provider": "whisper-cli",
+            "stt_available": true,
+            "duration_ms": 0,
+        }});
+        let s = extract_object::<VoiceCaptureStatus>(&status, "status").unwrap();
+        assert_eq!(s.backend, "sox/rec");
+        assert!(s.stt_available);
     }
 }

@@ -13,8 +13,8 @@ use xqcode_core::{HubSyncReport, SkillEntry, discover_skills, sync_workspace_hub
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, BlockedKind, ChatMessage, ChatRole,
     DaemonEvent, GitDiffResult, GitStatusSnapshot, MemoryEntry, OneForAllConfig, OscEvent,
-    ProjectRecord, ProviderStatus, RemoteHostConfig, RemoteTransport, SessionId, SessionInfo,
-    SessionMode, SessionRole, SwarmRun, new_id,
+    PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, RemoteHostConfig, RemoteTransport,
+    SessionId, SessionInfo, SessionMode, SessionRole, SwarmRun, VoiceCaptureStatus, new_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,9 +206,9 @@ impl SplitNode {
                 show_new_agent,
             } if *id == target => Some((*session_id, *show_new_agent)),
             Self::Leaf { .. } => None,
-            Self::Split { first, second, .. } => first
-                .find_leaf(target)
-                .or_else(|| second.find_leaf(target)),
+            Self::Split { first, second, .. } => {
+                first.find_leaf(target).or_else(|| second.find_leaf(target))
+            }
         }
     }
 
@@ -409,11 +409,12 @@ pub enum SettingsTab {
     General,
     Models,
     Terminal,
+    Remote,
 }
 
 impl SettingsTab {
     pub fn all() -> &'static [Self] {
-        &[Self::General, Self::Models, Self::Terminal]
+        &[Self::General, Self::Models, Self::Terminal, Self::Remote]
     }
 
     pub fn label(self) -> &'static str {
@@ -421,6 +422,7 @@ impl SettingsTab {
             Self::General => "General",
             Self::Models => "Models",
             Self::Terminal => "Terminal",
+            Self::Remote => "Remote & Pairing",
         }
     }
 }
@@ -448,13 +450,7 @@ pub enum EffortLevel {
 
 impl EffortLevel {
     pub fn all() -> &'static [Self] {
-        &[
-            Self::Low,
-            Self::Medium,
-            Self::High,
-            Self::XHigh,
-            Self::Max,
-        ]
+        &[Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max]
     }
 
     pub fn label(self) -> &'static str {
@@ -697,6 +693,10 @@ pub struct WorkspaceState {
     pub command_palette_selected: usize,
     pub right_tab: RightTab,
     pub status_banner: Option<String>,
+    pub pairing_ticket: Option<PairingTicket>,
+    pub paired_devices: Vec<PairedDevice>,
+    pub voice_status: VoiceCaptureStatus,
+    last_voice_transcript: Option<(String, DateTime<Utc>)>,
     provider_user_selected: bool,
     persist_projects: bool,
 }
@@ -726,7 +726,8 @@ impl WorkspaceState {
         recent_projects: Vec<ProjectEntry>,
         persist_projects: bool,
     ) -> Self {
-        let resolved_workspace = resolve_initial_workspace(&workspace_path.into(), &recent_projects);
+        let resolved_workspace =
+            resolve_initial_workspace(&workspace_path.into(), &recent_projects);
         let mut projects = recent_projects;
         if is_usable_workspace_path(&resolved_workspace)
             && !projects
@@ -800,6 +801,10 @@ impl WorkspaceState {
             command_palette_selected: 0,
             right_tab: RightTab::Changes,
             status_banner: None,
+            pairing_ticket: None,
+            paired_devices: Vec::new(),
+            voice_status: VoiceCaptureStatus::default(),
+            last_voice_transcript: None,
             provider_user_selected: false,
             persist_projects,
         }
@@ -1123,11 +1128,7 @@ impl WorkspaceState {
         self.focus_pane(leaves[next_idx]);
     }
 
-    pub fn split_focused_pane(
-        &mut self,
-        axis: SplitAxis,
-        session_id: Option<SessionId>,
-    ) -> PaneId {
+    pub fn split_focused_pane(&mut self, axis: SplitAxis, session_id: Option<SessionId>) -> PaneId {
         self.ensure_valid_focus();
         let target = self.focused_pane_id;
         let new_id = PaneId::new();
@@ -1243,7 +1244,11 @@ impl WorkspaceState {
         self.models
             .iter()
             .find(|m| m.provider == self.selected_provider && m.id == self.selected_model_id)
-            .or_else(|| self.models.iter().find(|m| m.provider == self.selected_provider))
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|m| m.provider == self.selected_provider)
+            })
     }
 
     pub fn models_for_provider(&self, provider: AgentKind) -> Vec<&ModelOption> {
@@ -1261,10 +1266,9 @@ impl WorkspaceState {
         if model.provider == AgentKind::Agy && model.supports_effort {
             let slug = self.selected_effort.slug();
             return match self.selected_effort {
-                EffortLevel::Low
-                | EffortLevel::Medium
-                | EffortLevel::High
-                | EffortLevel::XHigh => Some(format!("{}-{slug}", model.id)),
+                EffortLevel::Low | EffortLevel::Medium | EffortLevel::High | EffortLevel::XHigh => {
+                    Some(format!("{}-{slug}", model.id))
+                }
                 EffortLevel::Max => Some(format!("{}::{slug}", model.id)),
             };
         }
@@ -1282,7 +1286,12 @@ impl WorkspaceState {
 
     pub fn toggle_model_hidden(&mut self, provider: AgentKind, model_id: &str) {
         let key = Self::model_key(provider, model_id);
-        if let Some(pos) = self.model_prefs.hidden_models.iter().position(|k| k == &key) {
+        if let Some(pos) = self
+            .model_prefs
+            .hidden_models
+            .iter()
+            .position(|k| k == &key)
+        {
             self.model_prefs.hidden_models.remove(pos);
         } else {
             self.model_prefs.hidden_models.push(key);
@@ -1407,8 +1416,7 @@ impl WorkspaceState {
                 .models
                 .iter()
                 .find(|m| {
-                    m.provider == self.selected_provider
-                        && !self.is_model_hidden(m.provider, &m.id)
+                    m.provider == self.selected_provider && !self.is_model_hidden(m.provider, &m.id)
                 })
                 .or_else(|| {
                     self.models
@@ -2316,6 +2324,27 @@ impl WorkspaceState {
             BridgeNotification::MemoryDeleted(id) => {
                 self.shared_memories.retain(|m| m.id != id);
             }
+            BridgeNotification::PairingTicketCreated(ticket) => {
+                self.status_banner = Some(format!(
+                    "Pairing QR ready for {} — expires {}",
+                    ticket.host_name,
+                    ticket.expires_at.format("%H:%M:%S UTC")
+                ));
+                self.pairing_ticket = Some(ticket);
+            }
+            BridgeNotification::PairedDevicesLoaded(devices) => {
+                self.paired_devices = devices;
+            }
+            BridgeNotification::PairedDeviceRevoked(device_id) => {
+                self.mark_paired_device_revoked(device_id);
+            }
+            BridgeNotification::VoiceStatusLoaded(status) => {
+                self.apply_voice_status(status);
+            }
+            BridgeNotification::VoiceCaptureFailed(msg) => {
+                self.voice_status.recording = false;
+                self.status_banner = Some(voice_unavailable_banner(&msg));
+            }
             BridgeNotification::ErrorMessage(msg) => {
                 self.diff_loading = false;
                 self.status_banner = Some(format!("Daemon error: {msg}"));
@@ -2336,16 +2365,15 @@ impl WorkspaceState {
                 if mode == SessionMode::Gui {
                     self.messages.entry(id).or_default();
                 }
-                // Auto-open an Emergency Meeting room when spawned from the currently viewed orchestrator.
-                if role == SessionRole::Meeting
+                // Auto-open an Emergency Meeting room when spawned from the currently viewed orchestrator,
+                // or select the first visible top-level session when nothing is selected.
+                let auto_open_meeting = role == SessionRole::Meeting
                     && meeting_orch.is_some()
-                    && self.selected_session_id == meeting_orch
-                {
-                    self.select_session(id);
-                } else if self.selected_session_id.is_none()
+                    && self.selected_session_id == meeting_orch;
+                let auto_select_first = self.selected_session_id.is_none()
                     && parent_id.is_none()
-                    && self.visible_sessions().iter().any(|s| s.id == id)
-                {
+                    && self.visible_sessions().iter().any(|s| s.id == id);
+                if auto_open_meeting || auto_select_first {
                     self.select_session(id);
                 }
             }
@@ -2478,8 +2506,132 @@ impl WorkspaceState {
             DaemonEvent::MemoryDeleted { id } => {
                 self.shared_memories.retain(|m| m.id != id);
             }
+            DaemonEvent::PairedDevicesUpdated { devices } => {
+                self.paired_devices = devices;
+            }
+            DaemonEvent::VoiceCaptureStateChanged { status } => {
+                self.apply_voice_status(status);
+            }
+            DaemonEvent::VoiceTranscriptReady {
+                raw_transcript,
+                normalized_prompt,
+                session_id,
+            } => {
+                self.apply_voice_transcript(&raw_transcript, &normalized_prompt, session_id);
+            }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Party Mode, Remote Pairing & Voice Push-to-Talk
+    // -------------------------------------------------------------------------
+
+    /// Whether the currently selected thread (in the Session view) has Party Mode enabled.
+    pub fn party_mode_active(&self) -> bool {
+        self.center_view == CenterView::Session
+            && self.selected_session().is_some_and(|s| s.party_mode)
+    }
+
+    /// Optimistically flips a session's Party Mode locally; returns the new value.
+    pub fn toggle_party_mode_local(&mut self, session_id: SessionId) -> Option<bool> {
+        let sess = self.sessions.iter_mut().find(|s| s.id == session_id)?;
+        sess.party_mode = !sess.party_mode;
+        Some(sess.party_mode)
+    }
+
+    pub fn active_paired_device_count(&self) -> usize {
+        self.paired_devices.iter().filter(|d| !d.revoked).count()
+    }
+
+    pub fn mark_paired_device_revoked(&mut self, device_id: Uuid) -> bool {
+        match self
+            .paired_devices
+            .iter_mut()
+            .find(|d| d.device_id == device_id)
+        {
+            Some(dev) => {
+                dev.revoked = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn apply_voice_status(&mut self, status: VoiceCaptureStatus) {
+        if !status.stt_available && (status.recording || self.voice_status.recording) {
+            self.status_banner = Some(voice_unavailable_banner(
+                "no speech-to-text provider detected",
+            ));
+        }
+        self.voice_status = status;
+    }
+
+    /// Inserts a finished voice transcript into the matching composer (focused or background draft).
+    /// An identical transcript delivered twice within a few seconds (RPC reply + broadcast event)
+    /// is applied only once. Returns `true` when text was inserted.
+    pub fn apply_voice_transcript(
+        &mut self,
+        raw_transcript: &str,
+        normalized_prompt: &str,
+        session_id: Option<SessionId>,
+    ) -> bool {
+        self.voice_status.recording = false;
+        let text = if normalized_prompt.trim().is_empty() {
+            raw_transcript.trim()
+        } else {
+            normalized_prompt.trim()
+        };
+        if text.is_empty() {
+            self.status_banner =
+                Some("Voice capture finished, but no speech was recognized.".to_string());
+            return false;
+        }
+        let now = Utc::now();
+        if let Some((prev, at)) = &self.last_voice_transcript
+            && prev == text
+            && (now - *at).num_seconds().abs() < 5
+        {
+            return false;
+        }
+        self.last_voice_transcript = Some((text.to_string(), now));
+
+        let targets_focused = session_id.is_none()
+            || session_id == self.selected_session_id
+            || self.center_view != CenterView::Session;
+        if targets_focused {
+            self.composer_move_end();
+            if !self.composer_text.is_empty() && !self.composer_text.ends_with(char::is_whitespace)
+            {
+                self.composer_insert(" ");
+            }
+            self.composer_insert(text);
+        } else if let Some(sid) = session_id {
+            let draft = self.composer_drafts.entry(sid).or_default();
+            if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+                draft.push(' ');
+            }
+            draft.push_str(text);
+        }
+        self.status_banner = Some(format!(
+            "Voice transcript ready: \"{}\"",
+            truncate_for_banner(text, 72)
+        ));
+        true
+    }
+}
+
+fn voice_unavailable_banner(reason: &str) -> String {
+    format!(
+        "Voice capture unavailable ({reason}). Install a recorder (`brew install sox` or ffmpeg) and a speech-to-text CLI (whisper-cli), then press ⌘⇧V again."
+    )
+}
+
+fn truncate_for_banner(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
 }
 
 pub fn quota_countdown_secs(resume_at: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
@@ -2642,6 +2794,7 @@ mod tests {
             die_with_parent: false,
             role: SessionRole::Standard,
             knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             worktree_branch: None,
@@ -2706,7 +2859,12 @@ mod tests {
     #[test]
     fn attention_inbox_sorts_blocked_error_working_done_idle() {
         let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
-        state.upsert_session(make_session("idle", "/tmp/xqc", SessionMode::Gui, AgentState::Idle));
+        state.upsert_session(make_session(
+            "idle",
+            "/tmp/xqc",
+            SessionMode::Gui,
+            AgentState::Idle,
+        ));
         state.upsert_session(make_session(
             "done",
             "/tmp/xqc",
@@ -3123,7 +3281,10 @@ mod tests {
         state.select_model(AgentKind::Claude, "claude-opus-5-5".into());
         assert!(!state.model_menu_open);
         assert_eq!(state.selected_provider, AgentKind::Claude);
-        assert_eq!(state.resolve_model_arg().as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("claude-opus-5-5")
+        );
 
         state.select_model(AgentKind::Codex, "gpt-6.3".into());
         assert_eq!(state.resolve_model_arg().as_deref(), Some("gpt-6.3"));
@@ -3246,7 +3407,15 @@ mod tests {
     #[test]
     fn model_visibility_mru_ordering_and_grouping_preferences_work() {
         let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
-        assert_eq!(SettingsTab::all(), &[SettingsTab::General, SettingsTab::Models, SettingsTab::Terminal]);
+        assert_eq!(
+            SettingsTab::all(),
+            &[
+                SettingsTab::General,
+                SettingsTab::Models,
+                SettingsTab::Terminal,
+                SettingsTab::Remote
+            ]
+        );
         assert_eq!(SettingsTab::Models.label(), "Models");
         assert_eq!(model_provider_group_label(AgentKind::Codex), "OpenAI");
         assert_eq!(model_provider_group_label(AgentKind::Claude), "Claude");
@@ -3325,7 +3494,12 @@ mod tests {
     fn split_panes_mix_chat_terminal_new_agent_and_compute_exact_fractions() {
         let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
         let chat = make_session("chat-1", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
-        let term = make_session("term-1", "/tmp/xqc", SessionMode::Terminal, AgentState::Idle);
+        let term = make_session(
+            "term-1",
+            "/tmp/xqc",
+            SessionMode::Terminal,
+            AgentState::Idle,
+        );
         let chat_id = chat.id;
         let term_id = term.id;
         state.upsert_session(chat);
@@ -3415,7 +3589,12 @@ mod tests {
     fn closing_session_shown_in_split_pane_cleans_up_tree_without_dangling_ids() {
         let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
         let chat = make_session("chat-1", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
-        let term = make_session("term-1", "/tmp/xqc", SessionMode::Terminal, AgentState::Idle);
+        let term = make_session(
+            "term-1",
+            "/tmp/xqc",
+            SessionMode::Terminal,
+            AgentState::Idle,
+        );
         let chat_id = chat.id;
         let term_id = term.id;
         state.upsert_session(chat);
@@ -3492,8 +3671,9 @@ mod tests {
                     show_new_agent,
                 } => CanonNode::Leaf {
                     is_focused: *id == focused,
-                    session_idx: session_id
-                        .and_then(|sid| session_ids.iter().position(|&x| x == sid).map(|i| i as u8)),
+                    session_idx: session_id.and_then(|sid| {
+                        session_ids.iter().position(|&x| x == sid).map(|i| i as u8)
+                    }),
                     show_new_agent: *show_new_agent,
                 },
                 SplitNode::Split {
@@ -3647,9 +3827,15 @@ mod tests {
             let _ = ws.split_focused_pane(SplitAxis::Horizontal, Some(term_id));
             let split_id = ws.split_node_ids()[0];
             assert!(ws.set_split_ratio(split_id, 0.01));
-            assert_eq!(ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0, MIN_SPLIT_RATIO);
+            assert_eq!(
+                ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0,
+                MIN_SPLIT_RATIO
+            );
             assert!(ws.set_split_ratio(split_id, 0.99));
-            assert_eq!(ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0, MAX_SPLIT_RATIO);
+            assert_eq!(
+                ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0,
+                MAX_SPLIT_RATIO
+            );
             assert!(!ws.set_split_ratio(split_id, f32::NAN));
             ws.equalize_splits();
             assert_eq!(ws.pane_width_height_fraction(ws.leaf_pane_ids()[0]).0, 0.5);
@@ -3680,23 +3866,23 @@ mod tests {
             let mut split_ids = Vec::new();
             snap.split_root.split_ids(&mut split_ids);
 
-            let mut try_next = |ws: &mut WorkspaceState,
-                                mutate: &mut dyn FnMut(&mut WorkspaceState)| {
-                restore(ws, &snap);
-                mutate(ws);
-                transitions_checked += 1;
-                assert_invariants(ws);
-                max_panes_reached = max_panes_reached.max(ws.pane_count());
-                let mut ratios = Vec::new();
-                ws.split_root.split_ratios(&mut ratios);
-                if ratios.iter().any(|(_, r)| (*r - 0.5).abs() > 1e-3) {
-                    saw_non_half_ratio = true;
-                }
-                let canon = canonicalize(ws, &all_sids);
-                if visited.insert(canon) {
-                    queue.push_back((capture(ws), depth + 1));
-                }
-            };
+            let mut try_next =
+                |ws: &mut WorkspaceState, mutate: &mut dyn FnMut(&mut WorkspaceState)| {
+                    restore(ws, &snap);
+                    mutate(ws);
+                    transitions_checked += 1;
+                    assert_invariants(ws);
+                    max_panes_reached = max_panes_reached.max(ws.pane_count());
+                    let mut ratios = Vec::new();
+                    ws.split_root.split_ratios(&mut ratios);
+                    if ratios.iter().any(|(_, r)| (*r - 0.5).abs() > 1e-3) {
+                        saw_non_half_ratio = true;
+                    }
+                    let canon = canonicalize(ws, &all_sids);
+                    if visited.insert(canon) {
+                        queue.push_back((capture(ws), depth + 1));
+                    }
+                };
 
             // SplitRight & SplitDown (both empty NewAgent and attaching an active session)
             if pane_count < MAX_PANES {

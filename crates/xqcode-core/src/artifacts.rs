@@ -326,7 +326,10 @@ async fn serve_markdown_dark(path: &Path, title: &str) -> Response {
         return (StatusCode::NOT_FOUND, "markdown artifact not found").into_response();
     }
     if meta.len() > MAX_MARKDOWN_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "markdown artifact exceeds size limit")
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "markdown artifact exceeds size limit",
+        )
             .into_response();
     }
     let Ok(raw) = tokio::fs::read_to_string(path).await else {
@@ -575,15 +578,20 @@ mod tests {
         let root = tmp.path();
 
         let html_file = root.join("widget.html");
-        tokio::fs::write(&html_file, "<h1>Widget</h1>").await.unwrap();
+        tokio::fs::write(&html_file, "<h1>Widget</h1>")
+            .await
+            .unwrap();
 
         let md_file = root.join("notes.md");
         tokio::fs::write(&md_file, "# Hello").await.unwrap();
 
         let svg_file = root.join("shot.svg");
-        tokio::fs::write(&svg_file, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
-            .await
-            .unwrap();
+        tokio::fs::write(
+            &svg_file,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .await
+        .unwrap();
 
         let huge_md = root.join("huge.md");
         tokio::fs::write(&huge_md, vec![b'a'; (MAX_MARKDOWN_BYTES as usize) + 1])
@@ -626,7 +634,10 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert_eq!(header_value(&head, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            header_value(&head, "x-content-type-options"),
+            Some("nosniff")
+        );
         assert_eq!(header_value(&head, "referrer-policy"), Some("no-referrer"));
         assert_eq!(header_value(&head, "x-frame-options"), Some("SAMEORIGIN"));
         let html_csp = header_value(&head, "content-security-policy").unwrap();
@@ -641,8 +652,14 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert_eq!(header_value(&head, "x-content-type-options"), Some("nosniff"));
-        assert_eq!(header_value(&head, "content-security-policy"), Some(CSP_MARKDOWN));
+        assert_eq!(
+            header_value(&head, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_value(&head, "content-security-policy"),
+            Some(CSP_MARKDOWN)
+        );
 
         // Screenshot / SVG receives media sandbox CSP.
         let (code, head, _body) = http_get_with_host(
@@ -652,8 +669,14 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert_eq!(header_value(&head, "x-content-type-options"), Some("nosniff"));
-        assert_eq!(header_value(&head, "content-security-policy"), Some(CSP_MEDIA));
+        assert_eq!(
+            header_value(&head, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_value(&head, "content-security-policy"),
+            Some(CSP_MEDIA)
+        );
 
         // Oversized markdown file (> 8 MB) returns 413 Payload Too Large.
         let (code, _head, _body) = http_get_with_host(

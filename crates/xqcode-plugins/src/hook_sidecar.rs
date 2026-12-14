@@ -385,9 +385,10 @@ mod tests {
 
         // Emit 2 MiB to stdout (> 1 MiB cap).
         let spam_stdout = r#"python3 -c 'import sys; sys.stdout.write("A" * (2 * 1024 * 1024))'"#;
-        let denied = run_command_overlay(spam_stdout, dir.path(), &ctx, 5, FailurePolicy::FailClosed)
-            .await
-            .unwrap();
+        let denied =
+            run_command_overlay(spam_stdout, dir.path(), &ctx, 5, FailurePolicy::FailClosed)
+                .await
+                .unwrap();
         match denied {
             OverlayVerdict::Deny { reason } => {
                 assert!(

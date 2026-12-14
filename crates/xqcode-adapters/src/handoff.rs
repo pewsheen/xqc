@@ -548,6 +548,7 @@ mod tests {
             die_with_parent: false,
             role: SessionRole::Standard,
             knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             worktree_branch: Some("feat/auth-fix".into()),

@@ -15,9 +15,9 @@ use xqcode_core::{HubSyncReport, SkillEntry};
 use xqcode_proto::{
     AgentKind, ArtifactRef, ChatMessage, DaemonEvent, DaemonRequest, DaemonResponse,
     DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig,
-    RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo, SessionMode,
-    SwarmId, SwarmPattern, SwarmRun, WireMessage,
+    OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, QuotaPolicy,
+    RemoteHostConfig, RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo,
+    SessionMode, SwarmId, SwarmPattern, SwarmRun, VoiceCaptureStatus, WireMessage,
 };
 
 /// Prevents background `DaemonBridge` threads from auto-restarting `xqcd` while
@@ -67,6 +67,12 @@ pub enum BridgeNotification {
     MemoriesLoaded(Vec<MemoryEntry>),
     MemorySaved(MemoryEntry),
     MemoryDeleted(Uuid),
+    PairingTicketCreated(PairingTicket),
+    PairedDevicesLoaded(Vec<PairedDevice>),
+    PairedDeviceRevoked(Uuid),
+    VoiceStatusLoaded(VoiceCaptureStatus),
+    /// Recorder / speech-to-text pipeline failed (missing `sox`/`ffmpeg`, no STT provider, ...).
+    VoiceCaptureFailed(String),
     ErrorMessage(String),
 }
 
@@ -107,8 +113,24 @@ enum PendingRpcKind {
     ListMemories,
     PutMemory,
     DeleteMemory(Uuid),
+    SetSessionPartyMode,
+    CreatePairingTicket,
+    ListPairedDevices,
+    RevokePairedDevice(Uuid),
+    VoiceStatus,
+    StartVoiceCapture,
+    StopVoiceCapture(Option<SessionId>),
     Shutdown,
     Other,
+}
+
+impl PendingRpcKind {
+    fn is_voice(&self) -> bool {
+        matches!(
+            self,
+            Self::VoiceStatus | Self::StartVoiceCapture | Self::StopVoiceCapture(_)
+        )
+    }
 }
 
 impl PendingRpcKind {
@@ -151,6 +173,15 @@ impl PendingRpcKind {
             DaemonRequest::ListMemories { .. } => Self::ListMemories,
             DaemonRequest::PutMemory { .. } => Self::PutMemory,
             DaemonRequest::DeleteMemory { id } => Self::DeleteMemory(*id),
+            DaemonRequest::SetSessionPartyMode { .. } => Self::SetSessionPartyMode,
+            DaemonRequest::CreatePairingTicket { .. } => Self::CreatePairingTicket,
+            DaemonRequest::ListPairedDevices => Self::ListPairedDevices,
+            DaemonRequest::RevokePairedDevice { device_id } => Self::RevokePairedDevice(*device_id),
+            DaemonRequest::VoiceStatus => Self::VoiceStatus,
+            DaemonRequest::StartVoiceCapture => Self::StartVoiceCapture,
+            DaemonRequest::StopVoiceCapture { session_id, .. } => {
+                Self::StopVoiceCapture(*session_id)
+            }
             DaemonRequest::Shutdown { .. } => Self::Shutdown,
             _ => Self::Other,
         }
@@ -699,6 +730,40 @@ impl DaemonBridge {
     pub fn delete_memory(&self, id: Uuid) {
         self.send_request(DaemonRequest::DeleteMemory { id });
     }
+
+    pub fn set_session_party_mode(&self, session_id: SessionId, enabled: bool) {
+        self.send_request(DaemonRequest::SetSessionPartyMode {
+            session_id,
+            enabled,
+        });
+    }
+
+    pub fn create_pairing_ticket(&self, ttl_secs: Option<u64>, label: Option<String>) {
+        self.send_request(DaemonRequest::CreatePairingTicket { ttl_secs, label });
+    }
+
+    pub fn list_paired_devices(&self) {
+        self.send_request(DaemonRequest::ListPairedDevices);
+    }
+
+    pub fn revoke_paired_device(&self, device_id: Uuid) {
+        self.send_request(DaemonRequest::RevokePairedDevice { device_id });
+    }
+
+    pub fn voice_status(&self) {
+        self.send_request(DaemonRequest::VoiceStatus);
+    }
+
+    pub fn start_voice_capture(&self) {
+        self.send_request(DaemonRequest::StartVoiceCapture);
+    }
+
+    pub fn stop_voice_capture(&self, session_id: Option<SessionId>, auto_send: bool) {
+        self.send_request(DaemonRequest::StopVoiceCapture {
+            session_id,
+            auto_send,
+        });
+    }
 }
 
 fn push_note(inbound: &Arc<Mutex<VecDeque<BridgeNotification>>>, note: BridgeNotification) {
@@ -1002,7 +1067,12 @@ fn handle_rpc_response(
     let kind = pending.remove(&resp.id).unwrap_or(PendingRpcKind::Other);
     match resp.result {
         DaemonResponse::Error { message, .. } => {
-            push_note(inbound, BridgeNotification::ErrorMessage(message));
+            let note = if kind.is_voice() {
+                BridgeNotification::VoiceCaptureFailed(message)
+            } else {
+                BridgeNotification::ErrorMessage(message)
+            };
+            push_note(inbound, note);
         }
         DaemonResponse::Ok { data } => {
             dispatch_ok_payload(kind, data, inbound);
@@ -1238,6 +1308,62 @@ fn dispatch_ok_payload(
                 .unwrap_or(id);
             push_note(inbound, BridgeNotification::MemoryDeleted(deleted_id));
         }
+        PendingRpcKind::SetSessionPartyMode => {
+            if let Some(session) = decode_direct_or_field::<SessionInfo>(&data, "session") {
+                push_note(
+                    inbound,
+                    BridgeNotification::Event(DaemonEvent::SessionUpdated { session }),
+                );
+            }
+        }
+        PendingRpcKind::CreatePairingTicket => {
+            if let Some(ticket) = decode_direct_or_field::<PairingTicket>(&data, "ticket") {
+                push_note(inbound, BridgeNotification::PairingTicketCreated(ticket));
+            }
+        }
+        PendingRpcKind::ListPairedDevices | PendingRpcKind::RevokePairedDevice(_) => {
+            if let Some(devices) = decode_direct_or_field::<Vec<PairedDevice>>(&data, "devices") {
+                push_note(inbound, BridgeNotification::PairedDevicesLoaded(devices));
+            } else if let PendingRpcKind::RevokePairedDevice(device_id) = kind {
+                push_note(inbound, BridgeNotification::PairedDeviceRevoked(device_id));
+            }
+        }
+        PendingRpcKind::VoiceStatus | PendingRpcKind::StartVoiceCapture => {
+            if let Some(status) = decode_direct_or_field::<VoiceCaptureStatus>(&data, "status") {
+                push_note(inbound, BridgeNotification::VoiceStatusLoaded(status));
+            }
+        }
+        PendingRpcKind::StopVoiceCapture(requested_session) => {
+            if let Some(status) = data
+                .get("status")
+                .and_then(|v| serde_json::from_value::<VoiceCaptureStatus>(v.clone()).ok())
+            {
+                push_note(inbound, BridgeNotification::VoiceStatusLoaded(status));
+            }
+            let text_field = |key: &str| {
+                data.get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+            let raw = text_field("raw_transcript").or_else(|| text_field("transcript"));
+            let normalized = text_field("normalized_prompt").or_else(|| raw.clone());
+            if let Some(normalized_prompt) = normalized {
+                let session_id = data
+                    .get("session_id")
+                    .and_then(|v| serde_json::from_value::<SessionId>(v.clone()).ok())
+                    .or(requested_session);
+                push_note(
+                    inbound,
+                    BridgeNotification::Event(DaemonEvent::VoiceTranscriptReady {
+                        raw_transcript: raw.unwrap_or_else(|| normalized_prompt.clone()),
+                        normalized_prompt,
+                        session_id,
+                    }),
+                );
+            }
+        }
         PendingRpcKind::Ping
         | PendingRpcKind::SendPrompt
         | PendingRpcKind::BroadcastPrompt
@@ -1256,6 +1382,109 @@ mod tests {
     use xqcode_proto::{
         AgentState, GitFileChange, QuotaPolicy, SessionRole, UsageTelemetry, new_id,
     };
+
+    #[test]
+    fn phase3_party_pairing_and_voice_responses_dispatch_notifications() {
+        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let mut pending = HashMap::new();
+        let sid = new_id();
+        let did = new_id();
+        let now = Utc::now();
+
+        let ticket = PairingTicket {
+            ticket_id: new_id(),
+            token: "tok".into(),
+            pairing_uri: "xqcode://pair?token=tok".into(),
+            host_name: "studio".into(),
+            endpoint: "http://127.0.0.1:7500".into(),
+            expires_at: now,
+            single_use: true,
+            qr_ascii: String::new(),
+            qr_matrix: vec![vec![true, false], vec![false, true]],
+        };
+        let device = PairedDevice {
+            device_id: did,
+            device_name: "Pixel".into(),
+            platform: "android".into(),
+            paired_at: now,
+            last_seen_at: now,
+            revoked: false,
+        };
+
+        let cases: Vec<(DaemonRequest, DaemonResponse)> = vec![
+            (
+                DaemonRequest::CreatePairingTicket {
+                    ttl_secs: Some(300),
+                    label: None,
+                },
+                DaemonResponse::Ok {
+                    data: serde_json::json!({ "ticket": ticket }),
+                },
+            ),
+            (
+                DaemonRequest::ListPairedDevices,
+                DaemonResponse::Ok {
+                    data: serde_json::json!({ "devices": [device] }),
+                },
+            ),
+            (
+                DaemonRequest::RevokePairedDevice { device_id: did },
+                DaemonResponse::Ok {
+                    data: serde_json::json!({ "ok": true }),
+                },
+            ),
+            (
+                DaemonRequest::StartVoiceCapture,
+                DaemonResponse::Error {
+                    code: -32000,
+                    message: "sox/rec recorder not found".into(),
+                },
+            ),
+            (
+                DaemonRequest::StopVoiceCapture {
+                    session_id: Some(sid),
+                    auto_send: false,
+                },
+                DaemonResponse::Ok {
+                    data: serde_json::json!({
+                        "raw_transcript": "astrid swarm it harder",
+                        "normalized_prompt": "Astra'd swarm it harder",
+                    }),
+                },
+            ),
+        ];
+        for (idx, (req, result)) in cases.into_iter().enumerate() {
+            let id = idx as u64 + 1;
+            pending.insert(id, PendingRpcKind::from_request(&req));
+            handle_rpc_response(RpcResponseEnvelope { id, result }, &mut pending, &inbound);
+        }
+
+        let notes: Vec<BridgeNotification> = inbound.lock().drain(..).collect();
+        assert_eq!(notes.len(), 5);
+        assert!(
+            matches!(&notes[0], BridgeNotification::PairingTicketCreated(t) if t.qr_matrix.len() == 2)
+        );
+        assert!(matches!(&notes[1], BridgeNotification::PairedDevicesLoaded(d) if d.len() == 1));
+        assert!(matches!(notes[2], BridgeNotification::PairedDeviceRevoked(id) if id == did));
+        assert!(
+            matches!(&notes[3], BridgeNotification::VoiceCaptureFailed(m) if m.contains("sox"))
+        );
+        assert!(matches!(
+            &notes[4],
+            BridgeNotification::Event(DaemonEvent::VoiceTranscriptReady {
+                normalized_prompt,
+                session_id: Some(s),
+                ..
+            }) if normalized_prompt == "Astra'd swarm it harder" && *s == sid
+        ));
+
+        let bridge = DaemonBridge::disconnected_mock();
+        bridge.set_session_party_mode(sid, true);
+        assert!(matches!(
+            bridge.take_recorded_requests().as_slice(),
+            [DaemonRequest::SetSessionPartyMode { enabled: true, .. }]
+        ));
+    }
 
     #[test]
     fn resolve_xqcd_binary_returns_valid_name() {
@@ -1327,6 +1556,7 @@ mod tests {
             die_with_parent: false,
             role: SessionRole::Standard,
             knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             worktree_branch: None,

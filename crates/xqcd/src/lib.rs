@@ -1,10 +1,15 @@
+pub mod mobile_http;
 pub mod pty_mux;
 pub mod remote;
 pub mod server;
 pub mod session_mgr;
 
+pub use mobile_http::MobileHttpServer;
 pub use pty_mux::{PTY_RING_BUFFER_BYTES, PtyManager, PtySessionHandle};
-pub use remote::{build_ssh_stdio_args, discover_tailscale_peers, parse_tailscale_status_json};
+pub use remote::{
+    LocalAdvertHost, build_ssh_stdio_args, discover_tailscale_local_host, discover_tailscale_peers,
+    parse_tailscale_self_json, parse_tailscale_status_json,
+};
 pub use server::{run_stdio_server, run_unix_server, serve_ndjson_connection};
 pub use session_mgr::{DaemonConfig, DaemonState};
 

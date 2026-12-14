@@ -29,11 +29,16 @@ jobs:
             -workers auto \
             -config verification/tla/XqcodeStateMachine.cfg \
             verification/tla/XqcodeStateMachine.tla | tee -a /tmp/tlc_output.log
-          echo "==> [TLC 2/2] 3-Session Transitive Cascade (XqcodeCascade3.cfg)" | tee -a /tmp/tlc_output.log
+          echo "==> [TLC 2/3] 3-Session Transitive Cascade (XqcodeCascade3.cfg)" | tee -a /tmp/tlc_output.log
           java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
             -workers auto \
             -config verification/tla/XqcodeCascade3.cfg \
             verification/tla/XqcodeStateMachine.tla | tee -a /tmp/tlc_output.log
+          echo "==> [TLC 3/3] Phase 3 QR Pairing & Revocation (XqcodePairing.cfg)" | tee -a /tmp/tlc_output.log
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -config verification/tla/XqcodePairing.cfg \
+            verification/tla/XqcodePairing.tla | tee -a /tmp/tlc_output.log
 
       - name: Install Linux X11, Vulkan software driver (lavapipe), Xvfb, and ffmpeg
         run: |

@@ -98,7 +98,9 @@ async fn main() -> anyhow::Result<()> {
             let server_state = state.clone();
             let server_socket_path = socket_path.clone();
             let mut server_task =
-                tokio::spawn(async move { run_unix_server(server_state, server_socket_path).await });
+                tokio::spawn(
+                    async move { run_unix_server(server_state, server_socket_path).await },
+                );
             let shutdown_notify = state.shutdown_notify();
 
             tokio::select! {

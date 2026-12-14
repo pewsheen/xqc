@@ -522,7 +522,9 @@ fn run_pty_reader_loop(
     {
         let mut guard = sessions.lock();
         if let Some(current) = guard.get(&session_id)
-            && handle_weak.upgrade().is_none_or(|h| Arc::ptr_eq(current, &h))
+            && handle_weak
+                .upgrade()
+                .is_none_or(|h| Arc::ptr_eq(current, &h))
         {
             guard.remove(&session_id);
         }
@@ -554,6 +556,7 @@ fn run_pty_reader_loop(
 /// Polls the OS child process tree of a live PTY shell so running `agy`, `claude`, `codex`,
 /// `pi`, or `opencode` (or exiting back to the shell) automatically syncs session agent,
 /// label, and status even when the CLI does not emit OSC 7501.
+#[allow(clippy::too_many_arguments)]
 fn run_process_tree_watcher(
     session_id: SessionId,
     root_pid: u32,
@@ -1048,20 +1051,14 @@ pub(crate) fn infer_heuristic_state_from_plain(plain: &str) -> Option<AgentState
         });
     }
 
-    if lower.contains("searching")
-        || lower.contains("reading ")
-        || lower.contains("inspecting")
-    {
+    if lower.contains("searching") || lower.contains("reading ") || lower.contains("inspecting") {
         return Some(AgentState::Working {
             progress: None,
             message: Some("Reading files…".to_string()),
         });
     }
 
-    if lower.contains("editing ")
-        || lower.contains("writing ")
-        || lower.contains("patching ")
-    {
+    if lower.contains("editing ") || lower.contains("writing ") || lower.contains("patching ") {
         return Some(AgentState::Working {
             progress: None,
             message: Some("Editing code…".to_string()),
@@ -1324,6 +1321,7 @@ mod tests {
             state: AgentState::Idle,
             role: SessionRole::Standard,
             knowledge_mode: xqcode_proto::KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id: None,
@@ -1401,7 +1399,10 @@ mod tests {
         let s3 = ledger.get_session(sid).unwrap().unwrap();
         assert_eq!(s3.agent, AgentKind::Claude);
         assert_eq!(s3.cwd.as_deref(), Some("/tmp/legit"));
-        assert_eq!(s3.resume_command.as_deref(), Some("claude --resume legit123"));
+        assert_eq!(
+            s3.resume_command.as_deref(),
+            Some("claude --resume legit123")
+        );
     }
 
     #[test]

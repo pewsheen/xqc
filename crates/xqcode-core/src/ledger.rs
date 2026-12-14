@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use xqcode_proto::{
-    ArtifactRef, ChatMessage, MemoryEntry, OneForAllConfig, ProjectRecord, RemoteHostConfig,
-    ReplaySeed, SessionId, SessionInfo, SwarmId, SwarmRun,
+    ArtifactRef, ChatMessage, MemoryEntry, OneForAllConfig, PairedDevice, ProjectRecord,
+    RemoteHostConfig, ReplaySeed, SessionId, SessionInfo, SwarmId, SwarmRun,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +178,18 @@ impl Ledger {
                 value_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS paired_devices (
+                device_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                paired_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_paired_devices_paired_at
+                ON paired_devices (paired_at DESC);
             ",
         )?;
         Ok(Self {
@@ -601,7 +613,13 @@ impl Ledger {
                 name = excluded.name,
                 updated_at = excluded.updated_at,
                 data_json = excluded.data_json",
-            params![project.path, project.name, created_at, updated_at, data_json],
+            params![
+                project.path,
+                project.name,
+                created_at,
+                updated_at,
+                data_json
+            ],
         )?;
         Ok(())
     }
@@ -667,9 +685,7 @@ impl Ledger {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_ascii_lowercase);
-        let ws_filter = workspace_path
-            .map(str::trim)
-            .filter(|w| !w.is_empty());
+        let ws_filter = workspace_path.map(str::trim).filter(|w| !w.is_empty());
 
         let mut out = Vec::new();
         for row in rows {
@@ -732,6 +748,136 @@ impl Ledger {
         )?;
         Ok(())
     }
+
+    // --- Paired Devices ---
+
+    pub fn upsert_paired_device(&self, device: &PairedDevice, token_hash: &str) -> CoreResult<()> {
+        let device_id = device.device_id.to_string();
+        let paired_at = fmt_ts(device.paired_at);
+        let last_seen_at = fmt_ts(device.last_seen_at);
+        let revoked = i64::from(device.revoked);
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO paired_devices (device_id, device_name, platform, token_hash, paired_at, last_seen_at, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(device_id) DO UPDATE SET
+                device_name = excluded.device_name,
+                platform = excluded.platform,
+                token_hash = excluded.token_hash,
+                paired_at = excluded.paired_at,
+                last_seen_at = excluded.last_seen_at,
+                revoked = excluded.revoked",
+            params![
+                device_id,
+                device.device_name,
+                device.platform,
+                token_hash,
+                paired_at,
+                last_seen_at,
+                revoked,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_paired_devices(&self) -> CoreResult<Vec<PairedDevice>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, device_name, platform, paired_at, last_seen_at, revoked
+             FROM paired_devices
+             ORDER BY paired_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_str, device_name, platform, paired_s, last_seen_s, revoked) = row?;
+            out.push(PairedDevice {
+                device_id: Uuid::parse_str(&id_str)?,
+                device_name,
+                platform,
+                paired_at: parse_ts(&paired_s)?,
+                last_seen_at: parse_ts(&last_seen_s)?,
+                revoked: revoked != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn authenticate_device_token(
+        &self,
+        plaintext_token: &str,
+    ) -> CoreResult<Option<PairedDevice>> {
+        if plaintext_token.is_empty() {
+            return Ok(None);
+        }
+        let expected_hash = crate::pairing::sha256_hex(plaintext_token.as_bytes());
+        let conn = self.conn.lock();
+        let row: Option<(String, String, String, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT device_id, device_name, platform, token_hash, paired_at, last_seen_at, revoked
+                 FROM paired_devices
+                 WHERE token_hash = ?1",
+                params![expected_hash],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((id_str, device_name, platform, stored_hash, paired_s, _last_seen_s, revoked)) =
+            row
+        else {
+            return Ok(None);
+        };
+
+        if revoked != 0 || !crate::pairing::ct_eq(stored_hash.as_bytes(), expected_hash.as_bytes())
+        {
+            return Ok(None);
+        }
+
+        let now = Utc::now();
+        conn.execute(
+            "UPDATE paired_devices SET last_seen_at = ?1 WHERE device_id = ?2",
+            params![fmt_ts(now), id_str],
+        )?;
+
+        Ok(Some(PairedDevice {
+            device_id: Uuid::parse_str(&id_str)?,
+            device_name,
+            platform,
+            paired_at: parse_ts(&paired_s)?,
+            last_seen_at: now,
+            revoked: false,
+        }))
+    }
+
+    pub fn revoke_paired_device(&self, device_id: Uuid) -> CoreResult<bool> {
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "UPDATE paired_devices SET revoked = 1 WHERE device_id = ?1",
+            params![device_id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 fn fmt_ts(dt: DateTime<Utc>) -> String {
@@ -765,6 +911,7 @@ mod tests {
             state,
             role: SessionRole::Standard,
             knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id: None,
@@ -989,5 +1136,55 @@ mod tests {
         let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(db_mode, 0o600);
+    }
+
+    #[test]
+    fn paired_devices_auth_updates_last_seen_and_revocation_rejects() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let store = crate::pairing::PairingTicketStore::new();
+        let t0 = Utc::now() - Duration::seconds(60);
+
+        let ticket = store
+            .create_ticket_at("studio", "http://127.0.0.1:7500", Some(300), t0)
+            .unwrap();
+        let (device, bearer_token, token_hash) = store
+            .redeem_ticket(&ticket.token, "iPhone 16", "ios", t0 + Duration::seconds(5))
+            .unwrap();
+
+        ledger.upsert_paired_device(&device, &token_hash).unwrap();
+        let listed = ledger.list_paired_devices().unwrap();
+        assert_eq!(listed, vec![device.clone()]);
+
+        // Wrong token returns None
+        assert!(
+            ledger
+                .authenticate_device_token("invalid-bearer-token")
+                .unwrap()
+                .is_none()
+        );
+        assert!(ledger.authenticate_device_token("").unwrap().is_none());
+
+        // Valid token authenticates and updates last_seen_at
+        let authed = ledger
+            .authenticate_device_token(&bearer_token)
+            .unwrap()
+            .expect("expected valid bearer token to authenticate");
+        assert_eq!(authed.device_id, device.device_id);
+        assert!(!authed.revoked);
+        assert!(authed.last_seen_at > device.last_seen_at);
+
+        // Revoking marks revoked = true and rejects future auth attempts
+        assert!(ledger.revoke_paired_device(device.device_id).unwrap());
+        assert!(!ledger.revoke_paired_device(new_id()).unwrap());
+        assert!(
+            ledger
+                .authenticate_device_token(&bearer_token)
+                .unwrap()
+                .is_none()
+        );
+
+        let listed_after = ledger.list_paired_devices().unwrap();
+        assert_eq!(listed_after.len(), 1);
+        assert!(listed_after[0].revoked);
     }
 }

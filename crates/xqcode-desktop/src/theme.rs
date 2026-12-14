@@ -47,6 +47,36 @@ pub const DIFF_HUNK_TEXT: u32 = 0x79b8ff;
 pub const BG_BLOCKED_TINT: u32 = 0x262015;
 pub const BORDER_BLOCKED: u32 = 0x594520;
 
+// Party Mode: the one deliberately loud accent in the otherwise restrained palette.
+pub const PARTY_MAGENTA: u32 = 0xff3fd2;
+pub const PARTY_AMBER: u32 = 0xffb627;
+pub const BG_PARTY_TINT: u32 = 0x2e1530;
+pub const BORDER_PARTY: u32 = 0x8a2d7a;
+/// Crisp vivid neon cycle used by the animated Party Mode shimmer bar and badges.
+pub const PARTY_PALETTE: &[u32] = &[
+    0xff3fd2, // neon magenta
+    0xb46bff, // electric violet
+    0x3fa9ff, // laser blue
+    0x2fe6c8, // aqua mint
+    0x9dff4a, // acid lime
+    0xffb627, // amber
+    0xff5f6d, // hot coral
+];
+
+/// Party color for a shimmer segment `offset` at animation frame `anim_frame`.
+pub fn party_shimmer_color(anim_frame: u64, offset: usize) -> u32 {
+    let idx = (anim_frame as usize).wrapping_add(offset) % PARTY_PALETTE.len();
+    PARTY_PALETTE[idx]
+}
+
+// Push-to-talk recording indicator
+pub const REC_RED: u32 = 0xff453a;
+pub const BG_REC_TINT: u32 = 0x3a1616;
+
+// Pairing QR code: pure black modules on a pure white quiet zone for reliable scanning.
+pub const QR_DARK: u32 = 0x000000;
+pub const QR_LIGHT: u32 = 0xffffff;
+
 pub fn state_color(state: &AgentState) -> u32 {
     match state {
         AgentState::Blocked {
@@ -131,12 +161,10 @@ pub fn worker_state_color(state: WorkerState) -> u32 {
 }
 
 pub fn project_avatar_color(name: &str) -> u32 {
-    const PALETTE: &[u32] = &[
-        0x3b6ea5, 0x3b8a6b, 0x8a643b, 0x6d5699, 0x99566b, 0x4a7d8a,
-    ];
-    let hash = name
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    const PALETTE: &[u32] = &[0x3b6ea5, 0x3b8a6b, 0x8a643b, 0x6d5699, 0x99566b, 0x4a7d8a];
+    let hash = name.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(b as usize)
+    });
     PALETTE[hash % PALETTE.len()]
 }
 
@@ -454,9 +482,18 @@ pub fn resolve_installed_font(
 
     // Common cross-platform alias resolution (e.g. "MesloLGS Nerd Font" -> "MesloLGS NF").
     let aliases: &[(&str, &[&str])] = &[
-        ("meslolgs nerd font", &["meslolgs nf", "meslolgs nerd font mono"]),
-        ("firacode nerd font", &["firacode nerd font mono", "fira code nerd font"]),
-        ("jetbrainsmono nerd font", &["jetbrainsmono nerd font mono", "jetbrains mono"]),
+        (
+            "meslolgs nerd font",
+            &["meslolgs nf", "meslolgs nerd font mono"],
+        ),
+        (
+            "firacode nerd font",
+            &["firacode nerd font mono", "fira code nerd font"],
+        ),
+        (
+            "jetbrainsmono nerd font",
+            &["jetbrainsmono nerd font mono", "jetbrains mono"],
+        ),
         ("hack nerd font", &["hack nerd font mono"]),
         ("sf mono", &[".sf ns mono", "menlo"]),
     ];
@@ -707,10 +744,8 @@ pub fn preview_font_with_installed(family: &str, installed_all: &[String]) -> gp
 
     if !installed_all.is_empty() {
         // Prioritize every actually installed Nerd Font on this machine first!
-        let mut installed_nerds: Vec<&String> = installed_all
-            .iter()
-            .filter(|f| is_nerd_font(f))
-            .collect();
+        let mut installed_nerds: Vec<&String> =
+            installed_all.iter().filter(|f| is_nerd_font(f)).collect();
         installed_nerds.sort_by_key(|name| terminal_font_rank(name));
         for nerd in installed_nerds {
             let key = nerd.to_ascii_lowercase();
@@ -926,10 +961,8 @@ mod tests {
         assert_eq!(neg_inf.line_height, defaults.line_height);
 
         // Out-of-range values loaded from disk are clamped to safe bounds.
-        let dir = std::env::temp_dir().join(format!(
-            "xqcode-prefs-sanitize-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xqcode-prefs-sanitize-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let low_path = dir.join("low.json");
         std::fs::write(&low_path, r#"{"font_size_px": -5.0, "line_height": 0.0}"#).unwrap();
@@ -938,7 +971,11 @@ mod tests {
         assert_eq!(loaded_low.line_height, 1.0);
 
         let high_path = dir.join("high.json");
-        std::fs::write(&high_path, r#"{"font_size_px": 999.0, "line_height": 12.5}"#).unwrap();
+        std::fs::write(
+            &high_path,
+            r#"{"font_size_px": 999.0, "line_height": 12.5}"#,
+        )
+        .unwrap();
         let loaded_high = TerminalPreferences::load_from_path(&high_path);
         assert_eq!(loaded_high.font_size_px, 24.0);
         assert_eq!(loaded_high.line_height, 2.0);
@@ -959,10 +996,8 @@ mod tests {
         assert!(default_app.general.mega_mode);
         assert_eq!(default_app.terminal, TerminalPreferences::default());
 
-        let dir = std::env::temp_dir().join(format!(
-            "xqcode-app-prefs-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xqcode-app-prefs-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
 
         // Legacy preferences.json containing only TerminalPreferences fields defaults mega_mode to true.

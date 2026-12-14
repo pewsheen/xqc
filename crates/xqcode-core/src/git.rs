@@ -41,7 +41,8 @@ pub async fn inspect_git_status(dir: &Path) -> GitStatusSnapshot {
 
     // Parse branch, ahead/behind, and file status entries using porcelain v2 -z.
     let mut entries: Vec<(String, String, bool)> = Vec::new();
-    if let Some(status_out) = run_git(&root_path, &["status", "--porcelain=v2", "--branch", "-z"]).await
+    if let Some(status_out) =
+        run_git(&root_path, &["status", "--porcelain=v2", "--branch", "-z"]).await
         && status_out.status.success()
     {
         let raw = &status_out.stdout;
@@ -57,7 +58,8 @@ pub async fn inspect_git_status(dir: &Path) -> GitStatusSnapshot {
             if let Some(rest) = text.strip_prefix("# branch.head ") {
                 if rest != "(detached)" {
                     snap.branch = Some(rest.to_string());
-                } else if let Some(oid_out) = run_git(&root_path, &["rev-parse", "--short", "HEAD"]).await
+                } else if let Some(oid_out) =
+                    run_git(&root_path, &["rev-parse", "--short", "HEAD"]).await
                     && oid_out.status.success()
                 {
                     let sha = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
@@ -182,8 +184,14 @@ async fn collect_numstat(root: &Path, staged: bool) -> HashMap<String, (u32, u32
         }
         let line = String::from_utf8_lossy(rec);
         let mut fields = line.splitn(3, '\t');
-        let add = fields.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let del = fields.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let add = fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let del = fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
         let path_part = fields.next().unwrap_or("");
         let path = if path_part.is_empty() {
             // Rename format under -z: "add\tdel\t\0old\0new"
@@ -368,7 +376,11 @@ mod tests {
         assert_eq!(modified.additions, 2);
         assert_eq!(modified.deletions, 1);
 
-        let untracked = snap.files.iter().find(|f| f.path == "new_file.txt").unwrap();
+        let untracked = snap
+            .files
+            .iter()
+            .find(|f| f.path == "new_file.txt")
+            .unwrap();
         assert_eq!(untracked.status, "?");
         assert_eq!(untracked.additions, 2);
 

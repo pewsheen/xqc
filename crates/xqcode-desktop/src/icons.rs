@@ -14,6 +14,7 @@ pub const ICON_SETTINGS: &str = "icons/settings.svg";
 pub const ICON_SPLIT_RIGHT: &str = "icons/split_right.svg";
 pub const ICON_SPLIT_DOWN: &str = "icons/split_down.svg";
 pub const ICON_CLOSE_PANE: &str = "icons/close_pane.svg";
+pub const ICON_MIC: &str = "icons/mic.svg";
 
 /// Returns `(svg_asset_path, brand_rgb_hex)` for any thread's agent, Shepherd assistant, or meeting role.
 /// When no coding agent is active (`AgentKind::Shell`), shows the crisp Shell terminal icon.
@@ -77,7 +78,8 @@ const SVG_OPENCODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 </svg>"#;
 
 // Emergency Meeting broadcast / multi-agent sync mark
-const SVG_MEETING: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+const SVG_MEETING: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <circle cx="8" cy="8" r="2.2" fill="currentColor"/>
   <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.35" stroke-dasharray="2.4 2"/>
   <circle cx="8" cy="2.3" r="1.1" fill="currentColor"/>
@@ -100,13 +102,15 @@ const SVG_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 </svg>"#;
 
 // Split Right (side-by-side columns, Rex / iTerm2 style)
-const SVG_SPLIT_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+const SVG_SPLIT_RIGHT: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
   <path d="M8 2.5V13.5" stroke="currentColor" stroke-width="1.3"/>
 </svg>"#;
 
 // Split Down (stacked rows, Rex / iTerm2 style)
-const SVG_SPLIT_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+const SVG_SPLIT_DOWN: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
   <path d="M1.75 8H14.25" stroke="currentColor" stroke-width="1.3"/>
 </svg>"#;
@@ -114,6 +118,13 @@ const SVG_SPLIT_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 // Crisp close pane × mark
 const SVG_CLOSE_PANE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+</svg>"#;
+
+// Push-to-talk microphone capsule on a stand
+const SVG_MIC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="5.6" y="1.6" width="4.8" height="8" rx="2.4" stroke="currentColor" stroke-width="1.35"/>
+  <path d="M3.4 7.6C3.4 10.15 5.46 12.2 8 12.2C10.54 12.2 12.6 10.15 12.6 7.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+  <path d="M8 12.2V14.4M5.9 14.4H10.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
 </svg>"#;
 
 pub struct EmbeddedAssets;
@@ -133,6 +144,7 @@ impl AssetSource for EmbeddedAssets {
             ICON_SPLIT_RIGHT => Some(SVG_SPLIT_RIGHT),
             ICON_SPLIT_DOWN => Some(SVG_SPLIT_DOWN),
             ICON_CLOSE_PANE => Some(SVG_CLOSE_PANE),
+            ICON_MIC => Some(SVG_MIC),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -152,6 +164,7 @@ impl AssetSource for EmbeddedAssets {
             ICON_SPLIT_RIGHT,
             ICON_SPLIT_DOWN,
             ICON_CLOSE_PANE,
+            ICON_MIC,
         ];
         Ok(all
             .into_iter()
@@ -181,6 +194,7 @@ mod tests {
             ICON_SPLIT_RIGHT,
             ICON_SPLIT_DOWN,
             ICON_CLOSE_PANE,
+            ICON_MIC,
         ] {
             let loaded = assets.load(path).unwrap().expect("asset must exist");
             let text = std::str::from_utf8(&loaded).unwrap();

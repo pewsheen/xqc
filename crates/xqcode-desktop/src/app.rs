@@ -128,12 +128,14 @@ impl XqcodeApp {
                                 }
                             )
                         });
-                        let has_animated_session = app.state.sessions.iter().any(|s| {
-                            matches!(
-                                s.state,
-                                AgentState::Working { .. } | AgentState::Blocked { .. }
-                            )
-                        });
+                        let has_animated_session = app.state.voice_status.recording
+                            || app.state.sessions.iter().any(|s| {
+                                s.party_mode
+                                    || matches!(
+                                        s.state,
+                                        AgentState::Working { .. } | AgentState::Blocked { .. }
+                                    )
+                            });
                         // Periodic gentle git status refresh every ~5 seconds while connected.
                         if app.state.daemon_connected && tick.is_multiple_of(100) {
                             app.refresh_git_status_quiet();
@@ -254,7 +256,11 @@ impl XqcodeApp {
     pub fn resize_visible_terminals(&mut self) {
         let (total_w, total_h) = self.last_viewport_size;
         let sidebar_w = if self.state.sidebar_open { 262.0 } else { 0.0 };
-        let drawer_w = if self.state.right_panel_open { 368.0 } else { 0.0 };
+        let drawer_w = if self.state.right_panel_open {
+            368.0
+        } else {
+            0.0
+        };
         let center_w = (total_w - sidebar_w - drawer_w - 16.0).max(320.0);
         let center_h = (total_h - 46.0 - 14.0).max(200.0);
 
@@ -746,7 +752,15 @@ impl XqcodeApp {
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        let entering_remote = tab == SettingsTab::Remote
+            && !(self.state.center_view == CenterView::Settings
+                && self.state.settings_tab == SettingsTab::Remote);
         self.state.open_settings(tab);
+        if entering_remote {
+            // Refresh live fleet remotes + paired companion devices whenever the tab is opened.
+            self.bridge.list_remotes();
+            self.bridge.list_paired_devices();
+        }
         cx.notify();
     }
 
@@ -838,6 +852,91 @@ impl XqcodeApp {
         cx.notify();
     }
 
+    /// Flips Party Mode for a thread: optimistic local toggle, then syncs `SetSessionPartyMode`.
+    pub fn toggle_session_party_mode(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let Some(current) = self.state.session_by_id(sid).map(|s| s.party_mode) else {
+            return;
+        };
+        let enabled = !current;
+        self.state.toggle_party_mode_local(sid);
+        self.bridge.set_session_party_mode(sid, enabled);
+        self.state.status_banner = Some(if enabled {
+            "Party Mode ON — this thread is now wildly creative.".to_string()
+        } else {
+            "Party Mode off — back to business.".to_string()
+        });
+        cx.notify();
+    }
+
+    /// Requests a fresh single-use pairing ticket (QR + URI) from `xqcd` and shows Settings → Remote.
+    pub fn generate_pairing_qr(&mut self, cx: &mut Context<Self>) {
+        if !(self.state.center_view == CenterView::Settings
+            && self.state.settings_tab == SettingsTab::Remote)
+        {
+            self.open_settings(SettingsTab::Remote, cx);
+        }
+        self.bridge
+            .create_pairing_ticket(Some(300), Some("xQcode Desktop".to_string()));
+        if !self.state.daemon_connected {
+            self.state.status_banner =
+                Some("Starting xqcd daemon — generating pairing QR…".to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn copy_pairing_uri(&mut self, cx: &mut Context<Self>) {
+        if let Some(uri) = self
+            .state
+            .pairing_ticket
+            .as_ref()
+            .map(|t| t.pairing_uri.clone())
+        {
+            self.copy_text(uri, "pairing URI", cx);
+        }
+    }
+
+    pub fn refresh_paired_devices(&mut self, cx: &mut Context<Self>) {
+        self.bridge.list_remotes();
+        self.bridge.list_paired_devices();
+        cx.notify();
+    }
+
+    pub fn revoke_paired_device(&mut self, device_id: Uuid, cx: &mut Context<Self>) {
+        if self.state.mark_paired_device_revoked(device_id) {
+            self.bridge.revoke_paired_device(device_id);
+        }
+        cx.notify();
+    }
+
+    /// Push-to-talk toggle (Mic button / ⌘⇧V): starts or stops on-device voice capture.
+    /// The transcript arrives via `VoiceTranscriptReady` and is inserted into the composer.
+    pub fn toggle_voice_capture(&mut self, cx: &mut Context<Self>) {
+        if self.state.voice_status.recording {
+            let target = if self.state.center_view == CenterView::Session {
+                self.state
+                    .selected_session()
+                    .filter(|s| s.mode == SessionMode::Gui)
+                    .map(|s| s.id)
+            } else {
+                None
+            };
+            self.state.voice_status.recording = false;
+            self.bridge.stop_voice_capture(target, false);
+            self.state.status_banner = Some("Transcribing voice prompt…".to_string());
+        } else {
+            self.state.voice_status.recording = true;
+            self.state.voice_status.duration_ms = 0;
+            self.bridge.start_voice_capture();
+            self.state.status_banner = Some(if self.state.daemon_connected {
+                "Listening… press ⌘⇧V or the mic again to stop.".to_string()
+            } else {
+                "Starting xqcd daemon — voice capture queued…".to_string()
+            });
+        }
+        cx.notify();
+    }
+
     pub fn delete_shared_memory(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.state.shared_memories.retain(|m| m.id != id);
         self.bridge.delete_memory(id);
@@ -906,12 +1005,7 @@ impl XqcodeApp {
             .selected_session()
             .is_some_and(|s| s.workspace_path == path);
         if !current_matches {
-            if let Some(sid) = self
-                .state
-                .sessions_for_project(&path)
-                .first()
-                .map(|s| s.id)
-            {
+            if let Some(sid) = self.state.sessions_for_project(&path).first().map(|s| s.id) {
                 self.state.select_session(sid);
             } else {
                 self.state
@@ -997,7 +1091,11 @@ impl XqcodeApp {
             SessionMode::Terminal => Some(if effective_agent == AgentKind::Shell {
                 format!("shell ({})", project_basename(&workspace))
             } else {
-                format!("{} ({})", effective_agent.as_str(), project_basename(&workspace))
+                format!(
+                    "{} ({})",
+                    effective_agent.as_str(),
+                    project_basename(&workspace)
+                )
             }),
             SessionMode::Gui => None,
         };
@@ -1019,8 +1117,7 @@ impl XqcodeApp {
             Some(rows),
         );
         if !self.state.daemon_connected {
-            self.state.status_banner =
-                Some("Starting xqcd daemon — session queued...".to_string());
+            self.state.status_banner = Some("Starting xqcd daemon — session queued...".to_string());
         }
         cx.notify();
     }
@@ -1420,7 +1517,8 @@ impl XqcodeApp {
         let rel_x = (f32::from(position.x) - origin_x - GRID_PAD_X).max(0.0);
         let rel_y = (f32::from(position.y) - origin_y - GRID_PAD_Y).max(0.0);
         let char_w = self.measured_term_char_w.max(6.0);
-        let row_h = (self.state.terminal_prefs.font_size_px * self.state.terminal_prefs.line_height)
+        let row_h = (self.state.terminal_prefs.font_size_px
+            * self.state.terminal_prefs.line_height)
             .max(12.0);
         let col = ((rel_x / char_w).floor() as usize).min(usize::from(cols.saturating_sub(1)));
         let row = ((rel_y / row_h).floor() as usize).min(usize::from(rows.saturating_sub(1)));
@@ -1650,7 +1748,13 @@ impl XqcodeApp {
                     t.wants_mouse_motion(),
                 )
             })
-            .unwrap_or((self.last_terminal_size.0, self.last_terminal_size.1, false, false, false));
+            .unwrap_or((
+                self.last_terminal_size.0,
+                self.last_terminal_size.1,
+                false,
+                false,
+                false,
+            ));
 
         if dragging_sel && event.pressed_button == Some(MouseButton::Left) {
             let cell = self.terminal_point_to_cell_for_pane(pane_id, event.position, cols, rows);
@@ -1719,14 +1823,17 @@ impl XqcodeApp {
                     t.is_mouse_reporting_active(),
                 )
             })
-            .unwrap_or((self.last_terminal_size.0, self.last_terminal_size.1, false, false));
+            .unwrap_or((
+                self.last_terminal_size.0,
+                self.last_terminal_size.1,
+                false,
+                false,
+            ));
 
         if dragging_sel {
             if let Some(term) = self.state.terminals.get_mut(&sid) {
                 term.finish_selection();
-                if copy_on_select
-                    && let Some(selected) = term.selected_text()
-                {
+                if copy_on_select && let Some(selected) = term.selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(selected));
                     self.state.status_banner =
                         Some("Copied selected terminal text to clipboard.".into());
@@ -1825,8 +1932,7 @@ impl XqcodeApp {
     }
 
     pub fn cycle_terminal_theme(&mut self, cx: &mut Context<Self>) {
-        self.state.terminal_prefs.theme_id =
-            self.state.terminal_prefs.next_theme_id().to_string();
+        self.state.terminal_prefs.theme_id = self.state.terminal_prefs.next_theme_id().to_string();
         self.persist_terminal_prefs();
         cx.notify();
     }
@@ -1934,6 +2040,10 @@ impl XqcodeApp {
                 }
                 "d" if mods.shift => {
                     self.split_focused_pane(SplitAxis::Vertical, None, cx);
+                    return;
+                }
+                "v" if mods.shift => {
+                    self.toggle_voice_capture(cx);
                     return;
                 }
                 "d" => {
@@ -2338,7 +2448,20 @@ impl XqcodeApp {
             "one_for_all_enabled": self.state.one_for_all.enabled,
             "shared_memories_count": self.state.shared_memories.len(),
             "assistant_label": self.state.assistant_session().map(|s| s.label.clone()),
+            "pairing_qr_rendered": self.pairing_qr_rendered(),
+            "paired_devices_count": self.state.active_paired_device_count(),
+            "party_mode_active": self.state.party_mode_active(),
         })
+    }
+
+    /// True when Settings → Remote & Pairing is visible with a non-empty square QR matrix.
+    pub fn pairing_qr_rendered(&self) -> bool {
+        self.state.center_view == CenterView::Settings
+            && self.state.settings_tab == SettingsTab::Remote
+            && self.state.pairing_ticket.as_ref().is_some_and(|t| {
+                !t.qr_matrix.is_empty()
+                    && t.qr_matrix.iter().all(|row| row.len() == t.qr_matrix.len())
+            })
     }
 
     /// Execute one opt-in verification driver line (only invoked when `XQCODE_TLA_CMD_FILE` is set).
@@ -2391,9 +2514,17 @@ impl XqcodeApp {
                 let tab = match arg.to_ascii_lowercase().as_str() {
                     "models" => SettingsTab::Models,
                     "terminal" => SettingsTab::Terminal,
+                    "remote" | "pairing" => SettingsTab::Remote,
                     _ => SettingsTab::General,
                 };
                 self.open_settings(tab, cx);
+            }
+            "generate_pairing_qr" => self.generate_pairing_qr(cx),
+            "toggle_party_mode" => {
+                let sid = Uuid::parse_str(arg).ok().or(self.state.selected_session_id);
+                if let Some(sid) = sid {
+                    self.toggle_session_party_mode(sid, cx);
+                }
             }
             "close_settings" => self.close_settings(cx),
             "hide_right_panel" => {
@@ -2486,7 +2617,12 @@ mod tests {
         ProviderStatus, QuotaPolicy, SessionInfo, UsageTelemetry, new_id,
     };
 
-    fn make_session(workspace: &str, mode: SessionMode, agent: AgentKind, label: &str) -> SessionInfo {
+    fn make_session(
+        workspace: &str,
+        mode: SessionMode,
+        agent: AgentKind,
+        label: &str,
+    ) -> SessionInfo {
         let now = Utc::now();
         SessionInfo {
             id: new_id(),
@@ -2499,6 +2635,7 @@ mod tests {
             state: AgentState::Idle,
             role: xqcode_proto::SessionRole::default(),
             knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id: None,
@@ -2536,93 +2673,98 @@ mod tests {
 
         // Feed real daemon notifications: providers, sessions, streaming deltas, git diff, PTY output.
         app.update(cx, |app, cx| {
-            app.bridge.push_local_notification(BridgeNotification::ConnectionChanged(true));
-            app.bridge.push_local_notification(BridgeNotification::ProvidersLoaded(vec![
-                ProviderStatus {
-                    agent: AgentKind::Agy,
-                    binary_name: "agy".to_string(),
-                    installed: true,
-                    binary_path: Some("/usr/local/bin/agy".to_string()),
-                    version: Some("1.5.30".to_string()),
-                    models: Vec::new(),
-                },
-                ProviderStatus {
-                    agent: AgentKind::Codex,
-                    binary_name: "codex".to_string(),
-                    installed: true,
-                    binary_path: Some("/usr/local/bin/codex".to_string()),
-                    version: Some("0.166.0".to_string()),
-                    models: Vec::new(),
-                },
-            ]));
-            app.bridge.push_local_notification(BridgeNotification::SessionsLoaded(vec![
-                gui_sess.clone(),
-                term_sess.clone(),
-            ]));
-            app.bridge.push_local_notification(BridgeNotification::MessagesLoaded {
-                session_id: gui_id,
-                messages: vec![
-                    ChatMessage {
-                        id: new_id(),
-                        session_id: gui_id,
-                        role: ChatRole::User,
-                        content: "Check cargo build".to_string(),
-                        tool_name: None,
-                        metadata: None,
-                        created_at: Utc::now(),
+            app.bridge
+                .push_local_notification(BridgeNotification::ConnectionChanged(true));
+            app.bridge
+                .push_local_notification(BridgeNotification::ProvidersLoaded(vec![
+                    ProviderStatus {
+                        agent: AgentKind::Agy,
+                        binary_name: "agy".to_string(),
+                        installed: true,
+                        binary_path: Some("/usr/local/bin/agy".to_string()),
+                        version: Some("1.5.30".to_string()),
+                        models: Vec::new(),
                     },
-                    ChatMessage {
-                        id: new_id(),
-                        session_id: gui_id,
-                        role: ChatRole::ToolCall,
-                        content: "cargo check".to_string(),
-                        tool_name: Some("run_command".to_string()),
-                        metadata: None,
-                        created_at: Utc::now(),
+                    ProviderStatus {
+                        agent: AgentKind::Codex,
+                        binary_name: "codex".to_string(),
+                        installed: true,
+                        binary_path: Some("/usr/local/bin/codex".to_string()),
+                        version: Some("0.166.0".to_string()),
+                        models: Vec::new(),
                     },
-                    ChatMessage {
-                        id: new_id(),
-                        session_id: gui_id,
-                        role: ChatRole::Assistant,
-                        content: "Build is green.\n```bash\ncargo test\n```".to_string(),
-                        tool_name: None,
-                        metadata: None,
-                        created_at: Utc::now(),
-                    },
-                ],
-            });
-            app.bridge.push_local_notification(BridgeNotification::Event(
-                DaemonEvent::MessageDelta {
+                ]));
+            app.bridge
+                .push_local_notification(BridgeNotification::SessionsLoaded(vec![
+                    gui_sess.clone(),
+                    term_sess.clone(),
+                ]));
+            app.bridge
+                .push_local_notification(BridgeNotification::MessagesLoaded {
+                    session_id: gui_id,
+                    messages: vec![
+                        ChatMessage {
+                            id: new_id(),
+                            session_id: gui_id,
+                            role: ChatRole::User,
+                            content: "Check cargo build".to_string(),
+                            tool_name: None,
+                            metadata: None,
+                            created_at: Utc::now(),
+                        },
+                        ChatMessage {
+                            id: new_id(),
+                            session_id: gui_id,
+                            role: ChatRole::ToolCall,
+                            content: "cargo check".to_string(),
+                            tool_name: Some("run_command".to_string()),
+                            metadata: None,
+                            created_at: Utc::now(),
+                        },
+                        ChatMessage {
+                            id: new_id(),
+                            session_id: gui_id,
+                            role: ChatRole::Assistant,
+                            content: "Build is green.\n```bash\ncargo test\n```".to_string(),
+                            tool_name: None,
+                            metadata: None,
+                            created_at: Utc::now(),
+                        },
+                    ],
+                });
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::MessageDelta {
                     session_id: gui_id,
                     role: ChatRole::Assistant,
                     delta: "Streaming token...".to_string(),
-                },
-            ));
-            app.bridge.push_local_notification(BridgeNotification::GitStatusLoaded {
-                workspace_path: ws.clone(),
-                status: GitStatusSnapshot {
-                    is_git_repo: true,
-                    repo_root: Some(ws.clone()),
-                    branch: Some("main".to_string()),
-                    ahead: 0,
-                    behind: 0,
-                    total_additions: 4,
-                    total_deletions: 1,
-                    files: vec![GitFileChange {
-                        path: "src/main.rs".to_string(),
-                        status: "M".to_string(),
-                        staged: false,
-                        additions: 4,
-                        deletions: 1,
-                    }],
-                },
-            });
-            app.bridge.push_local_notification(BridgeNotification::GitDiffLoaded(GitDiffResult {
-                file_path: Some("src/main.rs".to_string()),
-                staged: false,
-                diff: "@@ -1,2 +1,3 @@\n-old\n+new\n context".to_string(),
-                truncated: false,
-            }));
+                }));
+            app.bridge
+                .push_local_notification(BridgeNotification::GitStatusLoaded {
+                    workspace_path: ws.clone(),
+                    status: GitStatusSnapshot {
+                        is_git_repo: true,
+                        repo_root: Some(ws.clone()),
+                        branch: Some("main".to_string()),
+                        ahead: 0,
+                        behind: 0,
+                        total_additions: 4,
+                        total_deletions: 1,
+                        files: vec![GitFileChange {
+                            path: "src/main.rs".to_string(),
+                            status: "M".to_string(),
+                            staged: false,
+                            additions: 4,
+                            deletions: 1,
+                        }],
+                    },
+                });
+            app.bridge
+                .push_local_notification(BridgeNotification::GitDiffLoaded(GitDiffResult {
+                    file_path: Some("src/main.rs".to_string()),
+                    staged: false,
+                    diff: "@@ -1,2 +1,3 @@\n-old\n+new\n context".to_string(),
+                    truncated: false,
+                }));
             assert!(app.drain_bridge_notifications());
             cx.notify();
         });
@@ -2631,12 +2773,11 @@ mod tests {
         // Switch to terminal session and feed real ANSI color PTY output.
         app.update(cx, |app, cx| {
             app.select_session(term_id, cx);
-            app.bridge.push_local_notification(BridgeNotification::Event(
-                DaemonEvent::PtyOutput {
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::PtyOutput {
                     session_id: term_id,
                     data_b64: BASE64.encode(b"\x1b[32mPASS\x1b[0m all tests\r\n"),
-                },
-            ));
+                }));
             assert!(app.drain_bridge_notifications());
             cx.notify();
         });
@@ -2666,11 +2807,13 @@ mod tests {
         cx.refresh().unwrap();
 
         let requests = app.read_with(cx, |app, _| app.bridge.take_recorded_requests());
-        assert!(
-            requests
-                .iter()
-                .any(|r| matches!(r, DaemonRequest::CreateSession { mode: SessionMode::Gui, .. }))
-        );
+        assert!(requests.iter().any(|r| matches!(
+            r,
+            DaemonRequest::CreateSession {
+                mode: SessionMode::Gui,
+                ..
+            }
+        )));
 
         // Simulate daemon returning SessionLoaded -> queued initial prompt should auto-dispatch!
         let ws = app.read_with(cx, |app, _| app.state.workspace_path.clone());
@@ -2758,7 +2901,10 @@ mod tests {
         app.update(cx, |app, cx| {
             app.set_new_agent_project(Some(second_ws.clone()), cx);
             assert!(!app.state.project_menu_open);
-            assert_eq!(app.state.new_agent_project.as_deref(), Some(second_ws.as_str()));
+            assert_eq!(
+                app.state.new_agent_project.as_deref(),
+                Some(second_ws.as_str())
+            );
 
             app.toggle_model_menu(cx);
             assert!(app.state.model_menu_open);
@@ -2852,7 +2998,10 @@ mod tests {
         app.read_with(vcx, |app, _| {
             assert_eq!(app.state.terminal_prefs.theme_id, "dracula");
             assert_eq!(app.state.terminal_prefs.font_family, "FiraCode Nerd Font");
-            assert_eq!(app.state.terminal_prefs.cursor_style, CursorStyle::Underline);
+            assert_eq!(
+                app.state.terminal_prefs.cursor_style,
+                CursorStyle::Underline
+            );
             assert!(!app.state.terminal_prefs.bold_as_bright);
             assert!(app.last_viewport_size.0 > 0.0 && app.last_viewport_size.1 > 0.0);
         });
@@ -2900,7 +3049,10 @@ mod tests {
             assert!(app.state.project_menu_open);
         });
         vcx.refresh().unwrap();
-        vcx.simulate_click(gpui::point(gpui::px(10.0), gpui::px(10.0)), gpui::Modifiers::default());
+        vcx.simulate_click(
+            gpui::point(gpui::px(10.0), gpui::px(10.0)),
+            gpui::Modifiers::default(),
+        );
         vcx.refresh().unwrap();
         app.read_with(vcx, |app, _| {
             assert!(
@@ -2914,7 +3066,10 @@ mod tests {
             assert!(app.state.model_menu_open);
         });
         vcx.refresh().unwrap();
-        vcx.simulate_click(gpui::point(gpui::px(10.0), gpui::px(10.0)), gpui::Modifiers::default());
+        vcx.simulate_click(
+            gpui::point(gpui::px(10.0), gpui::px(10.0)),
+            gpui::Modifiers::default(),
+        );
         vcx.refresh().unwrap();
         app.read_with(vcx, |app, _| {
             assert!(
@@ -2970,7 +3125,12 @@ mod tests {
         orch.role = SessionRole::Orchestrator;
         let orch_id = orch.id;
 
-        let mut w1 = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "worker-1 (claude)");
+        let mut w1 = make_session(
+            &ws,
+            SessionMode::Gui,
+            AgentKind::Claude,
+            "worker-1 (claude)",
+        );
         w1.role = SessionRole::Worker;
         w1.parent_id = Some(orch_id);
         let w1_id = w1.id;
@@ -3083,9 +3243,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn assistant_live_projects_and_one_for_all_controls_work_and_render(
-        cx: &mut TestAppContext,
-    ) {
+    fn assistant_live_projects_and_one_for_all_controls_work_and_render(cx: &mut TestAppContext) {
         let ws = "/tmp/xqcode-assistant-test".to_string();
         let (app, vcx) = cx.add_window_view(|window, cx| {
             XqcodeApp::new_with_bridge(
@@ -3126,11 +3284,9 @@ mod tests {
             app.bridge
                 .push_local_notification(BridgeNotification::SessionLoaded(assistant.clone()));
             app.bridge
-                .push_local_notification(BridgeNotification::Event(
-                    DaemonEvent::SessionCreated {
-                        session: regular.clone(),
-                    },
-                ));
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::SessionCreated {
+                    session: regular.clone(),
+                }));
             assert!(app.drain_bridge_notifications());
             cx.notify();
         });
@@ -3138,7 +3294,10 @@ mod tests {
 
         app.read_with(vcx, |app, _| {
             assert_eq!(app.state.selected_session_id, Some(assistant_id));
-            assert_eq!(app.state.assistant_session().map(|s| s.id), Some(assistant_id));
+            assert_eq!(
+                app.state.assistant_session().map(|s| s.id),
+                Some(assistant_id)
+            );
             let roots = app.state.root_sessions_for_project(&ws);
             assert_eq!(roots.len(), 1);
             assert_eq!(roots[0].id, regular_id);
@@ -3151,9 +3310,11 @@ mod tests {
             app.open_assistant(cx);
             assert_eq!(app.state.selected_session_id, Some(assistant_id));
             let after = app.bridge.take_recorded_requests();
-            assert!(!after
-                .iter()
-                .any(|r| matches!(r, DaemonRequest::GetOrCreateAssistant { .. })));
+            assert!(
+                !after
+                    .iter()
+                    .any(|r| matches!(r, DaemonRequest::GetOrCreateAssistant { .. }))
+            );
         });
         vcx.refresh().unwrap();
 
@@ -3165,11 +3326,10 @@ mod tests {
             updated_at: Utc::now(),
         };
         app.update(vcx, |app, cx| {
-            app.bridge.push_local_notification(BridgeNotification::Event(
-                DaemonEvent::ProjectsUpdated {
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::ProjectsUpdated {
                     projects: vec![mcp_proj],
-                },
-            ));
+                }));
             assert!(app.drain_bridge_notifications());
             cx.notify();
         });
@@ -3223,19 +3383,20 @@ mod tests {
         // 5. Settings -> General renders One-for-All card, per-agent toggles, shared memories, and xqc-mcp copy.
         let mem_id = new_id();
         app.update(vcx, |app, cx| {
-            app.bridge.push_local_notification(BridgeNotification::MemoriesLoaded(vec![
-                xqcode_proto::MemoryEntry {
-                    id: mem_id,
-                    key: "build-rule".into(),
-                    content: "Always run cargo test --locked".into(),
-                    tags: vec!["rust".into()],
-                    workspace_path: Some(ws.clone()),
-                    source_session_id: Some(assistant_id),
-                    source_agent: Some(AgentKind::Agy),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                },
-            ]));
+            app.bridge
+                .push_local_notification(BridgeNotification::MemoriesLoaded(vec![
+                    xqcode_proto::MemoryEntry {
+                        id: mem_id,
+                        key: "build-rule".into(),
+                        content: "Always run cargo test --locked".into(),
+                        tags: vec!["rust".into()],
+                        workspace_path: Some(ws.clone()),
+                        source_session_id: Some(assistant_id),
+                        source_agent: Some(AgentKind::Agy),
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                    },
+                ]));
             assert!(app.drain_bridge_notifications());
             app.open_settings(SettingsTab::General, cx);
         });
@@ -3286,9 +3447,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn settings_models_tab_hiding_mru_and_grouping_toggle_render_cleanly(
-        cx: &mut TestAppContext,
-    ) {
+    fn settings_models_tab_hiding_mru_and_grouping_toggle_render_cleanly(cx: &mut TestAppContext) {
         let (app, vcx) = cx.add_window_view(XqcodeApp::new_headless_test);
 
         // 1. Open Settings -> Models and render default state.
@@ -3471,7 +3630,12 @@ mod tests {
         app.read_with(vcx, |app, _| {
             assert_eq!(app.state.pane_count(), 2);
             assert!(app.state.split_root.find_leaf(p_bottom_right).is_none());
-            assert!(app.state.split_root.find_leaf(app.state.focused_pane_id).is_some());
+            assert!(
+                app.state
+                    .split_root
+                    .find_leaf(app.state.focused_pane_id)
+                    .is_some()
+            );
         });
         vcx.refresh().unwrap();
 
@@ -3503,7 +3667,12 @@ mod tests {
             app.kill_session(term1_id, cx);
             assert_eq!(app.state.pane_count(), 3);
             assert!(app.state.split_root.find_leaf(p_top_right).is_none());
-            assert!(app.state.split_root.find_leaf(app.state.focused_pane_id).is_some());
+            assert!(
+                app.state
+                    .split_root
+                    .find_leaf(app.state.focused_pane_id)
+                    .is_some()
+            );
         });
         vcx.refresh().unwrap();
     }
@@ -3552,7 +3721,9 @@ mod tests {
                     agent: AgentKind::Claude,
                     binary_name: "claude".into(),
                     installed: true,
-                    binary_path: Some("/Users/jason/.local/share/mise/installs/node/22/bin/claude".into()),
+                    binary_path: Some(
+                        "/Users/jason/.local/share/mise/installs/node/22/bin/claude".into(),
+                    ),
                     version: Some("1.0.0".into()),
                     models: Vec::new(),
                 },
@@ -3722,7 +3893,10 @@ mod tests {
                 .expect("canvas paint callback must record split container bounds");
             let origin_x: f32 = bounds.origin.x.into();
             let width: f32 = bounds.size.width.into();
-            assert!(width > 100.0, "expected measured split width > 100px, got {width}");
+            assert!(
+                width > 100.0,
+                "expected measured split width > 100px, got {width}"
+            );
 
             let down = MouseDownEvent {
                 button: MouseButton::Left,
@@ -3750,7 +3924,9 @@ mod tests {
                 modifiers: gpui::Modifiers::default(),
             };
             app.on_workspace_mouse_move(&drag_min, cx);
-            assert!((app.state.pane_width_height_fraction(p_left).0 - MIN_SPLIT_RATIO).abs() < 1e-4);
+            assert!(
+                (app.state.pane_width_height_fraction(p_left).0 - MIN_SPLIT_RATIO).abs() < 1e-4
+            );
 
             // Drag back to 35% and release -> clears drag state and resizes visible terminals.
             let drag_35 = MouseMoveEvent {
@@ -3780,6 +3956,362 @@ mod tests {
             app.on_split_divider_mouse_down(root_split_id, SplitAxis::Horizontal, &dbl, cx);
             assert!(app.resizing_split.is_none());
             assert!((app.state.pane_width_height_fraction(p_left).0 - 0.50).abs() < 1e-4);
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn party_mode_toggle_syncs_daemon_and_renders_pill_shimmer_badge_and_placeholder(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = "/tmp/xqcode-party-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let chat = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "Brainstorm");
+        let other = make_session(&ws, SessionMode::Gui, AgentKind::Codex, "Other thread");
+        let chat_id = chat.id;
+        let other_id = other.id;
+
+        app.update(vcx, |app, cx| {
+            app.state.upsert_session(chat);
+            app.state.upsert_session(other);
+            app.select_session(chat_id, cx);
+            let _ = app.bridge.take_recorded_requests();
+            assert!(!app.state.party_mode_active());
+            assert_eq!(app.tla_state_snapshot()["party_mode_active"], false);
+
+            // Header pill / context menu action: optimistic local toggle + daemon sync.
+            app.toggle_session_party_mode(chat_id, cx);
+            assert!(app.state.session_by_id(chat_id).unwrap().party_mode);
+            assert!(app.state.party_mode_active());
+            assert_eq!(app.tla_state_snapshot()["party_mode_active"], true);
+            // Composer is empty, so the party placeholder + shimmer + sidebar badge render.
+            assert!(app.state.composer_text.is_empty());
+            app.anim_frame = 5;
+        });
+        vcx.refresh().unwrap();
+
+        let reqs = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        assert!(reqs.iter().any(|r| matches!(
+            r,
+            DaemonRequest::SetSessionPartyMode { session_id, enabled: true } if *session_id == chat_id
+        )));
+
+        // Advance the shimmer animation and open the sidebar right-click menu (Disable Party Mode).
+        app.update(vcx, |app, cx| {
+            app.anim_frame = 6;
+            app.state
+                .open_context_menu(40.0, 120.0, ContextMenuTarget::Thread(chat_id));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // Daemon confirmation for a different thread flows through SessionUpdated.
+        app.update(vcx, |app, cx| {
+            let mut confirmed = app.state.session_by_id(other_id).unwrap().clone();
+            confirmed.party_mode = true;
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::SessionUpdated {
+                    session: confirmed,
+                }));
+            assert!(app.drain_bridge_notifications());
+            assert!(app.state.session_by_id(other_id).unwrap().party_mode);
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // TLA+ driver toggles the selected thread back off.
+        app.update(vcx, |app, cx| {
+            app.state.close_popovers();
+            let _ = app.bridge.take_recorded_requests();
+            assert!(!app.apply_tla_driver_command("toggle_party_mode", cx));
+            assert!(!app.state.session_by_id(chat_id).unwrap().party_mode);
+            assert_eq!(app.tla_state_snapshot()["party_mode_active"], false);
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(reqs.iter().any(|r| matches!(
+                r,
+                DaemonRequest::SetSessionPartyMode { session_id, enabled: false } if *session_id == chat_id
+            )));
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn settings_remote_tab_renders_qr_matrix_fleet_and_revokes_paired_devices(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = "/tmp/xqcode-remote-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        // 1. TLA driver opens Settings -> Remote & Pairing, which refreshes remotes + devices.
+        app.update(vcx, |app, cx| {
+            let _ = app.bridge.take_recorded_requests();
+            assert!(!app.apply_tla_driver_command("open_settings remote", cx));
+            assert_eq!(app.state.center_view, CenterView::Settings);
+            assert_eq!(app.state.settings_tab, SettingsTab::Remote);
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(reqs.iter().any(|r| matches!(r, DaemonRequest::ListRemotes)));
+            assert!(
+                reqs.iter()
+                    .any(|r| matches!(r, DaemonRequest::ListPairedDevices))
+            );
+            assert_eq!(app.tla_state_snapshot()["pairing_qr_rendered"], false);
+        });
+        vcx.refresh().unwrap();
+
+        // 2. Generate pairing QR -> CreatePairingTicket; daemon replies with a real 21x21 matrix.
+        let n = 21usize;
+        let matrix: Vec<Vec<bool>> = (0..n)
+            .map(|y| {
+                (0..n)
+                    .map(|x| (x * 7 + y * 3) % 5 < 2 || (x < 7 && y < 7))
+                    .collect()
+            })
+            .collect();
+        let now = Utc::now();
+        let ticket = xqcode_proto::PairingTicket {
+            ticket_id: new_id(),
+            token: "tok_abc".into(),
+            pairing_uri: "xqcode://pair?host=studio&token=tok_abc".into(),
+            host_name: "studio".into(),
+            endpoint: "http://100.64.0.2:7500".into(),
+            expires_at: now + chrono::Duration::seconds(300),
+            single_use: true,
+            qr_ascii: String::new(),
+            qr_matrix: matrix.clone(),
+        };
+        let phone = new_id();
+        let tablet = new_id();
+        let device = |id, name: &str, platform: &str| xqcode_proto::PairedDevice {
+            device_id: id,
+            device_name: name.into(),
+            platform: platform.into(),
+            paired_at: now,
+            last_seen_at: now,
+            revoked: false,
+        };
+        app.update(vcx, |app, cx| {
+            assert!(!app.apply_tla_driver_command("generate_pairing_qr", cx));
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(reqs.iter().any(|r| matches!(
+                r,
+                DaemonRequest::CreatePairingTicket {
+                    ttl_secs: Some(300),
+                    ..
+                }
+            )));
+
+            app.bridge
+                .push_local_notification(BridgeNotification::PairingTicketCreated(ticket.clone()));
+            app.bridge
+                .push_local_notification(BridgeNotification::RemotesLoaded(vec![
+                    xqcode_proto::RemoteHostConfig {
+                        name: "studio-mini".into(),
+                        transport: xqcode_proto::RemoteTransport::Tailscale,
+                        target: "studio-mini.tail1234.ts.net".into(),
+                        online: true,
+                    },
+                    xqcode_proto::RemoteHostConfig {
+                        name: "build-box".into(),
+                        transport: xqcode_proto::RemoteTransport::Ssh,
+                        target: "jason@build-box".into(),
+                        online: false,
+                    },
+                ]));
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(
+                    DaemonEvent::PairedDevicesUpdated {
+                        devices: vec![
+                            device(phone, "iPhone 16 Pro", "ios"),
+                            device(tablet, "Pixel Tablet", "android"),
+                        ],
+                    },
+                ));
+            assert!(app.drain_bridge_notifications());
+            assert_eq!(app.state.pairing_ticket.as_ref().unwrap().qr_matrix, matrix);
+            assert_eq!(app.state.remotes.len(), 2);
+            let snap = app.tla_state_snapshot();
+            assert_eq!(snap["pairing_qr_rendered"], true);
+            assert_eq!(snap["paired_devices_count"], 2);
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // 3. Copy Pairing URI writes the exact URI to the clipboard.
+        app.update(vcx, |app, cx| {
+            app.copy_pairing_uri(cx);
+            let copied = cx.read_from_clipboard().and_then(|c| c.text());
+            assert_eq!(
+                copied.as_deref(),
+                Some("xqcode://pair?host=studio&token=tok_abc")
+            );
+        });
+
+        // 4. 1-click Revoke marks the device revoked, sends RevokePairedDevice, and re-renders.
+        app.update(vcx, |app, cx| {
+            let _ = app.bridge.take_recorded_requests();
+            app.revoke_paired_device(phone, cx);
+            assert!(
+                app.state
+                    .paired_devices
+                    .iter()
+                    .find(|d| d.device_id == phone)
+                    .unwrap()
+                    .revoked
+            );
+            assert_eq!(app.state.active_paired_device_count(), 1);
+            assert_eq!(app.tla_state_snapshot()["paired_devices_count"], 1);
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(reqs.iter().any(|r| matches!(
+                r,
+                DaemonRequest::RevokePairedDevice { device_id } if *device_id == phone
+            )));
+            // Revoking an unknown/already-gone device is a no-op without an RPC.
+            app.revoke_paired_device(new_id(), cx);
+            assert!(app.bridge.take_recorded_requests().is_empty());
+        });
+        vcx.refresh().unwrap();
+
+        // 5. QR is only reported as rendered while the Remote tab is visible.
+        app.update(vcx, |app, cx| {
+            app.open_settings(SettingsTab::General, cx);
+            assert_eq!(app.tla_state_snapshot()["pairing_qr_rendered"], false);
+            app.close_settings(cx);
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn voice_push_to_talk_shortcut_rec_pill_and_transcript_populate_composer(
+        cx: &mut TestAppContext,
+    ) {
+        let ws = "/tmp/xqcode-voice-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let chat = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "Voice chat");
+        let background = make_session(&ws, SessionMode::Gui, AgentKind::Codex, "Background");
+        let chat_id = chat.id;
+        let background_id = background.id;
+        app.update(vcx, |app, cx| {
+            app.state.upsert_session(chat);
+            app.state.upsert_session(background);
+            app.select_session(chat_id, cx);
+            let _ = app.bridge.take_recorded_requests();
+        });
+        vcx.refresh().unwrap();
+
+        // 1. cmd-shift-v starts capture -> StartVoiceCapture + pulsing REC pill.
+        vcx.simulate_keystrokes("cmd-shift-v");
+        app.update(vcx, |app, cx| {
+            assert!(app.state.voice_status.recording);
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(
+                reqs.iter()
+                    .any(|r| matches!(r, DaemonRequest::StartVoiceCapture))
+            );
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(
+                    DaemonEvent::VoiceCaptureStateChanged {
+                        status: xqcode_proto::VoiceCaptureStatus {
+                            recording: true,
+                            backend: "sox/rec".into(),
+                            stt_provider: "whisper-cli".into(),
+                            stt_available: true,
+                            duration_ms: 900,
+                        },
+                    },
+                ));
+            assert!(app.drain_bridge_notifications());
+            assert_eq!(app.state.voice_status.duration_ms, 900);
+            app.anim_frame = 3;
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // 2. cmd-shift-v again stops capture targeting the focused GUI thread.
+        app.update(vcx, |app, _| app.state.composer_insert("Please"));
+        vcx.simulate_keystrokes("cmd-shift-v");
+        app.update(vcx, |app, cx| {
+            assert!(!app.state.voice_status.recording);
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(reqs.iter().any(|r| matches!(
+                r,
+                DaemonRequest::StopVoiceCapture { session_id: Some(s), auto_send: false } if *s == chat_id
+            )));
+
+            // 3. Transcript lands in the composer (deduplicated if delivered twice).
+            for _ in 0..2 {
+                app.bridge.push_local_notification(BridgeNotification::Event(
+                    DaemonEvent::VoiceTranscriptReady {
+                        raw_transcript: "refactor the auth module".into(),
+                        normalized_prompt: "refactor the auth module".into(),
+                        session_id: Some(chat_id),
+                    },
+                ));
+            }
+            assert!(app.drain_bridge_notifications());
+            assert_eq!(app.state.composer_text, "Please refactor the auth module");
+            assert_eq!(app.state.composer_cursor, app.state.composer_text.len());
+
+            // 4. Transcript targeting a background thread goes into that thread's draft.
+            app.bridge.push_local_notification(BridgeNotification::Event(
+                DaemonEvent::VoiceTranscriptReady {
+                    raw_transcript: "ship it".into(),
+                    normalized_prompt: "Ship it.".into(),
+                    session_id: Some(background_id),
+                },
+            ));
+            assert!(app.drain_bridge_notifications());
+            assert_eq!(
+                app.state.composer_drafts.get(&background_id).map(String::as_str),
+                Some("Ship it.")
+            );
+            assert_eq!(app.state.composer_text, "Please refactor the auth module");
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // 5. Recorder / STT unavailable -> helpful banner and recording reset.
+        app.update(vcx, |app, cx| {
+            app.toggle_voice_capture(cx);
+            assert!(app.state.voice_status.recording);
+            app.bridge
+                .push_local_notification(BridgeNotification::VoiceCaptureFailed(
+                    "sox/rec recorder not found".into(),
+                ));
+            assert!(app.drain_bridge_notifications());
+            assert!(!app.state.voice_status.recording);
+            let banner = app.state.status_banner.clone().unwrap_or_default();
+            assert!(
+                banner.contains("Voice capture unavailable"),
+                "banner: {banner}"
+            );
+            assert!(banner.contains("sox"));
+            cx.notify();
         });
         vcx.refresh().unwrap();
     }

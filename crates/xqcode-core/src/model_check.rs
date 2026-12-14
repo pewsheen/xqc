@@ -429,8 +429,7 @@ fn run_part1_exhaustive_bfs() -> Part1Witnesses {
         // Track isolation witness: shared memory exists, yet at least one active session sees nothing.
         if state.shared_memory_mask != 0
             && (0..MAX_SESSIONS).any(|i| {
-                state.slots[i].lifecycle == Lifecycle::Active
-                    && state.visible_shared_memory(i) == 0
+                state.slots[i].lifecycle == Lifecycle::Active && state.visible_shared_memory(i) == 0
             })
         {
             witnesses.isolation_blocked_reads += 1;
@@ -832,6 +831,7 @@ impl DifferentialLedgerHarness {
             },
             role,
             knowledge_mode,
+            party_mode: false,
             task_summary: None,
             meeting_orchestrator_id: None,
             parent_id,

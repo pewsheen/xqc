@@ -1446,10 +1446,7 @@ mod tests {
         term.start_selection(TermCellPos { row: 1, col: 5 });
         term.update_selection(TermCellPos { row: 0, col: 6 });
         term.finish_selection();
-        assert_eq!(
-            term.selected_text().as_deref(),
-            Some("world_foo\nsecond")
-        );
+        assert_eq!(term.selected_text().as_deref(), Some("world_foo\nsecond"));
 
         // Selection applies selection_bg highlight in visible_styled_rows.
         let theme = find_terminal_theme("tokyo-night");

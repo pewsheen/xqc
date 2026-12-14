@@ -263,8 +263,7 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
     match ev_type {
         "session" | "init" | "system" => {
             let inner = val.get("init").filter(|v| v.is_object()).unwrap_or(val);
-            if let Some(sid) =
-                extract_agy_session_id(inner).or_else(|| extract_agy_session_id(val))
+            if let Some(sid) = extract_agy_session_id(inner).or_else(|| extract_agy_session_id(val))
             {
                 events.push(AgentEvent::SessionToken(sid));
             }

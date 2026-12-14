@@ -33,9 +33,7 @@ pub fn validate_ssh_target(target: &str) -> Result<(), String> {
         if ch.is_whitespace() || ch.is_control() {
             return Err("SSH target cannot contain whitespace or control characters".to_string());
         }
-        if !(ch.is_ascii_alphanumeric()
-            || matches!(ch, '.' | '_' | '@' | ':' | '[' | ']' | '-'))
-        {
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '@' | ':' | '[' | ']' | '-')) {
             return Err(format!("SSH target contains disallowed character `{ch}`"));
         }
     }

@@ -140,10 +140,9 @@ mod macos {
         if let Some(button) = status_item.button(mtm) {
             let sym_name = NSString::from_str("terminal.fill");
             let desc = NSString::from_str("xQcode");
-            if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &sym_name,
-                Some(&desc),
-            ) {
+            if let Some(img) =
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, Some(&desc))
+            {
                 img.setTemplate(true);
                 button.setImage(Some(&img));
             } else {

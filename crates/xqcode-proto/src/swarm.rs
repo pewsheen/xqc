@@ -10,8 +10,12 @@ pub type SwarmId = Uuid;
 pub enum SwarmPattern {
     #[default]
     ParallelFanOut,
-    TournamentBestOfN { versions: usize },
-    AdversarialRatFuzz { seeds: usize },
+    TournamentBestOfN {
+        versions: usize,
+    },
+    AdversarialRatFuzz {
+        seeds: usize,
+    },
     CrossModelRedTeam,
 }
 

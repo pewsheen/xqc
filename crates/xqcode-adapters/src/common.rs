@@ -519,7 +519,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_line_lossy_caps_oversized_lines_without_unbounded_growth() {
-        let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(b"hello\r\nworld".to_vec()));
+        let mut cursor =
+            tokio::io::BufReader::new(std::io::Cursor::new(b"hello\r\nworld".to_vec()));
         let mut buf = Vec::new();
         assert_eq!(
             read_line_lossy_bounded(&mut cursor, &mut buf, 16)
