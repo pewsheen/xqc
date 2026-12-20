@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xqcode_proto::{
     AgentKind, AgentState, DaemonEvent, KnowledgeMode, SessionId, SessionMode, SessionRole,
@@ -43,12 +43,14 @@ pub struct XqcodeApp {
     pub pane_split_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
     pub composer_layout: Rc<RefCell<ComposerLayoutCache>>,
     pub composer_auto_scroll: bool,
+    pub composer_last_activity: Instant,
     pub aux_marked_range: Option<Range<usize>>,
     pub resizing_split: Option<SplitResizeDrag>,
     pub dragging_sidebar_session: Option<SessionId>,
     pub drag_over_sidebar_session: Option<SessionId>,
     pub dragging_pane_id: Option<PaneId>,
     pub drag_over_pane_id: Option<PaneId>,
+    pub dragging_chat_scrollbar: Option<PaneId>,
     pub anim_frame: u64,
     pending_initial_prompt: Option<String>,
     poll_task: Option<Task<()>>,
@@ -154,8 +156,12 @@ impl XqcodeApp {
                         if anim_tick {
                             app.anim_frame = app.anim_frame.wrapping_add(1);
                         }
+                        let caret_blink_tick = app.is_composer_input_active()
+                            && app.state.composer_selection.is_empty()
+                            && tick.is_multiple_of(5);
                         if had_notes
                             || anim_tick
+                            || caret_blink_tick
                             || (has_quota_countdown && tick.is_multiple_of(20))
                         {
                             cx.notify();
@@ -193,12 +199,14 @@ impl XqcodeApp {
             pane_split_bounds: Rc::new(RefCell::new(HashMap::new())),
             composer_layout: Rc::new(RefCell::new(ComposerLayoutCache::default())),
             composer_auto_scroll: true,
+            composer_last_activity: Instant::now(),
             aux_marked_range: None,
             resizing_split: None,
             dragging_sidebar_session: None,
             drag_over_sidebar_session: None,
             dragging_pane_id: None,
             drag_over_pane_id: None,
+            dragging_chat_scrollbar: None,
             anim_frame: 0,
             pending_initial_prompt: None,
             poll_task,
@@ -776,6 +784,15 @@ impl XqcodeApp {
     }
 
     pub fn on_workspace_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(pid) = self.dragging_chat_scrollbar {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.scroll_chat_pane_to_mouse_y(pid, f32::from(event.position.y));
+                cx.notify();
+                return;
+            } else {
+                self.dragging_chat_scrollbar = None;
+            }
+        }
         if self.state.composer_selecting {
             if event.pressed_button == Some(MouseButton::Left) {
                 let offset = self
@@ -835,6 +852,7 @@ impl XqcodeApp {
 
     pub fn on_workspace_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
         self.state.composer_selecting = false;
+        self.dragging_chat_scrollbar = None;
         self.finish_split_resize(cx);
         let dragged_sid = self.dragging_sidebar_session.take();
         let over_sid = self.drag_over_sidebar_session.take();
@@ -2333,6 +2351,20 @@ impl XqcodeApp {
         }
     }
 
+    pub fn touch_composer_caret(&mut self) {
+        self.composer_last_activity = Instant::now();
+    }
+
+    /// Standard macOS 530ms caret blink cycle: solid ON for 530ms after any typing/navigation,
+    /// then alternates cleanly ON/OFF every 530ms while idle.
+    pub fn composer_caret_visible(&self) -> bool {
+        if self.state.composer_marked_range.is_some() {
+            return true;
+        }
+        let elapsed_ms = self.composer_last_activity.elapsed().as_millis();
+        (elapsed_ms / 530).is_multiple_of(2)
+    }
+
     pub fn is_composer_input_active(&self) -> bool {
         if self.state.command_palette_open
             || self.state.renaming_session_id.is_some()
@@ -2389,6 +2421,7 @@ impl XqcodeApp {
             .borrow()
             .offset_for_window_point(event.position);
         self.composer_auto_scroll = true;
+        self.touch_composer_caret();
         match event.click_count {
             0 | 1 => {
                 self.state.composer_move_to(offset, event.modifiers.shift);
@@ -2403,6 +2436,143 @@ impl XqcodeApp {
                 self.state.composer_selecting = false;
             }
         }
+        cx.notify();
+    }
+
+    pub fn on_composer_right_click(
+        &mut self,
+        pane_id: PaneId,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if self.state.focused_pane_id != pane_id {
+            self.focus_pane(pane_id, cx);
+        }
+        self.touch_composer_caret();
+        self.state.open_context_menu(
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            ContextMenuTarget::Composer,
+        );
+        cx.notify();
+    }
+
+    pub fn on_chat_message_right_click(
+        &mut self,
+        content: String,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.open_context_menu(
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            ContextMenuTarget::ChatMessage(content),
+        );
+        cx.notify();
+    }
+
+    pub fn on_chat_scrollbar_mouse_down(
+        &mut self,
+        pane_id: PaneId,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_chat_scrollbar = Some(pane_id);
+        self.scroll_chat_pane_to_mouse_y(pane_id, f32::from(event.position.y));
+        cx.notify();
+    }
+
+    pub fn scroll_chat_pane_to_mouse_y(&self, pane_id: PaneId, mouse_y: f32) {
+        let handle = self.chat_scroll_for_pane(pane_id);
+        let bounds = handle.bounds();
+        let max_y = f32::from(handle.max_offset().y).max(0.0);
+        let track_h = (f32::from(bounds.size.height) - 8.0).max(1.0);
+        if max_y <= 0.5 {
+            return;
+        }
+        let track_top = f32::from(bounds.origin.y) + 4.0;
+        let frac = ((mouse_y - track_top) / track_h).clamp(0.0, 1.0);
+        let cur = handle.offset();
+        handle.set_offset(gpui::point(cur.x, px(-(frac * max_y))));
+    }
+
+    pub fn composer_action_cut(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let cut = if self.state.composer_has_selection() {
+            self.state.composer_cut_selected()
+        } else if !self.state.composer_text.is_empty() {
+            Some(self.state.composer_clear())
+        } else {
+            None
+        };
+        if let Some(text) = cut {
+            self.composer_auto_scroll = true;
+            self.touch_composer_caret();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.notify();
+        }
+    }
+
+    pub fn composer_action_copy(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let to_copy = if self.state.composer_has_selection() {
+            Some(self.state.composer_selected_text().to_string())
+        } else if !self.state.composer_text.is_empty() {
+            Some(self.state.composer_text.clone())
+        } else {
+            None
+        };
+        if let Some(text) = to_copy {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.notify();
+        }
+    }
+
+    pub fn composer_action_paste(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            self.composer_auto_scroll = true;
+            self.touch_composer_caret();
+            self.state.composer_insert(&text);
+            cx.notify();
+        }
+    }
+
+    pub fn composer_action_select_all(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        self.touch_composer_caret();
+        self.state.composer_select_all();
+        cx.notify();
+    }
+
+    pub fn composer_action_undo(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if self.state.composer_undo() {
+            self.composer_auto_scroll = true;
+            self.touch_composer_caret();
+            cx.notify();
+        }
+    }
+
+    pub fn composer_action_redo(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if self.state.composer_redo() {
+            self.composer_auto_scroll = true;
+            self.touch_composer_caret();
+            cx.notify();
+        }
+    }
+
+    pub fn composer_action_clear(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        self.composer_auto_scroll = true;
+        self.composer_layout.borrow_mut().scroll_y = 0.0;
+        self.touch_composer_caret();
+        let _ = self.state.composer_clear();
         cx.notify();
     }
 
@@ -2434,6 +2604,7 @@ impl XqcodeApp {
     ) {
         let key_lower = event.keystroke.key.to_ascii_lowercase();
         let mods = event.keystroke.modifiers;
+        self.touch_composer_caret();
 
         // Inline thread rename takes strict priority over composer, terminal, and shortcuts.
         if self.state.renaming_session_id.is_some() {
@@ -5286,6 +5457,85 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
                 assert_eq!(app.state.rename_draft, "中文標題");
                 app.cancel_rename_session(cx);
             });
+        });
+
+        // 5. Chat composer caret blinks cleanly on a 530ms cycle and stays solid right after activity.
+        app.update(vcx, |app, cx| {
+            app.touch_composer_caret();
+            assert!(
+                app.composer_caret_visible(),
+                "caret must be visible right after typing"
+            );
+            app.composer_last_activity = Instant::now() - Duration::from_millis(600);
+            assert!(
+                !app.composer_caret_visible(),
+                "caret must blink off after 530ms"
+            );
+            app.composer_last_activity = Instant::now() - Duration::from_millis(1100);
+            assert!(
+                app.composer_caret_visible(),
+                "caret must blink back on after 1060ms"
+            );
+
+            // 6. Right-clicking chat composer opens Composer context menu; Copy/Clear/Paste work.
+            app.state.composer_clear();
+            app.state.composer_insert("hello right click");
+            app.state
+                .open_context_menu(200.0, 500.0, ContextMenuTarget::Composer);
+            assert!(matches!(
+                app.state.context_menu.as_ref().map(|m| &m.target),
+                Some(ContextMenuTarget::Composer)
+            ));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.composer_action_copy(cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("hello right click")
+            );
+            app.composer_action_clear(cx);
+            assert!(app.state.composer_text.is_empty());
+            app.composer_action_paste(cx);
+            assert_eq!(app.state.composer_text, "hello right click");
+
+            // 7. Chat message right-click menu & long conversation renders scrollbar cleanly.
+            let msgs = app.state.messages.entry(chat_id).or_default();
+            for i in 0..24 {
+                msgs.push(ChatMessage {
+                    id: new_id(),
+                    session_id: chat_id,
+                    role: ChatRole::Assistant,
+                    content: format!("### Message #{i}\n\nParagraph content to verify chat scrollbar renders and scrolls smoothly."),
+                    tool_name: None,
+                    metadata: None,
+                    created_at: Utc::now(),
+                });
+            }
+            app.state.open_context_menu(
+                300.0,
+                300.0,
+                ContextMenuTarget::ChatMessage("copied msg".into()),
+            );
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, _cx| {
+            let pid = app.state.focused_pane_id;
+            let handle = app.chat_scroll_for_pane(pid);
+            assert!(
+                f32::from(handle.max_offset().y) > 1.0,
+                "long chat history must have scrollable overflow"
+            );
+            let b = handle.bounds();
+            app.scroll_chat_pane_to_mouse_y(pid, f32::from(b.origin.y + b.size.height));
+            assert!(
+                f32::from(handle.offset().y) < 0.0,
+                "dragging chat scrollbar must scroll chat feed"
+            );
         });
     }
 }

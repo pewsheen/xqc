@@ -1909,6 +1909,88 @@ fn render_sidebar_context_menu(
             ));
             list
         }
+        ContextMenuTarget::Composer => {
+            let has_text = !app.state.composer_text.is_empty();
+            let has_sel = app.state.composer_has_selection();
+            let can_undo = !app.state.composer_undo_stack.is_empty();
+            let can_redo = !app.state.composer_redo_stack.is_empty();
+            let mut list = Vec::new();
+            if has_sel {
+                list.push(context_menu_item(
+                    "ctx-comp-cut",
+                    "Cut (⌘X)",
+                    false,
+                    cx.listener(|this, _, _, cx| this.composer_action_cut(cx)),
+                ));
+            }
+            if has_text {
+                list.push(context_menu_item(
+                    "ctx-comp-copy",
+                    if has_sel {
+                        "Copy (⌘C)"
+                    } else {
+                        "Copy All (⌘C)"
+                    },
+                    false,
+                    cx.listener(|this, _, _, cx| this.composer_action_copy(cx)),
+                ));
+            }
+            list.push(context_menu_item(
+                "ctx-comp-paste",
+                "Paste (⌘V)",
+                false,
+                cx.listener(|this, _, _, cx| this.composer_action_paste(cx)),
+            ));
+            if has_text {
+                list.push(context_menu_item(
+                    "ctx-comp-select-all",
+                    "Select All (⌘A)",
+                    false,
+                    cx.listener(|this, _, _, cx| this.composer_action_select_all(cx)),
+                ));
+            }
+            if can_undo || can_redo {
+                list.push(context_menu_divider());
+                if can_undo {
+                    list.push(context_menu_item(
+                        "ctx-comp-undo",
+                        "Undo (⌘Z)",
+                        false,
+                        cx.listener(|this, _, _, cx| this.composer_action_undo(cx)),
+                    ));
+                }
+                if can_redo {
+                    list.push(context_menu_item(
+                        "ctx-comp-redo",
+                        "Redo (⇧⌘Z)",
+                        false,
+                        cx.listener(|this, _, _, cx| this.composer_action_redo(cx)),
+                    ));
+                }
+            }
+            if has_text {
+                list.push(context_menu_divider());
+                list.push(context_menu_item(
+                    "ctx-comp-clear",
+                    "Clear Input",
+                    true,
+                    cx.listener(|this, _, _, cx| this.composer_action_clear(cx)),
+                ));
+            }
+            list
+        }
+        ContextMenuTarget::ChatMessage(content) => {
+            let text = content.clone();
+            vec![context_menu_item(
+                "ctx-chat-copy-msg",
+                "Copy Message",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.state.close_popovers();
+                    this.copy_text(text.clone(), "message", cx);
+                }),
+            )]
+        }
     };
 
     const MENU_W: f32 = 232.0;
@@ -7132,14 +7214,19 @@ fn render_gui_session_pane(
         px(24.)
     };
     let mono_font = app.resolved_terminal_font();
+    let scroll_handle = app.chat_scroll_for_pane(pane_id);
     let mut feed = div()
         .id(("chat-feed", pk))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
         .w_full()
+        .h_full()
         .overflow_y_scroll()
-        .track_scroll(app.chat_scroll_for_pane(pane_id))
+        .track_scroll(scroll_handle)
+        .on_scroll(cx.listener(|_this, _, _, cx| {
+            cx.notify();
+        }))
         .px(feed_px)
         .py_5()
         .flex()
@@ -7150,7 +7237,7 @@ fn render_gui_session_pane(
                 .w_full()
                 .min_w(px(0.))
                 .max_w(px(760.))
-                .overflow_hidden()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -7261,7 +7348,62 @@ fn render_gui_session_pane(
         );
     }
 
-    container.child(feed).child(
+    // Visible macOS-style interactive vertical scrollbar overlay for the chat message feed.
+    let max_scroll_y = f32::from(scroll_handle.max_offset().y).max(0.0);
+    let vp_h = f32::from(scroll_handle.bounds().size.height).max(0.0);
+    let scroll_top = (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll_y);
+    let dragging_bar = app.dragging_chat_scrollbar == Some(pane_id);
+
+    let feed_with_scrollbar = div()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .w_full()
+        .overflow_hidden()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(feed)
+        .when(max_scroll_y > 1.0 && vp_h > 24.0, |el| {
+            let track_h = (vp_h - 8.0).max(24.0);
+            let ratio = (vp_h / (vp_h + max_scroll_y)).clamp(0.08, 1.0);
+            let thumb_h = (track_h * ratio).clamp(28.0, track_h);
+            let frac = (scroll_top / max_scroll_y).clamp(0.0, 1.0);
+            let thumb_top = frac * (track_h - thumb_h);
+            el.child(
+                div()
+                    .id(("chat-scrollbar-track", pk))
+                    .absolute()
+                    .top(px(4.))
+                    .bottom(px(4.))
+                    .right(px(2.))
+                    .w(px(10.))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev, _window, cx| {
+                            this.on_chat_scrollbar_mouse_down(pane_id, ev, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(thumb_top))
+                            .right(px(2.))
+                            .w(px(6.))
+                            .h(px(thumb_h))
+                            .rounded_full()
+                            .bg(if dragging_bar {
+                                rgba(0xffffff88)
+                            } else {
+                                rgba(0xffffff44)
+                            })
+                            .hover(|s| s.bg(rgba(0xffffff77))),
+                    ),
+            )
+        });
+
+    container.child(feed_with_scrollbar).child(
         div()
             .w_full()
             .min_w(px(0.))
@@ -7295,36 +7437,62 @@ fn render_chat_message(
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
     match msg.role {
-        ChatRole::User => div()
-            .w_full()
-            .min_w(px(0.))
-            .flex()
-            .flex_row()
-            .justify_end()
-            .child(
-                div()
-                    .max_w(relative(0.88))
-                    .min_w(px(0.))
-                    .flex_shrink(1.0)
-                    .overflow_hidden()
-                    .px_3p5()
-                    .py_2p5()
-                    .rounded(px(12.))
-                    .bg(rgb(theme::BG_USER_MSG))
-                    .text_size(px(13.5))
-                    .line_height(relative(1.5))
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(markdown::render_markdown(
-                        &msg.content,
-                        mono_font.clone(),
-                        pane_key.wrapping_add(0x5553_4552),
-                        idx,
-                        cx,
-                    )),
-            )
-            .into_any_element(),
+        ChatRole::User => {
+            let copy_content = msg.content.clone();
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .justify_end()
+                .child(
+                    div()
+                        .max_w(relative(0.88))
+                        .min_w(px(0.))
+                        .flex_shrink(1.0)
+                        .overflow_hidden()
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded(px(12.))
+                        .bg(rgb(theme::BG_USER_MSG))
+                        .text_size(px(13.5))
+                        .line_height(relative(1.5))
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev, _window, cx| {
+                                this.on_chat_message_right_click(copy_content.clone(), ev, cx);
+                            }),
+                        )
+                        .child(markdown::render_markdown(
+                            &msg.content,
+                            mono_font.clone(),
+                            pane_key.wrapping_add(0x5553_4552),
+                            idx,
+                            cx,
+                        )),
+                )
+                .into_any_element()
+        }
         ChatRole::Assistant => {
-            render_assistant_markdown(&msg.content, mono_font, pane_key, idx, cx)
+            let copy_content = msg.content.clone();
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev, _window, cx| {
+                        this.on_chat_message_right_click(copy_content.clone(), ev, cx);
+                    }),
+                )
+                .child(render_assistant_markdown(
+                    &msg.content,
+                    mono_font,
+                    pane_key,
+                    idx,
+                    cx,
+                ))
+                .into_any_element()
         }
         ChatRole::System => div()
             .w_full()
@@ -7637,6 +7805,12 @@ fn render_composer_card(
                                 this.on_composer_mouse_down(pane_id, ev, window, cx);
                             }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev, window, cx| {
+                                this.on_composer_right_click(pane_id, ev, window, cx);
+                            }),
+                        )
                         .on_scroll(cx.listener(|this, ev, _window, cx| {
                             this.on_composer_scroll_wheel(ev, cx);
                         }))
@@ -7653,6 +7827,7 @@ fn render_composer_card(
                             app.composer_layout.borrow().scroll_y,
                             app.composer_auto_scroll,
                             is_focused,
+                            is_focused && app.composer_caret_visible(),
                         )),
                 )
                 .child(

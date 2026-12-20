@@ -417,6 +417,7 @@ pub struct ComposerTextElement {
     scroll_y: f32,
     auto_scroll_to_caret: bool,
     is_focused: bool,
+    caret_visible: bool,
 }
 
 impl ComposerTextElement {
@@ -434,6 +435,7 @@ impl ComposerTextElement {
         scroll_y: f32,
         auto_scroll_to_caret: bool,
         is_focused: bool,
+        caret_visible: bool,
     ) -> Self {
         Self {
             entity,
@@ -448,6 +450,7 @@ impl ComposerTextElement {
             scroll_y,
             auto_scroll_to_caret,
             is_focused,
+            caret_visible,
         }
     }
 }
@@ -639,6 +642,7 @@ impl Element for ComposerTextElement {
         let line_height = px(COMPOSER_LINE_HEIGHT);
         let scroll_y = prepaint.scroll_y;
         let is_focused = self.is_focused;
+        let caret_visible = self.caret_visible;
         let has_selection = !self.selection.is_empty();
         let caret_pos = prepaint.caret_pos;
         let content_height = prepaint.content_height;
@@ -681,8 +685,8 @@ impl Element for ComposerTextElement {
                 }
             }
 
-            // 3. Crisp text caret when focused (hidden while dragging a non-empty range selection).
-            if is_focused && !has_selection {
+            // 3. Crisp blinking text caret when focused (hidden while dragging a non-empty range selection).
+            if is_focused && caret_visible && !has_selection {
                 let caret_x = caret_pos
                     .x
                     .min(bounds.origin.x + bounds.size.width - px(2.));
@@ -912,6 +916,7 @@ impl EntityInputHandler for XqcodeApp {
         }
         let range_utf8 = range_utf16.map(|r| range_from_utf16(&self.state.composer_text, r));
         self.composer_auto_scroll = true;
+        self.touch_composer_caret();
         self.state.composer_replace_range(range_utf8, new_text);
         cx.notify();
     }
@@ -965,6 +970,7 @@ impl EntityInputHandler for XqcodeApp {
         let range_utf8 = range_utf16.map(|r| range_from_utf16(&self.state.composer_text, r));
         let rel_sel_utf8 = new_selected_range_utf16.map(|r| range_from_utf16(new_text, r));
         self.composer_auto_scroll = true;
+        self.touch_composer_caret();
         self.state
             .composer_replace_and_mark(range_utf8, new_text, rel_sel_utf8);
         cx.notify();

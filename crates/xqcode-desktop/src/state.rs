@@ -674,6 +674,8 @@ pub enum ContextMenuTarget {
     Thread(SessionId),
     Project(String),
     Terminal(SessionId),
+    Composer,
+    ChatMessage(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -2611,9 +2611,11 @@ impl DaemonState {
                 let messages = self.ledger.list_messages(session_id).unwrap_or_default();
                 let packet =
                     build_handoff_packet(session, &messages, target, None, Some(reason.clone()));
+                let old_agent = session.agent;
                 self.resume_tokens.lock().remove(&session_id);
                 session.agent = target;
                 session.model = None;
+                session.label = rewrite_agent_suffix_in_label(&session.label, old_agent, target);
                 session.state = AgentState::Working {
                     progress: None,
                     message: Some(format!("Failed over to {}", target.as_str())),
@@ -2840,6 +2842,7 @@ impl DaemonState {
         let packet = build_handoff_packet(session, &messages, target, None, Some(reason.clone()));
         session.agent = target;
         session.model = None;
+        session.label = rewrite_agent_suffix_in_label(&session.label, old_agent, target);
         session.state = AgentState::Working {
             progress: None,
             message: Some(format!(
@@ -3061,6 +3064,29 @@ impl DaemonState {
                 .await
                 .map_err(|err| RpcError::internal(err.to_string()))?
                 .map_err(|err| RpcError::internal(err.to_string()))?;
+
+            // Clean up isolated swarm git worktree (if any) before removing the session so
+            // closing an orchestrator/worker leaves zero orphaned worktrees.
+            if session.worktree_branch.is_some()
+                && let Ok(swarms) = self.ledger.list_swarms()
+            {
+                let wt_mgr = WorktreeManager::new();
+                for swarm in swarms {
+                    for worker in swarm.workers {
+                        if worker.session_id == Some(sid)
+                            && let (Some(wt_path), Some(branch)) =
+                                (worker.worktree_path, worker.branch)
+                        {
+                            let repo = PathBuf::from(&swarm.workspace_path);
+                            let handle = xqcode_core::WorktreeHandle {
+                                path: PathBuf::from(wt_path),
+                                branch,
+                            };
+                            let _ = wt_mgr.remove_worktree(&repo, &handle).await;
+                        }
+                    }
+                }
+            }
 
             // Permanently remove the closed session from SQLite so it never reappears on relaunch.
             self.ledger.delete_session(sid)?;
@@ -4071,9 +4097,19 @@ impl DaemonState {
             });
         }
 
-        // Update root with child IDs & Idle/Done state before persisting workers.
+        // Update root with child IDs & active monitoring state while workers run.
         root.children = worker_ids;
-        root.state = AgentState::Idle;
+        root.state = if turns_to_spawn.is_empty() {
+            AgentState::Idle
+        } else {
+            AgentState::Working {
+                progress: Some(25),
+                message: Some(format!(
+                    "Orchestrator monitoring {} active worker(s)…",
+                    turns_to_spawn.len()
+                )),
+            }
+        };
         root.updated_at = Utc::now();
         self.ledger.upsert_session(&root)?;
         let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
@@ -4455,6 +4491,48 @@ impl DaemonState {
                 "report_status": status_label,
             })),
         );
+
+        // Keep Orchestrator root progress & completion state synced with its child workers.
+        if parent.role == SessionRole::Orchestrator
+            && let Ok(children) = self.list_child_sessions(parent_id)
+            && !children.is_empty()
+        {
+            let total = children.len();
+            let mut done_count = 0usize;
+            let mut error_count = 0usize;
+            let mut blocked_count = 0usize;
+            let mut active_count = 0usize;
+            for child in &children {
+                match &child.state {
+                    AgentState::Done { .. } => done_count += 1,
+                    AgentState::Error { .. } => error_count += 1,
+                    AgentState::Blocked { .. } => blocked_count += 1,
+                    AgentState::Working { .. } => active_count += 1,
+                    AgentState::Idle => {}
+                }
+            }
+            let finished = done_count + error_count;
+            if active_count == 0 && blocked_count == 0 && finished == total {
+                parent.state = AgentState::Done {
+                    summary: Some(format!(
+                        "Swarm complete: {done_count}/{total} worker(s) done{}",
+                        if error_count > 0 {
+                            format!(", {error_count} failed")
+                        } else {
+                            String::new()
+                        }
+                    )),
+                };
+            } else {
+                let pct = (25 + (finished * 70 / total.max(1))).min(95) as u8;
+                parent.state = AgentState::Working {
+                    progress: Some(pct),
+                    message: Some(format!(
+                        "Orchestrator · {finished}/{total} worker(s) finished"
+                    )),
+                };
+            }
+        }
 
         parent.updated_at = Utc::now();
         if self.ledger.upsert_session(&parent).is_ok() {
@@ -5592,6 +5670,18 @@ struct OrchestratedWorkerPlan {
     model: Option<String>,
     owned_paths: Vec<String>,
     prompt: String,
+}
+
+fn rewrite_agent_suffix_in_label(label: &str, old: AgentKind, new: AgentKind) -> String {
+    let old_suffix = format!(" · {}", old.as_str());
+    if let Some(prefix) = label.strip_suffix(&old_suffix) {
+        return format!("{prefix} · {}", new.as_str());
+    }
+    let old_paren = format!(" ({})", old.as_str());
+    if let Some(prefix) = label.strip_suffix(&old_paren) {
+        return format!("{prefix} ({})", new.as_str());
+    }
+    label.to_string()
 }
 
 fn is_specific_model_error(msg: &str) -> bool {
@@ -9797,5 +9887,19 @@ Here is the plan:
         assert!(is_model_or_provider_unavailable_error(
             "codex exited with status exit status: 1"
         ));
+
+        // Failover label rewriting keeps sidebar worker label synced with the active provider.
+        assert_eq!(
+            rewrite_agent_suffix_in_label(
+                "Summarize Security Scan Checks · codex",
+                AgentKind::Codex,
+                AgentKind::Agy
+            ),
+            "Summarize Security Scan Checks · agy"
+        );
+        assert_eq!(
+            rewrite_agent_suffix_in_label("worker-1 (pi)", AgentKind::Pi, AgentKind::Claude),
+            "worker-1 (claude)"
+        );
     }
 }
