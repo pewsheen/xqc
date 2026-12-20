@@ -1,8 +1,9 @@
 use crate::pairing::{PairedDevice, VoiceCaptureStatus};
 use crate::session::{
     AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, ProjectRecord, ProviderStatus, QuotaPolicy, RemoteHostConfig, RemoteTransport,
-    SessionId, SessionInfo, SessionMode, UsageTelemetry,
+    OneForAllConfig, ProjectRecord, ProviderStatus, ProviderUsageLimitsConfig,
+    ProviderUsageSnapshot, QuotaPolicy, RemoteHostConfig, RemoteTransport, SessionId, SessionInfo,
+    SessionMode, UsageTelemetry,
 };
 use crate::swarm::{HandoffPacket, SwarmId, SwarmPattern, SwarmRun};
 use chrono::{DateTime, Utc};
@@ -177,6 +178,17 @@ pub enum DaemonRequest {
         session_id: SessionId,
         enabled: bool,
     },
+    SetSessionModel {
+        session_id: SessionId,
+        #[serde(default)]
+        agent: Option<AgentKind>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    RenameSession {
+        session_id: SessionId,
+        label: String,
+    },
     GetOneForAllConfig,
     SetOneForAllConfig {
         config: OneForAllConfig,
@@ -233,6 +245,16 @@ pub enum DaemonRequest {
         session_id: Option<SessionId>,
         #[serde(default)]
         auto_send: bool,
+    },
+    GetUsageLimits,
+    SetUsageLimits {
+        config: ProviderUsageLimitsConfig,
+    },
+    CheckProviderUsage {
+        #[serde(default)]
+        agent: Option<AgentKind>,
+        #[serde(default)]
+        refresh: bool,
     },
 }
 
@@ -326,6 +348,10 @@ pub enum DaemonEvent {
         normalized_prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
+    },
+    UsageLimitsUpdated {
+        config: ProviderUsageLimitsConfig,
+        snapshots: Vec<ProviderUsageSnapshot>,
     },
 }
 

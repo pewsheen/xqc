@@ -146,6 +146,19 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
     let assistant_session = state.assistant_session();
     let is_assistant_selected = assistant_session.is_some_and(|s| selected_id == Some(s.id));
     let assistant_state = assistant_session.map(|s| s.state.clone());
+    let multi_pane = state.pane_count() > 1;
+    let split_entries = state.split_pane_entries();
+    let split_grouped_ids = state.split_grouped_session_ids();
+    let assistant_split_num = if multi_pane {
+        assistant_session.and_then(|asess| {
+            split_entries
+                .iter()
+                .find(|(_, _, sid)| *sid == Some(asess.id))
+                .map(|(num, _, _)| *num)
+        })
+    } else {
+        None
+    };
 
     div()
         .id("left-sidebar")
@@ -310,14 +323,35 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                     )
                     .child(
                         div()
-                            .px_1p5()
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(rgb(theme::BG_ASSISTANT_TINT))
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::ACCENT_ASSISTANT))
-                            .child("ROOT"),
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .when_some(assistant_split_num, |el, num| {
+                                el.child(
+                                    div()
+                                        .px_1()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(0x1a2738))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::ACCENT_BLUE))
+                                        .child(format!("P{num}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::BG_ASSISTANT_TINT))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::ACCENT_ASSISTANT))
+                                    .child("ROOT"),
+                            ),
                     ),
             ),
         )
@@ -334,6 +368,9 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 .flex()
                 .flex_col()
                 .gap_2()
+                .when(multi_pane, |el| {
+                    el.child(render_sidebar_split_group_card(app, &split_entries, cx))
+                })
                 .child(
                     div()
                         .px_1p5()
@@ -376,7 +413,12 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                     let proj_path_toggle = proj.path.clone();
                     let proj_path_new = proj.path.clone();
                     let proj_path_ctx = proj.path.clone();
-                    let root_sessions = state.root_sessions_for_project(&proj.path);
+                    let all_root_sessions = state.root_sessions_for_project(&proj.path);
+                    let had_any_sessions = !all_root_sessions.is_empty();
+                    let root_sessions: Vec<&SessionInfo> = all_root_sessions
+                        .into_iter()
+                        .filter(|s| !split_grouped_ids.contains(&s.id))
+                        .collect();
                     let initial = proj
                         .name
                         .chars()
@@ -519,22 +561,30 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                     .py_0p5()
                                     .text_size(px(11.5))
                                     .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("No threads yet"),
+                                    .child(if had_any_sessions && multi_pane {
+                                        "In Split View"
+                                    } else {
+                                        "No threads yet"
+                                    }),
                             );
                         } else {
                             for (s_idx, root_sess) in root_sessions.into_iter().enumerate() {
-                                let children = state.child_sessions_of(root_sess.id);
+                                let children: Vec<&SessionInfo> = state
+                                    .child_sessions_of(root_sess.id)
+                                    .into_iter()
+                                    .filter(|c| !split_grouped_ids.contains(&c.id))
+                                    .collect();
                                 let child_count = children.len();
                                 let is_collapsed = state.is_parent_collapsed(root_sess.id);
                                 let base_idx = p_idx * 10_000 + s_idx * 100;
                                 section = section.child(render_sidebar_thread_row(
+                                    app,
                                     root_sess,
                                     selected_id == Some(root_sess.id),
                                     base_idx,
                                     false,
                                     child_count,
                                     is_collapsed,
-                                    app.anim_frame,
                                     cx,
                                 ));
                                 if child_count > 0 && !is_collapsed {
@@ -548,13 +598,13 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                         .gap_0p5();
                                     for (c_idx, child_sess) in children.into_iter().enumerate() {
                                         child_group = child_group.child(render_sidebar_thread_row(
+                                            app,
                                             child_sess,
                                             selected_id == Some(child_sess.id),
                                             base_idx + c_idx + 1,
                                             true,
                                             0,
                                             false,
-                                            app.anim_frame,
                                             cx,
                                         ));
                                     }
@@ -713,6 +763,312 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
         )
 }
 
+fn render_sidebar_split_group_card(
+    app: &XqcodeApp,
+    entries: &[(usize, PaneId, Option<Uuid>)],
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let pane_count = entries.len();
+    let focused_pane = app.state.focused_pane_id;
+    let anim_frame = app.anim_frame;
+
+    div()
+        .id("sidebar-split-group")
+        .w_full()
+        .p_1p5()
+        .rounded(px(8.))
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .px_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgb(theme::ACCENT_BLUE)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child(format!("Split View · {pane_count} panes")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-sidebar-equalize-splits")
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme::BG_ELEVATED))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .hover(|s| {
+                            s.bg(rgb(theme::BG_CANVAS))
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.equalize_splits(cx)))
+                        .child("Equalize"),
+                ),
+        )
+        .children(entries.iter().map(|&(pane_num, pane_id, maybe_sid)| {
+            let is_focused = pane_id == focused_pane;
+            let sess = maybe_sid.and_then(|sid| app.state.session_by_id(sid));
+            let is_renaming =
+                maybe_sid.is_some_and(|sid| app.state.renaming_session_id == Some(sid));
+            let rename_draft = app.state.rename_draft.clone();
+            let group_name: SharedString = format!("split-pane-row-{pane_num}").into();
+
+            let mut row = div()
+                .id(("split-pane-row", pane_num))
+                .group(group_name.clone())
+                .h(px(28.))
+                .px_1p5()
+                .rounded(px(6.))
+                .bg(if is_focused {
+                    rgb(theme::BG_ELEVATED)
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if is_focused {
+                    rgb(theme::BORDER_FOCUS)
+                } else {
+                    rgba(0x00000000)
+                })
+                .when(!is_focused, |el| el.hover(|s| s.bg(rgb(theme::BG_CANVAS))))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        if ev.click_count >= 2
+                            && let Some(sid) = maybe_sid
+                        {
+                            cx.stop_propagation();
+                            this.start_rename_session(sid, cx);
+                        }
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if maybe_sid.is_some_and(|sid| this.state.renaming_session_id == Some(sid)) {
+                        return;
+                    }
+                    this.focus_pane(pane_id, cx);
+                }));
+
+            if let Some(sid) = maybe_sid {
+                row = row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev, _, cx| {
+                        this.open_context_menu(ev, ContextMenuTarget::Thread(sid), cx);
+                    }),
+                );
+            }
+
+            let left = div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(px(16.))
+                        .h(px(16.))
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .bg(if is_focused {
+                            rgb(theme::ACCENT_BLUE)
+                        } else {
+                            rgb(theme::BG_CHROME)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_focused {
+                            rgb(theme::BTN_PRIMARY_FG)
+                        } else {
+                            rgb(theme::TEXT_MUTED)
+                        })
+                        .child(format!("{pane_num}")),
+                );
+
+            let left = if let Some(sess) = sess {
+                let (icon_path, icon_color) = icons::thread_icon(sess.agent, sess.role);
+                let (_, badge_bg, _) = theme::thread_agent_badge(sess.agent, sess.role);
+                left.child(render_status_traffic_light(&sess.state, anim_frame))
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .rounded(px(4.))
+                            .flex_shrink_0()
+                            .bg(rgb(badge_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(icon_path)
+                                    .size(px(11.))
+                                    .text_color(rgb(icon_color)),
+                            ),
+                    )
+                    .child(if is_renaming {
+                        render_inline_rename_field(&rename_draft)
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(if is_focused {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_focused {
+                                rgb(theme::TEXT_PRIMARY)
+                            } else {
+                                rgb(theme::TEXT_SECONDARY)
+                            })
+                            .child(sess.label.clone())
+                            .into_any_element()
+                    })
+            } else {
+                left.child(
+                    div()
+                        .w(px(16.))
+                        .h(px(16.))
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .bg(rgb(theme::BG_CHROME))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("+"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("New Agent"),
+                )
+            };
+
+            row.child(left)
+                .child(
+                    div()
+                        .id(("split-pane-close", pane_num))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .opacity(if is_focused { 0.85 } else { 0.0 })
+                        .group_hover(group_name, |s| s.opacity(1.0))
+                        .hover(|s| {
+                            s.bg(rgb(theme::DIFF_DEL_BG))
+                                .text_color(rgb(theme::STATUS_ERROR))
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_pane(pane_id, cx);
+                        }))
+                        .child("×"),
+                )
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+fn render_inline_rename_field(draft: &str) -> AnyElement {
+    div()
+        .id("inline-rename-field")
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(22.))
+        .px_1p5()
+        .rounded(px(4.))
+        .bg(rgb(theme::BG_CANVAS))
+        .border_1()
+        .border_color(rgb(theme::BORDER_FOCUS))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(draft.to_string())
+                .child(
+                    div()
+                        .w(px(1.5))
+                        .h(px(12.))
+                        .flex_shrink_0()
+                        .bg(rgb(theme::ACCENT_BLUE)),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(9.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("↵/Esc"),
+        )
+        .into_any_element()
+}
+
 fn render_orphan_sessions_section(
     app: &XqcodeApp,
     selected_id: Option<Uuid>,
@@ -720,11 +1076,13 @@ fn render_orphan_sessions_section(
 ) -> AnyElement {
     let known_paths: std::collections::HashSet<&str> =
         app.state.projects.iter().map(|p| p.path.as_str()).collect();
+    let split_grouped_ids = app.state.split_grouped_session_ids();
     let orphans: Vec<&SessionInfo> = app
         .state
         .sessions
         .iter()
         .filter(|s| s.role != SessionRole::Assistant)
+        .filter(|s| !split_grouped_ids.contains(&s.id))
         .filter(|s| !known_paths.contains(s.workspace_path.as_str()))
         .collect();
 
@@ -747,13 +1105,13 @@ fn render_orphan_sessions_section(
         )
         .children(orphans.into_iter().enumerate().map(|(idx, sess)| {
             render_sidebar_thread_row(
+                app,
                 sess,
                 selected_id == Some(sess.id),
                 900_000 + idx,
                 false,
                 0,
                 false,
-                app.anim_frame,
                 cx,
             )
         }))
@@ -848,19 +1206,27 @@ fn concise_working_label(message: Option<&str>) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 fn render_sidebar_thread_row(
+    app: &XqcodeApp,
     sess: &SessionInfo,
     is_selected: bool,
     idx: usize,
     is_child: bool,
     child_count: usize,
     is_collapsed: bool,
-    anim_frame: u64,
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
+    let anim_frame = app.anim_frame;
     let sid = sess.id;
     let sid_kill = sess.id;
     let sid_ctx = sess.id;
     let sid_toggle = sess.id;
+    let is_renaming = app.state.renaming_session_id == Some(sid);
+    let rename_draft = app.state.rename_draft.clone();
+    let is_drag_source =
+        app.dragging_sidebar_session == Some(sid) && app.drag_over_sidebar_session.is_some();
+    let is_drag_target = !is_child
+        && app.dragging_sidebar_session.is_some_and(|d| d != sid)
+        && app.drag_over_sidebar_session == Some(sid);
     let is_blocked = matches!(sess.state, AgentState::Blocked { .. });
     let is_quota = matches!(
         sess.state,
@@ -892,6 +1258,7 @@ fn render_sidebar_thread_row(
     div()
         .id(("thread-row", idx))
         .group(group_name.clone())
+        .relative()
         .h(if is_child { px(28.) } else { px(30.) })
         .pr_2()
         .pl(left_pad)
@@ -904,13 +1271,42 @@ fn render_sidebar_thread_row(
         .when(!is_selected, |el| {
             el.hover(|s| s.bg(rgb(theme::BG_SURFACE)))
         })
+        .when(is_drag_source, |el| el.opacity(0.55))
+        .when(is_drag_target, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(rgb(theme::BORDER_FOCUS)),
+            )
+        })
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_1()
         .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| this.select_session(sid, cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev, window, cx| {
+                this.on_sidebar_thread_mouse_down(sid, ev, window, cx);
+            }),
+        )
+        .when(!is_child, |el| {
+            el.on_mouse_move(cx.listener(move |this, ev, _, cx| {
+                this.on_sidebar_thread_mouse_move(sid, ev, cx);
+            }))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.state.renaming_session_id == Some(sid) {
+                return;
+            }
+            this.select_session(sid, cx);
+        }))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev, _, cx| {
@@ -978,7 +1374,9 @@ fn render_sidebar_thread_row(
                                 .text_color(rgb(icon_color)),
                         ),
                 )
-                .child(
+                .child(if is_renaming {
+                    render_inline_rename_field(&rename_draft)
+                } else {
                     div()
                         .flex_1()
                         .min_w(px(0.))
@@ -996,8 +1394,9 @@ fn render_sidebar_thread_row(
                         } else {
                             rgb(theme::TEXT_SECONDARY)
                         })
-                        .child(sess.label.clone()),
-                ),
+                        .child(sess.label.clone())
+                        .into_any_element()
+                }),
         )
         .child(
             div()
@@ -1132,7 +1531,7 @@ fn render_sidebar_context_menu(
 ) -> impl IntoElement {
     let (vp_w, vp_h) = app.last_viewport_size;
     let x = menu.x.clamp(8.0, (vp_w - 236.0).max(8.0));
-    let y = menu.y.clamp(8.0, (vp_h - 260.0).max(8.0));
+    let y = menu.y.clamp(8.0, (vp_h - 360.0).max(8.0));
 
     let items: Vec<AnyElement> = match &menu.target {
         ContextMenuTarget::Thread(sid) => {
@@ -1176,6 +1575,31 @@ fn render_sidebar_context_menu(
                     false,
                     cx.listener(move |this, _, _, cx| {
                         this.open_session_in_split(sid, SplitAxis::Vertical, cx);
+                    }),
+                ),
+                context_menu_divider(),
+                context_menu_item(
+                    "ctx-thread-rename",
+                    "Rename Thread…",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.start_rename_session(sid, cx);
+                    }),
+                ),
+                context_menu_item(
+                    "ctx-thread-move-up",
+                    "Move Up",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.move_session_order(sid, -1, cx);
+                    }),
+                ),
+                context_menu_item(
+                    "ctx-thread-move-down",
+                    "Move Down",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.move_session_order(sid, 1, cx);
                     }),
                 ),
                 context_menu_divider(),
@@ -2226,6 +2650,7 @@ fn render_split_tree(
                     let divider = div()
                         .id(("split-divider-h", split_key))
                         .group(group_name.clone())
+                        .relative()
                         .w(px(5.))
                         .h_full()
                         .flex_shrink_0()
@@ -2251,13 +2676,31 @@ fn render_split_tree(
                                 .w(if is_dragging { px(2.) } else { px(1.) })
                                 .h_full()
                                 .bg(hairline_color)
-                                .group_hover(group_name, |s| {
+                                .group_hover(group_name.clone(), |s| {
                                     s.w(px(2.)).bg(rgb(theme::BORDER_FOCUS))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .w(px(3.))
+                                .h(px(28.))
+                                .rounded_full()
+                                .bg(if is_dragging {
+                                    rgb(theme::BORDER_FOCUS)
+                                } else {
+                                    rgb(theme::BORDER_SUBTLE)
+                                })
+                                .opacity(if is_dragging { 1.0 } else { 0.45 })
+                                .group_hover(group_name, |s| {
+                                    s.opacity(1.0).bg(rgb(theme::BORDER_FOCUS))
                                 }),
                         );
 
                     div()
                         .id(("split-h", split_key))
+                        .w_full()
+                        .h_full()
                         .flex_1()
                         .min_w(px(0.))
                         .min_h(px(0.))
@@ -2275,6 +2718,7 @@ fn render_split_tree(
                     let divider = div()
                         .id(("split-divider-v", split_key))
                         .group(group_name.clone())
+                        .relative()
                         .h(px(5.))
                         .w_full()
                         .flex_shrink_0()
@@ -2300,13 +2744,31 @@ fn render_split_tree(
                                 .h(if is_dragging { px(2.) } else { px(1.) })
                                 .w_full()
                                 .bg(hairline_color)
-                                .group_hover(group_name, |s| {
+                                .group_hover(group_name.clone(), |s| {
                                     s.h(px(2.)).bg(rgb(theme::BORDER_FOCUS))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .h(px(3.))
+                                .w(px(28.))
+                                .rounded_full()
+                                .bg(if is_dragging {
+                                    rgb(theme::BORDER_FOCUS)
+                                } else {
+                                    rgb(theme::BORDER_SUBTLE)
+                                })
+                                .opacity(if is_dragging { 1.0 } else { 0.45 })
+                                .group_hover(group_name, |s| {
+                                    s.opacity(1.0).bg(rgb(theme::BORDER_FOCUS))
                                 }),
                         );
 
                     div()
                         .id(("split-v", split_key))
+                        .w_full()
+                        .h_full()
                         .flex_1()
                         .min_w(px(0.))
                         .min_h(px(0.))
@@ -2327,21 +2789,28 @@ fn render_split_tree(
             let pk = pane_id.as_u64();
             let is_focused = app.state.focused_pane_id == pane_id;
             let session = app.state.pane_session(pane_id);
+            let is_pane_drop_target = multi_pane
+                && app.dragging_pane_id.is_some_and(|d| d != pane_id)
+                && app.drag_over_pane_id == Some(pane_id);
 
             let mut leaf = div()
                 .id(("split-leaf", pk))
+                .w_full()
+                .h_full()
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
+                .relative()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .when(multi_pane, |el| {
-                    el.border_1().border_color(if is_focused {
-                        rgb(theme::BORDER_FOCUS)
-                    } else {
-                        rgba(0x00000000)
-                    })
+                    el.border_1()
+                        .border_color(if is_pane_drop_target || is_focused {
+                            rgb(theme::BORDER_FOCUS)
+                        } else {
+                            rgba(0x00000000)
+                        })
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2349,7 +2818,10 @@ fn render_split_tree(
                         window.focus(&this.focus_handle, cx);
                         this.focus_pane(pane_id, cx);
                     }),
-                );
+                )
+                .on_mouse_move(cx.listener(move |this, ev, _, cx| {
+                    this.on_pane_leaf_mouse_move(pane_id, ev, cx);
+                }));
 
             if multi_pane {
                 leaf = leaf.child(render_split_leaf_header(
@@ -2367,7 +2839,35 @@ fn render_split_tree(
                 }
             };
 
-            leaf.child(body).into_any_element()
+            leaf.child(body)
+                .when(is_pane_drop_target, |el| {
+                    el.child(
+                        div()
+                            .id(("pane-drop-overlay", pk))
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x4c8bf51a))
+                            .border_2()
+                            .border_color(rgb(theme::BORDER_FOCUS))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_FOCUS))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Drop to swap pane"),
+                            ),
+                    )
+                })
+                .into_any_element()
         }
     }
 }
@@ -2419,6 +2919,13 @@ fn render_split_leaf_header(
         .items_center()
         .justify_between()
         .gap_2()
+        .cursor_grab()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev, window, cx| {
+                this.on_pane_header_mouse_down(pane_id, ev, window, cx);
+            }),
+        )
         .child(
             div()
                 .flex_1()
@@ -2489,6 +2996,30 @@ fn render_split_leaf_header(
                 .flex_row()
                 .items_center()
                 .gap_0p5()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id(("pane-swap", pk))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .hover(|s| {
+                            s.bg(rgb(theme::BG_ELEVATED))
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.focus_pane(pane_id, cx);
+                            this.move_focused_pane(true, cx);
+                        }))
+                        .child("⇄"),
+                )
                 .child(
                     div()
                         .id(("pane-split-right", pk))
@@ -2603,6 +3134,7 @@ fn render_new_agent_page(
         .child(
             div()
                 .w_full()
+                .min_w(px(0.))
                 .max_w(px(720.))
                 .flex()
                 .flex_col()
@@ -2678,18 +3210,23 @@ fn render_new_agent_page(
                 .child(
                     // Project attachment selector + Chat/Terminal segmented mode switch
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_3()
+                        .gap_2()
                         .relative()
                         .child(
                             // Project dropdown selector
                             div()
                                 .relative()
+                                .min_w(px(0.))
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .child(
@@ -2756,6 +3293,7 @@ fn render_new_agent_page(
                         .child(
                             // Clean Chat | Swarm | Terminal segmented switch
                             div()
+                                .flex_shrink_0()
                                 .p(px(2.))
                                 .rounded(px(8.))
                                 .bg(rgb(theme::BG_CHROME))
@@ -2984,6 +3522,8 @@ fn render_new_terminal_launchers(
 
     div()
         .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .rounded(px(12.))
         .bg(rgb(theme::BG_ELEVATED))
         .border_1()
@@ -2995,6 +3535,9 @@ fn render_new_terminal_launchers(
         .child(
             div()
                 .id(("btn-launch-default-shell", pk))
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .px_3p5()
                 .py_3()
                 .rounded(px(8.))
@@ -3006,6 +3549,7 @@ fn render_new_terminal_launchers(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_4()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.focus_pane(pane_id, cx);
@@ -3013,6 +3557,8 @@ fn render_new_terminal_launchers(
                 }))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -3032,6 +3578,8 @@ fn render_new_terminal_launchers(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_3()
                         .py_1()
                         .rounded(px(6.))
@@ -3260,6 +3808,9 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
                                                 render_settings_models_tab(app, cx)
                                                     .into_any_element()
                                             }
+                                            SettingsTab::Usage => {
+                                                render_settings_usage_tab(app, cx)
+                                            }
                                             SettingsTab::Terminal => {
                                                 render_settings_terminal_tab(app, cx)
                                                     .into_any_element()
@@ -3272,6 +3823,519 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
                         ),
                 ),
         )
+}
+
+fn render_settings_usage_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> AnyElement {
+    let state = &app.state;
+    let refreshing = state.usage_refreshing;
+
+    let providers: &[(AgentKind, &str, &str)] = &[
+        (
+            AgentKind::Agy,
+            "Antigravity",
+            "Live 5h & weekly quota via `agy usage --json` (Gemini & 3p Claude/GPT groups)",
+        ),
+        (
+            AgentKind::Claude,
+            "Claude (Anthropic)",
+            "Stop dispatching Claude threads when remaining quota drops below your floor",
+        ),
+        (
+            AgentKind::Codex,
+            "OpenAI (Codex)",
+            "Stop dispatching OpenAI/Codex threads when remaining quota drops below your floor",
+        ),
+        (
+            AgentKind::Pi,
+            "Pi",
+            "Stop dispatching Pi threads when remaining quota drops below your floor",
+        ),
+        (
+            AgentKind::OpenCode,
+            "OpenCode",
+            "Stop dispatching OpenCode threads when remaining quota drops below your floor",
+        ),
+    ];
+
+    let header_card = settings_card(theme::BORDER_HAIRLINE).child(
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .child(settings_card_header(
+                "Per-Provider Usage Limit Guardrails",
+                "Set a minimum remaining quota floor (e.g. 50% for 5h or weekly). Before every turn, broadcast, or swarm spawn, xQcode checks live usage and stops cleanly when remaining quota drops below your floor.",
+            ))
+            .child(
+                div()
+                    .id("btn-refresh-usage-limits")
+                    .h(px(28.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .bg(rgb(theme::BG_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .hover(|s| s.bg(rgb(theme::BG_CANVAS)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_usage_limits(cx);
+                    }))
+                    .child(if refreshing {
+                        "Refreshing…"
+                    } else {
+                        "Refresh Now"
+                    }),
+            ),
+    );
+
+    let floor_presets: &[(Option<u8>, &str)] = &[
+        (None, "Off"),
+        (Some(10), "10%"),
+        (Some(25), "25%"),
+        (Some(50), "50%"),
+        (Some(75), "75%"),
+    ];
+
+    let provider_cards: Vec<AnyElement> = providers
+        .iter()
+        .enumerate()
+        .map(|(p_idx, &(agent, display_name, subtitle))| {
+            let limit = state.usage_limits.limit_for(agent);
+            let snap = state.usage_snapshot_for(agent);
+            let blocked_reason = snap.and_then(|s| s.blocked_reason.clone());
+            let is_blocked = blocked_reason.is_some();
+
+            let card_border = if is_blocked {
+                theme::BORDER_BLOCKED
+            } else if limit.enabled {
+                theme::BORDER_FOCUS
+            } else {
+                theme::BORDER_HAIRLINE
+            };
+
+            let status_pill: AnyElement = if is_blocked {
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(rgb(theme::BG_BLOCKED_TINT))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_BLOCKED))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::STATUS_BLOCKED))
+                    .child("STOPPED")
+                    .into_any_element()
+            } else if limit.enabled {
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(rgb(theme::DIFF_ADD_BG))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::STATUS_DONE))
+                    .child("GUARD ON")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(rgb(theme::BG_ELEVATED))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("OFF")
+                    .into_any_element()
+            };
+
+            let toggle_btn = div()
+                .id(("btn-toggle-usage-guard", p_idx))
+                .h(px(26.))
+                .px_2p5()
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .bg(if limit.enabled {
+                    rgb(theme::ACCENT_BLUE)
+                } else {
+                    rgb(theme::BG_ELEVATED)
+                })
+                .border_1()
+                .border_color(if limit.enabled {
+                    rgb(theme::ACCENT_BLUE)
+                } else {
+                    rgb(theme::BORDER_SUBTLE)
+                })
+                .flex()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if limit.enabled {
+                    rgb(0xffffff)
+                } else {
+                    rgb(theme::TEXT_SECONDARY)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_provider_usage_limit(agent, cx);
+                }))
+                .child(if limit.enabled {
+                    "Guard Enabled"
+                } else {
+                    "Enable Guard"
+                });
+
+            // Live windows section
+            let windows_section: AnyElement = if let Some(s) = snap.filter(|s| !s.windows.is_empty())
+            {
+                let bars: Vec<AnyElement> = s
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        let pct = w.remaining_pct.clamp(0.0, 100.0);
+                        let floor = match w.window.as_str() {
+                            "5h" => limit.min_remaining_5h_pct,
+                            "weekly" => limit.min_remaining_weekly_pct,
+                            _ => None,
+                        };
+                        let breached = limit.enabled && floor.is_some_and(|f| pct < f32::from(f));
+                        let bar_color = if breached {
+                            theme::STATUS_BLOCKED
+                        } else if pct < 20.0 {
+                            theme::STATUS_ERROR
+                        } else {
+                            theme::STATUS_DONE
+                        };
+                        let reset_note = w
+                            .reset_at
+                            .map(|ts| format!(" · resets {}", ts.format("%m/%d %H:%M UTC")))
+                            .unwrap_or_default();
+                        let floor_note = floor
+                            .map(|f| format!(" (floor {f}%)"))
+                            .unwrap_or_default();
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!("{} · {}", w.group, w.window)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(if breached {
+                                                rgb(theme::STATUS_BLOCKED)
+                                            } else {
+                                                rgb(theme::TEXT_SECONDARY)
+                                            })
+                                            .child(format!(
+                                                "{pct:.1}% left{floor_note}{reset_note}"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded(px(3.))
+                                    .bg(rgb(theme::BG_CANVAS))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(pct / 100.0))
+                                            .rounded(px(3.))
+                                            .bg(rgb(bar_color)),
+                                    ),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_CHROME))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(bars)
+                    .into_any_element()
+            } else {
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(6.))
+                    .bg(rgb(theme::BG_CHROME))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(
+                        "Live CLI quota probe unavailable for this provider — guard also activates automatically if a rate limit is hit.",
+                    )
+                    .into_any_element()
+            };
+
+            let render_floor_row = |row_label: &'static str,
+                                    is_weekly: bool,
+                                    current: Option<u8>,
+                                    cx: &mut Context<XqcodeApp>|
+             -> AnyElement {
+                let row_id_base = p_idx * 32 + if is_weekly { 16 } else { 0 };
+                let step_down = current.map(|c| c.saturating_sub(5)).or(Some(45));
+                let step_up = current.map(|c| (c + 5).min(100)).or(Some(50));
+
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(row_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(match current {
+                                        Some(p) => format!("stop below {p}%"),
+                                        None => "no floor".to_string(),
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .children(floor_presets.iter().enumerate().map(|(i, &(val, label))| {
+                                let selected = current == val;
+                                div()
+                                    .id(("usage-floor-pill", row_id_base + i))
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded(px(5.))
+                                    .bg(if selected {
+                                        rgb(theme::BG_ELEVATED)
+                                    } else {
+                                        rgb(theme::BG_CHROME)
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        rgb(theme::BORDER_FOCUS)
+                                    } else {
+                                        rgb(theme::BORDER_HAIRLINE)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    } else {
+                                        rgb(theme::TEXT_SECONDARY)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_weekly {
+                                            this.set_provider_usage_weekly_floor(agent, val, cx);
+                                        } else {
+                                            this.set_provider_usage_5h_floor(agent, val, cx);
+                                        }
+                                    }))
+                                    .child(label)
+                            }))
+                            .child(
+                                div()
+                                    .id(("usage-floor-dec", row_id_base + 10))
+                                    .h(px(24.))
+                                    .px_1p5()
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme::BG_CHROME))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_weekly {
+                                            this.set_provider_usage_weekly_floor(
+                                                agent, step_down, cx,
+                                            );
+                                        } else {
+                                            this.set_provider_usage_5h_floor(agent, step_down, cx);
+                                        }
+                                    }))
+                                    .child("-5%"),
+                            )
+                            .child(
+                                div()
+                                    .id(("usage-floor-inc", row_id_base + 11))
+                                    .h(px(24.))
+                                    .px_1p5()
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme::BG_CHROME))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_weekly {
+                                            this.set_provider_usage_weekly_floor(
+                                                agent, step_up, cx,
+                                            );
+                                        } else {
+                                            this.set_provider_usage_5h_floor(agent, step_up, cx);
+                                        }
+                                    }))
+                                    .child("+5%"),
+                            ),
+                    )
+                    .into_any_element()
+            };
+
+            let row_5h = render_floor_row("5h Reserve Floor", false, limit.min_remaining_5h_pct, cx);
+            let row_weekly = render_floor_row(
+                "Weekly Reserve Floor",
+                true,
+                limit.min_remaining_weekly_pct,
+                cx,
+            );
+
+            settings_card(card_border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(8.))
+                                                .h(px(8.))
+                                                .rounded(px(4.))
+                                                .flex_shrink_0()
+                                                .bg(rgb(theme::provider_color(agent))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(display_name),
+                                        )
+                                        .child(status_pill),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(toggle_btn),
+                )
+                .when_some(blocked_reason, |el, reason| {
+                    el.child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::BG_BLOCKED_TINT))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_BLOCKED))
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme::STATUS_BLOCKED))
+                            .child(reason),
+                    )
+                })
+                .child(windows_section)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_1()
+                        .child(row_5h)
+                        .child(row_weekly),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(header_card)
+        .children(provider_cards)
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -5366,6 +6430,18 @@ fn render_settings_terminal_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) ->
                                             .child("NF"),
                                     )
                                 })
+                                .when(theme::is_bundled_font(font), |el| {
+                                    el.child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(3.))
+                                            .bg(rgb(theme::DIFF_ADD_BG))
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::DIFF_ADD_TEXT))
+                                            .child("Bundled"),
+                                    )
+                                })
                         })),
                 ),
         )
@@ -5834,6 +6910,7 @@ fn render_gui_session_pane(
 
     let mut container = div()
         .flex_1()
+        .min_w(px(0.))
         .min_h(px(0.))
         .w_full()
         .flex()
@@ -5853,8 +6930,10 @@ fn render_gui_session_pane(
                 .unwrap_or(0);
             container = container.child(
                 div()
-                    .mx_5()
+                    .mx_4()
                     .mt_3()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .px_3p5()
                     .py_2p5()
                     .rounded(px(8.))
@@ -5868,6 +6947,8 @@ fn render_gui_session_pane(
                     .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -5890,6 +6971,8 @@ fn render_gui_session_pane(
                     .child(
                         div()
                             .id(("btn-quota-retry-now", pk))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
                             .rounded(px(6.))
@@ -5908,8 +6991,10 @@ fn render_gui_session_pane(
         } else {
             container = container.child(
                 div()
-                    .mx_5()
+                    .mx_4()
                     .mt_3()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .px_3p5()
                     .py_2p5()
                     .rounded(px(8.))
@@ -5924,6 +7009,7 @@ fn render_gui_session_pane(
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -5944,6 +7030,7 @@ fn render_gui_session_pane(
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .gap_1p5()
@@ -5989,14 +7076,20 @@ fn render_gui_session_pane(
     }
 
     // Scrollable conversation stream
+    let feed_px = if app.state.pane_count() > 1 {
+        px(16.)
+    } else {
+        px(24.)
+    };
     let mut feed = div()
         .id(("chat-feed", pk))
         .flex_1()
+        .min_w(px(0.))
         .min_h(px(0.))
         .w_full()
         .overflow_y_scroll()
         .track_scroll(app.chat_scroll_for_pane(pane_id))
-        .px_6()
+        .px(feed_px)
         .py_5()
         .flex()
         .flex_col()
@@ -6004,7 +7097,9 @@ fn render_gui_session_pane(
         .child(
             div()
                 .w_full()
+                .min_w(px(0.))
                 .max_w(px(760.))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -6047,6 +7142,8 @@ fn render_gui_session_pane(
                         };
                         el.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.))
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -6098,7 +7195,9 @@ fn render_gui_session_pane(
         feed = feed.child(
             div()
                 .w_full()
+                .min_w(px(0.))
                 .max_w(px(760.))
+                .overflow_hidden()
                 .mt_2()
                 .px_3p5()
                 .py_2p5()
@@ -6113,19 +7212,26 @@ fn render_gui_session_pane(
     container.child(feed).child(
         div()
             .w_full()
-            .px_6()
+            .min_w(px(0.))
+            .px(feed_px)
             .pb_4()
             .pt_1()
             .flex()
             .flex_col()
             .items_center()
-            .child(div().w_full().max_w(px(760.)).child(render_composer_card(
-                app,
-                pane_id,
-                Some(session),
-                is_focused,
-                cx,
-            ))),
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .max_w(px(760.))
+                    .child(render_composer_card(
+                        app,
+                        pane_id,
+                        Some(session),
+                        is_focused,
+                        cx,
+                    )),
+            ),
     )
 }
 
@@ -6138,12 +7244,16 @@ fn render_chat_message(
     match msg.role {
         ChatRole::User => div()
             .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_row()
             .justify_end()
             .child(
                 div()
-                    .max_w(px(620.))
+                    .max_w(relative(0.88))
+                    .min_w(px(0.))
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
                     .px_3p5()
                     .py_2p5()
                     .rounded(px(12.))
@@ -6158,6 +7268,9 @@ fn render_chat_message(
             render_assistant_markdown(&msg.content, pane_key, idx, cx).into_any_element()
         }
         ChatRole::System => div()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
             .px_3()
             .py_1p5()
             .rounded(px(6.))
@@ -6167,6 +7280,9 @@ fn render_chat_message(
             .child(msg.content.clone())
             .into_any_element(),
         ChatRole::ApprovalRequest => div()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
             .px_3()
             .py_2()
             .rounded(px(8.))
@@ -6210,21 +7326,27 @@ fn render_tool_group_accordion(
         (_, n) => format!("Thought and ran {n} tools"),
     };
 
-    let mut group = div().flex().flex_col().gap_1p5().child(
-        div()
-            .id(("tool-group", pane_key.wrapping_add(idx as u64)))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .text_xs()
-            .text_color(rgb(theme::TEXT_MUTED))
-            .hover(|s| s.text_color(rgb(theme::TEXT_SECONDARY)))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool_group(id, cx)))
-            .child(if expanded { "▾" } else { "▸" })
-            .child(summary),
-    );
+    let mut group = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .id(("tool-group", pane_key.wrapping_add(idx as u64)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .hover(|s| s.text_color(rgb(theme::TEXT_SECONDARY)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool_group(id, cx)))
+                .child(if expanded { "▾" } else { "▸" })
+                .child(summary),
+        );
 
     if expanded {
         group = group.child(
@@ -6333,12 +7455,15 @@ fn render_assistant_markdown(
     let segments = parse_markdown_segments(content);
     div()
         .w_full()
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .gap_2p5()
         .children(segments.into_iter().enumerate().map(|(s_idx, seg)| {
             match seg {
                 MarkdownSegment::Prose(text) => div()
+                    .w_full()
+                    .min_w(px(0.))
                     .text_size(px(13.5))
                     .line_height(relative(1.55))
                     .text_color(rgb(theme::TEXT_PRIMARY))
@@ -6425,6 +7550,12 @@ fn render_composer_card(
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
     let pk = pane_id.as_u64();
+    let active_agent = session
+        .map(|s| s.agent)
+        .unwrap_or_else(|| app.preferred_gui_agent());
+    let installed = app.is_provider_installed(active_agent);
+    let (model_name, effort_label) = app.state.resolve_display_model_and_effort(session);
+
     if !is_focused {
         let draft = session
             .and_then(|s| app.state.composer_drafts.get(&s.id))
@@ -6435,15 +7566,23 @@ fn render_composer_card(
         } else {
             "Click to focus this pane and type a prompt…".to_string()
         };
+        let compact_model = app.state.format_composer_model_label(session);
         return div()
             .id(("composer-unfocused", pk))
             .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
             .rounded(px(10.))
             .bg(rgb(theme::BG_SURFACE))
             .border_1()
             .border_color(rgb(theme::BORDER_HAIRLINE))
             .px_3p5()
             .py_2p5()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .text_xs()
             .text_color(rgb(theme::TEXT_MUTED))
             .hover(|s| {
@@ -6456,31 +7595,42 @@ fn render_composer_card(
                 window.focus(&this.focus_handle, cx);
                 this.focus_pane(pane_id, cx);
             }))
-            .child(label)
+            .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(5.))
+                    .bg(rgb(theme::BG_CANVAS))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(
+                        div()
+                            .w(px(5.))
+                            .h(px(5.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(if installed {
+                                theme::provider_color(active_agent)
+                            } else {
+                                theme::STATUS_IDLE
+                            })),
+                    )
+                    .child(compact_model),
+            )
             .into_any_element();
     }
 
     let text = &app.state.composer_text;
     let cursor = app.state.composer_cursor.min(text.len());
     let has_text = !text.trim().is_empty();
-    let active_agent = session
-        .map(|s| s.agent)
-        .unwrap_or_else(|| app.preferred_gui_agent());
-    let installed = app.is_provider_installed(active_agent);
-
-    let model_label = if let Some(sess) = session {
-        sess.model
-            .clone()
-            .unwrap_or_else(|| theme::provider_short(sess.agent).to_string())
-    } else if let Some(opt) = app.state.selected_model_option() {
-        if opt.supports_effort {
-            format!("{} · {}", opt.label, app.state.selected_effort.label())
-        } else {
-            opt.label.clone()
-        }
-    } else {
-        theme::provider_short(active_agent).to_string()
-    };
 
     let telemetry_note = session.and_then(|s| {
         let total = s.telemetry.input_tokens + s.telemetry.output_tokens;
@@ -6606,6 +7756,8 @@ fn render_composer_card(
                 .child(
                     // Quiet bottom control bar: Model & Effort popover button + Send
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .pt_2()
                         .border_t_1()
                         .border_color(rgb(theme::BORDER_HAIRLINE))
@@ -6617,6 +7769,8 @@ fn render_composer_card(
                         .child(
                             div()
                                 .id(("btn-composer-model", pk))
+                                .min_w(px(0.))
+                                .flex_shrink(1.0)
                                 .h(px(28.))
                                 .px_2()
                                 .rounded(px(6.))
@@ -6643,6 +7797,7 @@ fn render_composer_card(
                                     div()
                                         .w(px(6.))
                                         .h(px(6.))
+                                        .flex_shrink_0()
                                         .rounded_full()
                                         .bg(rgb(if installed {
                                             theme::provider_color(active_agent)
@@ -6652,12 +7807,35 @@ fn render_composer_card(
                                 )
                                 .child(
                                     div()
+                                        .min_w(px(0.))
+                                        .truncate()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(model_label),
+                                        .child(model_name),
                                 )
+                                .when_some(effort_label, |el, eff| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(theme::BG_SURFACE))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(eff),
+                                    )
+                                })
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(px(11.))
                                         .text_color(rgb(theme::TEXT_MUTED))
                                         .child("▾"),
@@ -6665,6 +7843,7 @@ fn render_composer_card(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()

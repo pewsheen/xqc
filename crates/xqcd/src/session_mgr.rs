@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::AbortHandle;
-use xqcode_adapters::discovery::find_binary_in_path;
+use xqcode_adapters::discovery::{evaluate_usage_limit, find_binary_in_path, probe_provider_usage};
 use xqcode_adapters::{AdapterRegistry, AdapterRunRequest, AgentEvent, build_handoff_packet};
 use xqcode_core::{
     ArtifactServer, AudioRecorder, CustomizationHub, GovernorConfig, GovernorDecision, Ledger,
@@ -22,8 +22,9 @@ use xqcode_proto::{
     AgentKind, AgentState, ArtifactRef, BlockedKind, ChatMessage, ChatRole, DaemonEvent,
     DaemonRequest, DaemonResponse, DaemonStatusInfo, GitDiffResult, GitStatusSnapshot,
     KnowledgeMode, MemoryEntry, OverlayContext, OverlayHookPoint, OverlayVerdict, ProjectRecord,
-    RemoteHostConfig, SessionId, SessionInfo, SessionMode, SessionRole, SwarmPattern, SwarmRun,
-    UsageTelemetry, WorkerSpec, WorkerState, new_id,
+    ProviderUsageLimitsConfig, ProviderUsageSnapshot, ProviderUsageWindow, RemoteHostConfig,
+    SessionId, SessionInfo, SessionMode, SessionRole, SwarmPattern, SwarmRun, UsageTelemetry,
+    WorkerSpec, WorkerState, new_id,
 };
 
 use crate::mobile_http::MobileHttpServer;
@@ -46,6 +47,8 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const OVERLAY_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Canonical label for the singleton App Assistant session.
 pub const SHEPHERD_ASSISTANT_LABEL: &str = "Shepherd · App Assistant";
+/// Maximum number of characters allowed in a renamed session label.
+const MAX_SESSION_LABEL_CHARS: usize = 120;
 /// Marker heading of the Party Mode creative directive injected into GUI agent prompts.
 pub const PARTY_MODE_MARKER: &str = "[PARTY MODE · WILD & CREATIVE DIRECTIVE]";
 /// Audio file extensions accepted by `DaemonRequest::TranscribeVoiceFile`.
@@ -139,6 +142,8 @@ pub struct DaemonState {
     advert_host: tokio::sync::OnceCell<LocalAdvertHost>,
     /// When `false`, pairing tickets never probe Tailscale and always advertise loopback.
     tailscale_probe_enabled: AtomicBool,
+    /// In-memory observed provider quota windows (populated by live rate-limit hits or tests).
+    observed_provider_usage: Arc<Mutex<HashMap<AgentKind, Vec<ProviderUsageWindow>>>>,
 }
 
 impl Drop for DaemonState {
@@ -184,11 +189,12 @@ impl DaemonState {
                     continue;
                 }
                 let mut needs_upsert = false;
-                if session.role == SessionRole::Assistant
-                    && session.label != SHEPHERD_ASSISTANT_LABEL
-                {
-                    session.label = SHEPHERD_ASSISTANT_LABEL.to_string();
-                    needs_upsert = true;
+                if session.role == SessionRole::Assistant {
+                    if session.label != SHEPHERD_ASSISTANT_LABEL {
+                        session.label = SHEPHERD_ASSISTANT_LABEL.to_string();
+                        needs_upsert = true;
+                    }
+                    migrate_legacy_assistant_intro(&ledger, session.id);
                 }
                 if matches!(session.state, AgentState::Working { .. }) {
                     session.state = AgentState::Idle;
@@ -278,6 +284,7 @@ impl DaemonState {
             mobile_http,
             advert_host: tokio::sync::OnceCell::new(),
             tailscale_probe_enabled: AtomicBool::new(!cfg!(test)),
+            observed_provider_usage: Arc::new(Mutex::new(HashMap::new())),
         });
 
         state
@@ -991,6 +998,16 @@ impl DaemonState {
                 enabled,
             } => self.set_session_party_mode(session_id, enabled),
 
+            DaemonRequest::SetSessionModel {
+                session_id,
+                agent,
+                model,
+            } => self.set_session_model(session_id, agent, model),
+
+            DaemonRequest::RenameSession { session_id, label } => {
+                self.rename_session(session_id, label)
+            }
+
             DaemonRequest::CreatePairingTicket { ttl_secs, label } => {
                 self.create_pairing_ticket(ttl_secs, label).await
             }
@@ -1034,7 +1051,165 @@ impl DaemonState {
                 self.transcribe_voice_file(audio_path, session_id, auto_send)
                     .await
             }
+
+            DaemonRequest::GetUsageLimits => self.get_usage_limits().await,
+
+            DaemonRequest::SetUsageLimits { config } => self.set_usage_limits(config).await,
+
+            DaemonRequest::CheckProviderUsage { agent, refresh } => {
+                self.check_provider_usage_rpc(agent, refresh).await
+            }
         }
+    }
+
+    // --- Per-Provider Usage Limit Guardrails ---
+
+    async fn collect_provider_usage_snapshot(
+        &self,
+        agent: AgentKind,
+        config: &ProviderUsageLimitsConfig,
+        refresh: bool,
+    ) -> ProviderUsageSnapshot {
+        let mut snap = if cfg!(test) {
+            ProviderUsageSnapshot {
+                agent,
+                windows: Vec::new(),
+                source: "provider-telemetry".to_string(),
+                checked_at: Utc::now(),
+                blocked_reason: None,
+            }
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                tokio::task::spawn_blocking(move || probe_provider_usage(agent, refresh)),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| ProviderUsageSnapshot {
+                agent,
+                windows: Vec::new(),
+                source: "probe-timeout".to_string(),
+                checked_at: Utc::now(),
+                blocked_reason: None,
+            })
+        };
+
+        let now = Utc::now();
+        let observed = self
+            .observed_provider_usage
+            .lock()
+            .get(&agent)
+            .cloned()
+            .unwrap_or_default();
+        for obs in observed {
+            if let Some(reset_at) = obs.reset_at
+                && reset_at <= now
+            {
+                continue;
+            }
+            if let Some(existing) = snap.windows.iter_mut().find(|w| w.id == obs.id) {
+                existing.remaining_pct = existing.remaining_pct.min(obs.remaining_pct);
+                if obs.reset_at.is_some() {
+                    existing.reset_at = obs.reset_at;
+                }
+            } else {
+                snap.windows.push(obs);
+                if snap.source == "provider-telemetry" {
+                    snap.source = "observed-telemetry".to_string();
+                }
+            }
+        }
+
+        let limit = config.limit_for(agent);
+        snap.blocked_reason = evaluate_usage_limit(agent, &limit, &snap.windows, None);
+        snap
+    }
+
+    async fn collect_all_usage_snapshots(
+        &self,
+        config: &ProviderUsageLimitsConfig,
+        refresh: bool,
+    ) -> Vec<ProviderUsageSnapshot> {
+        let mut out = Vec::new();
+        for &agent in AgentKind::all_coding_agents() {
+            out.push(
+                self.collect_provider_usage_snapshot(agent, config, refresh)
+                    .await,
+            );
+        }
+        out
+    }
+
+    async fn get_usage_limits(&self) -> Result<serde_json::Value, RpcError> {
+        let config = self.ledger.get_usage_limits_config()?;
+        let snapshots = self.collect_all_usage_snapshots(&config, false).await;
+        Ok(serde_json::json!({
+            "config": config,
+            "snapshots": snapshots,
+        }))
+    }
+
+    async fn set_usage_limits(
+        &self,
+        config: ProviderUsageLimitsConfig,
+    ) -> Result<serde_json::Value, RpcError> {
+        let sanitized = config.sanitized();
+        self.ledger.set_usage_limits_config(&sanitized)?;
+        let snapshots = self.collect_all_usage_snapshots(&sanitized, false).await;
+        let _ = self.events_tx.send(DaemonEvent::UsageLimitsUpdated {
+            config: sanitized.clone(),
+            snapshots: snapshots.clone(),
+        });
+        Ok(serde_json::json!({
+            "config": sanitized,
+            "snapshots": snapshots,
+        }))
+    }
+
+    async fn check_provider_usage_rpc(
+        &self,
+        agent: Option<AgentKind>,
+        refresh: bool,
+    ) -> Result<serde_json::Value, RpcError> {
+        let config = self.ledger.get_usage_limits_config()?;
+        let snapshots = match agent {
+            Some(a) => vec![
+                self.collect_provider_usage_snapshot(a, &config, refresh)
+                    .await,
+            ],
+            None => self.collect_all_usage_snapshots(&config, refresh).await,
+        };
+        if refresh {
+            let _ = self.events_tx.send(DaemonEvent::UsageLimitsUpdated {
+                config: config.clone(),
+                snapshots: snapshots.clone(),
+            });
+        }
+        Ok(serde_json::json!({
+            "config": config,
+            "snapshots": snapshots,
+        }))
+    }
+
+    /// Checks whether dispatching a turn for `agent` (optionally with `model_hint`) is blocked
+    /// by the user's configured per-provider usage limit floor.
+    async fn check_provider_usage_guard(
+        &self,
+        agent: AgentKind,
+        model_hint: Option<&str>,
+    ) -> Option<(String, Option<chrono::DateTime<Utc>>)> {
+        let config = self.ledger.get_usage_limits_config().ok()?;
+        let limit = config.limit_for(agent);
+        if !limit.enabled {
+            return None;
+        }
+        let snap = self
+            .collect_provider_usage_snapshot(agent, &config, false)
+            .await;
+        let reason = evaluate_usage_limit(agent, &limit, &snap.windows, model_hint)?;
+        let reset_at = snap.windows.iter().filter_map(|w| w.reset_at).min();
+        Some((reason, reset_at))
     }
 
     // --- Party Mode ---
@@ -1055,6 +1230,95 @@ impl DaemonState {
             session: session.clone(),
         });
         Ok(serde_json::json!({ "session": session }))
+    }
+
+    fn set_session_model(
+        &self,
+        session_id: SessionId,
+        agent: Option<AgentKind>,
+        model: Option<String>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let mut session = self
+            .ledger
+            .get_session(session_id)?
+            .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
+
+        let mut reset_resume = false;
+        if let Some(new_agent) = agent
+            && new_agent != session.agent
+        {
+            session.agent = new_agent;
+            session.resume_command = None;
+            reset_resume = true;
+        }
+
+        let normalized_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if normalized_model != session.model {
+            session.model = normalized_model;
+            reset_resume = true;
+        }
+
+        if reset_resume {
+            self.resume_tokens.lock().remove(&session_id);
+        }
+
+        session.updated_at = Utc::now();
+        self.ledger.upsert_session(&session)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        Ok(serde_json::json!({ "session": session }))
+    }
+
+    fn rename_session(
+        &self,
+        session_id: SessionId,
+        label: String,
+    ) -> Result<serde_json::Value, RpcError> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::invalid(
+                "session label cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(RpcError::invalid(
+                "session label cannot contain control characters".to_string(),
+            ));
+        }
+        let clean_label: String = trimmed
+            .chars()
+            .take(MAX_SESSION_LABEL_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+
+        let mut session = self
+            .ledger
+            .get_session(session_id)?
+            .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
+        session.label = clean_label;
+        session.updated_at = Utc::now();
+        self.ledger.upsert_session(&session)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        Ok(serde_json::json!({ "session": session }))
+    }
+
+    /// Re-reads user-mutable session metadata (`party_mode`, `knowledge_mode`, `label`,
+    /// `agent`, `model`) from the ledger so mid-turn RPC updates are never overwritten
+    /// when a running GUI turn persists state or telemetry changes.
+    fn merge_latest_user_fields(&self, session: &mut SessionInfo) {
+        if let Ok(Some(latest)) = self.ledger.get_session(session.id) {
+            session.party_mode = latest.party_mode;
+            session.knowledge_mode = latest.knowledge_mode;
+            session.label = latest.label;
+            session.agent = latest.agent;
+            session.model = latest.model;
+        }
     }
 
     // --- Pairing ---
@@ -1499,6 +1763,35 @@ impl DaemonState {
             }));
         }
 
+        if let Some((reason, reset_at)) = self
+            .check_provider_usage_guard(session.agent, session.model.as_deref())
+            .await
+        {
+            session.state = AgentState::Blocked {
+                kind: BlockedKind::QuotaLimit,
+                message: Some(reason.clone()),
+                resume_at: reset_at,
+            };
+            session.updated_at = Utc::now();
+            self.ledger.upsert_session(&session)?;
+            self.append_and_emit_message(
+                session_id,
+                ChatRole::System,
+                format!("Stopped by Usage Limit Guard: {reason}"),
+                None,
+                None,
+            )?;
+            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                session: session.clone(),
+            });
+            return Ok(serde_json::json!({
+                "session_id": session_id,
+                "blocked": true,
+                "reason": reason,
+                "session": session,
+            }));
+        }
+
         let norm = normalize_prompt(&prompt);
         let ctx = OverlayContext {
             hook_point: OverlayHookPoint::PromptBeforeDispatch,
@@ -1795,6 +2088,7 @@ impl DaemonState {
                 "no adapter registered for agent `{}`",
                 session.agent.as_str()
             );
+            self.merge_latest_user_fields(&mut session);
             session.state = AgentState::Error {
                 message: msg.clone(),
             };
@@ -1808,6 +2102,8 @@ impl DaemonState {
             return;
         };
 
+        let turn_agent = session.agent;
+        let turn_model = session.model.clone();
         let resume_token = self.resume_tokens.lock().get(&session_id).cloned();
         let adapter_prompt = if prompt.contains("[ONE-FOR-ALL SHARED KNOWLEDGE]") {
             prompt.clone()
@@ -1897,9 +2193,20 @@ impl DaemonState {
                     );
                 }
                 AgentEvent::SessionToken(tok) => {
-                    self.resume_tokens.lock().insert(session_id, tok);
+                    let target_unchanged = self
+                        .ledger
+                        .get_session(session_id)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|latest| {
+                            latest.agent == turn_agent && latest.model == turn_model
+                        });
+                    if target_unchanged {
+                        self.resume_tokens.lock().insert(session_id, tok);
+                    }
                 }
                 AgentEvent::Usage(usage) => {
+                    self.merge_latest_user_fields(&mut session);
                     session.telemetry.input_tokens = session
                         .telemetry
                         .input_tokens
@@ -1944,6 +2251,7 @@ impl DaemonState {
                             );
                         }
                     }
+                    self.merge_latest_user_fields(&mut session);
                     session.state = new_state;
                     session.updated_at = Utc::now();
                     let _ = self.ledger.upsert_session(&session);
@@ -1985,6 +2293,7 @@ impl DaemonState {
                         )
                         .await;
                     } else {
+                        self.merge_latest_user_fields(&mut session);
                         session.state = AgentState::Error {
                             message: err_msg.clone(),
                         };
@@ -2059,6 +2368,7 @@ impl DaemonState {
                                 None,
                                 None,
                             );
+                            self.merge_latest_user_fields(&mut session);
                             self.spawn_gui_turn(
                                 session,
                                 next_prompt,
@@ -2073,6 +2383,7 @@ impl DaemonState {
                     let _ = self.ledger.clear_retry(session_id);
                     self.pending_retries.lock().remove(&session_id);
                     self.retry_attempts.lock().remove(&session_id);
+                    self.merge_latest_user_fields(&mut session);
                     session.state = AgentState::Done { summary };
                     session.telemetry.rate_limit_resets_at = None;
                     session.updated_at = Utc::now();
@@ -2098,6 +2409,7 @@ impl DaemonState {
                         let _ = self.ledger.clear_retry(session_id);
                         self.pending_retries.lock().remove(&session_id);
                         self.retry_attempts.lock().remove(&session_id);
+                        self.merge_latest_user_fields(&mut session);
                         session.state = AgentState::Done { summary: None };
                         session.updated_at = Utc::now();
                         let _ = self.ledger.upsert_session(&session);
@@ -2119,6 +2431,7 @@ impl DaemonState {
                         )
                         .await;
                     } else {
+                        self.merge_latest_user_fields(&mut session);
                         session.state = AgentState::Error {
                             message: err_msg.clone(),
                         };
@@ -2140,6 +2453,7 @@ impl DaemonState {
                 Err(join_err) => {
                     if !join_err.is_cancelled() {
                         let err_msg = format!("adapter task panicked: {join_err}");
+                        self.merge_latest_user_fields(&mut session);
                         session.state = AgentState::Error {
                             message: err_msg.clone(),
                         };
@@ -2184,6 +2498,22 @@ impl DaemonState {
             _ => message.to_string(),
         };
 
+        if is_usage_limit_error(&eval_err) {
+            let reset_at = retry_after_secs
+                .or_else(|| parse_retry_after_seconds(&eval_err, now))
+                .map(|secs| now + chrono::Duration::milliseconds((secs.max(1.0) * 1000.0) as i64));
+            let window = ProviderUsageWindow {
+                id: format!("{}-rate-limit", session.agent.as_str()),
+                group: "Account".to_string(),
+                window: "5h".to_string(),
+                remaining_pct: 0.0,
+                reset_at,
+            };
+            self.observed_provider_usage
+                .lock()
+                .insert(session.agent, vec![window]);
+        }
+
         let prev_attempts = self
             .retry_attempts
             .lock()
@@ -2222,6 +2552,7 @@ impl DaemonState {
                 {
                     tracing::warn!(%session_id, "failed scheduling quota retry in ledger: {err}");
                 }
+                self.merge_latest_user_fields(session);
                 session.state = AgentState::Blocked {
                     kind: BlockedKind::QuotaLimit,
                     message: Some(message.to_string()),
@@ -2250,6 +2581,7 @@ impl DaemonState {
             }
 
             RetryDecision::Failover { target, reason } => {
+                self.merge_latest_user_fields(session);
                 if failover_depth >= 2 {
                     session.state = AgentState::Error {
                         message: format!("failover loop stopped: {message}"),
@@ -2305,6 +2637,7 @@ impl DaemonState {
                         attempt: prev_attempts,
                     },
                 );
+                self.merge_latest_user_fields(session);
                 session.state = AgentState::Blocked {
                     kind: BlockedKind::QuotaLimit,
                     message: Some(reason.clone()),
@@ -2324,6 +2657,7 @@ impl DaemonState {
                 let _ = self.ledger.clear_retry(session_id);
                 self.pending_retries.lock().remove(&session_id);
                 self.retry_attempts.lock().remove(&session_id);
+                self.merge_latest_user_fields(session);
                 session.state = AgentState::Error {
                     message: format!("{message} ({reason})"),
                 };
@@ -2664,6 +2998,15 @@ impl DaemonState {
         let worker_templates = plan_swarm_workers(&mission, &pattern, &agents);
         let requested_workers = worker_templates.len().max(1);
 
+        let mut checked_agents = HashSet::new();
+        for tpl in &worker_templates {
+            if checked_agents.insert(tpl.1)
+                && let Some((reason, _)) = self.check_provider_usage_guard(tpl.1, None).await
+            {
+                return Err(RpcError::invalid(reason));
+            }
+        }
+
         if self.has_enabled_plugins_for(OverlayHookPoint::SwarmBeforeSpawn) {
             let ctx = OverlayContext {
                 hook_point: OverlayHookPoint::SwarmBeforeSpawn,
@@ -2893,6 +3236,21 @@ impl DaemonState {
                 "planned swarm worker count {} exceeds maximum allowed ({MAX_SWARM_WORKERS})",
                 worker_plans.len()
             )));
+        }
+
+        if let Some((reason, _)) = self
+            .check_provider_usage_guard(root_agent, root_model.as_deref())
+            .await
+        {
+            return Err(RpcError::invalid(reason));
+        }
+        let mut checked_workers = HashSet::new();
+        for plan in &worker_plans {
+            if checked_workers.insert(plan.agent)
+                && let Some((reason, _)) = self.check_provider_usage_guard(plan.agent, None).await
+            {
+                return Err(RpcError::invalid(reason));
+            }
         }
 
         let ws = self.resolve_workspace(&workspace_path);
@@ -3817,6 +4175,7 @@ impl DaemonState {
                 existing.label = SHEPHERD_ASSISTANT_LABEL.to_string();
                 changed = true;
             }
+            migrate_legacy_assistant_intro(&self.ledger, existing.id);
 
             if let Some(ws) = workspace_path
                 .map(|s| s.trim().to_string())
@@ -3972,10 +4331,35 @@ impl DaemonState {
             .collect();
 
         let mut dispatched_ids = Vec::with_capacity(candidates.len());
+        let mut blocked_ids = Vec::new();
         let user_msg = format!("[Broadcast] {trimmed}");
 
         for mut session in candidates {
             let sid = session.id;
+            if let Some((reason, reset_at)) = self
+                .check_provider_usage_guard(session.agent, session.model.as_deref())
+                .await
+            {
+                session.state = AgentState::Blocked {
+                    kind: BlockedKind::QuotaLimit,
+                    message: Some(reason.clone()),
+                    resume_at: reset_at,
+                };
+                session.updated_at = Utc::now();
+                self.ledger.upsert_session(&session)?;
+                self.append_and_emit_message(
+                    sid,
+                    ChatRole::System,
+                    format!("Stopped by Usage Limit Guard: {reason}"),
+                    None,
+                    None,
+                )?;
+                let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                    session: session.clone(),
+                });
+                blocked_ids.push(sid);
+                continue;
+            }
             self.append_and_emit_message(
                 sid,
                 ChatRole::User,
@@ -4013,6 +4397,7 @@ impl DaemonState {
 
         Ok(serde_json::json!({
             "dispatched_session_ids": dispatched_ids,
+            "blocked_session_ids": blocked_ids,
             "count": dispatched_ids.len(),
         }))
     }
@@ -4967,6 +5352,38 @@ fn apply_party_mode(party_mode: bool, prompt: String) -> String {
         return prompt;
     }
     format!("{}\n\n{prompt}", party_mode_directive())
+}
+
+/// Rewrites legacy Muse/Towa assistant welcome messages in-place to Shepherd.
+fn migrate_legacy_assistant_intro(ledger: &Ledger, session_id: SessionId) {
+    let Ok(messages) = ledger.list_messages(session_id) else {
+        return;
+    };
+    for mut msg in messages {
+        if msg.role != ChatRole::Assistant {
+            continue;
+        }
+        let updated = if let Some(rest) = msg.content.strip_prefix("Hi, I'm **Muse**") {
+            Some(format!(
+                "Hi, I'm **Shepherd**{}",
+                rest.replace("Muse", "Shepherd")
+            ))
+        } else {
+            msg.content
+                .strip_prefix("Hi, I'm **Towa**")
+                .map(|rest| format!("Hi, I'm **Shepherd**{}", rest.replace("Towa", "Shepherd")))
+        };
+        if let Some(updated_content) = updated {
+            msg.content = updated_content;
+            if let Err(err) = ledger.append_message(&msg) {
+                tracing::warn!(
+                    session_id = %session_id,
+                    message_id = %msg.id,
+                    "failed migrating legacy assistant intro message: {err}"
+                );
+            }
+        }
+    }
 }
 
 impl From<xqcode_core::CoreError> for RpcError {
@@ -6635,16 +7052,49 @@ mod tests {
             updated_at: now,
         };
         ledger.upsert_session(&legacy_session).unwrap();
+        let intro_msg_id = new_id();
+        ledger
+            .append_message(&ChatMessage {
+                id: intro_msg_id,
+                session_id: sid,
+                role: ChatRole::Assistant,
+                content: "Hi, I'm **Muse** — your app-wide xQcode assistant. Ask Muse anything."
+                    .to_string(),
+                tool_name: None,
+                metadata: Some(serde_json::json!({ "assistant_intro": true })),
+                created_at: now,
+            })
+            .unwrap();
         drop(ledger);
 
-        // 1) DaemonState::start automatically migrates any legacy assistant label to Shepherd.
+        // 1) DaemonState::start automatically migrates any legacy assistant label & intro to Shepherd.
         let state = test_state(tmp.path(), db_path.clone()).await;
         let migrated = state.ledger().get_session(sid).unwrap().unwrap();
         assert_eq!(migrated.label, SHEPHERD_ASSISTANT_LABEL);
+        let msgs_after_start = state.ledger().list_messages(sid).unwrap();
+        assert_eq!(msgs_after_start.len(), 1);
+        assert_eq!(
+            msgs_after_start[0].content,
+            "Hi, I'm **Shepherd** — your app-wide xQcode assistant. Ask Shepherd anything."
+        );
 
-        // 2) If a stale non-Shepherd label is present at runtime, GetOrCreateAssistant also migrates and persists it.
+        // 2) If a stale non-Shepherd label or legacy Towa intro is present at runtime,
+        //    GetOrCreateAssistant also migrates and persists both.
         legacy_session.label = "Legacy · App Assistant".to_string();
         state.ledger().upsert_session(&legacy_session).unwrap();
+        state
+            .ledger()
+            .append_message(&ChatMessage {
+                id: intro_msg_id,
+                session_id: sid,
+                role: ChatRole::Assistant,
+                content: "Hi, I'm **Towa** — your app-wide xQcode assistant. Ask Towa anything."
+                    .to_string(),
+                tool_name: None,
+                metadata: Some(serde_json::json!({ "assistant_intro": true })),
+                created_at: now,
+            })
+            .unwrap();
         let resp = state
             .handle_request(DaemonRequest::GetOrCreateAssistant {
                 workspace_path: None,
@@ -6661,6 +7111,11 @@ mod tests {
         assert_eq!(
             state.ledger().get_session(sid).unwrap().unwrap().label,
             SHEPHERD_ASSISTANT_LABEL
+        );
+        let msgs_after_rpc = state.ledger().list_messages(sid).unwrap();
+        assert_eq!(
+            msgs_after_rpc[0].content,
+            "Hi, I'm **Shepherd** — your app-wide xQcode assistant. Ask Shepherd anything."
         );
 
         state.shutdown();
@@ -7807,6 +8262,453 @@ mod phase3_tests {
             .await,
             503
         );
+
+        state.shutdown();
+    }
+
+    // --- SetSessionModel & RenameSession ---
+
+    #[tokio::test]
+    async fn set_session_model_updates_agent_model_clears_resume_token_persists_and_emits() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        let sess = create_mock_session(&state, tmp.path(), "model-switch").await;
+        assert_eq!(sess.agent, AgentKind::Mock);
+        assert_eq!(sess.model, None);
+
+        // Seed a stale resume token before switching agent + model.
+        state
+            .resume_tokens
+            .lock()
+            .insert(sess.id, "stale-mock-token".into());
+
+        let mut rx = state.subscribe();
+        let data = ok(
+            &state,
+            DaemonRequest::SetSessionModel {
+                session_id: sess.id,
+                agent: Some(AgentKind::Claude),
+                model: Some("  claude-sonnet-4-5  ".into()),
+            },
+        )
+        .await;
+        let updated: SessionInfo = serde_json::from_value(data["session"].clone()).unwrap();
+        assert_eq!(updated.agent, AgentKind::Claude);
+        assert_eq!(updated.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(!state.resume_tokens.lock().contains_key(&sess.id));
+
+        let persisted = state.ledger().get_session(sess.id).unwrap().unwrap();
+        assert_eq!(persisted.agent, AgentKind::Claude);
+        assert_eq!(persisted.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(drain(&mut rx).iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::SessionUpdated { session }
+                if session.id == sess.id
+                    && session.agent == AgentKind::Claude
+                    && session.model.as_deref() == Some("claude-sonnet-4-5")
+        )));
+
+        // Re-selecting the same agent + model preserves an active resume token.
+        state
+            .resume_tokens
+            .lock()
+            .insert(sess.id, "claude-token-1".into());
+        ok(
+            &state,
+            DaemonRequest::SetSessionModel {
+                session_id: sess.id,
+                agent: Some(AgentKind::Claude),
+                model: Some("claude-sonnet-4-5".into()),
+            },
+        )
+        .await;
+        assert_eq!(
+            state.resume_tokens.lock().get(&sess.id).map(String::as_str),
+            Some("claude-token-1")
+        );
+
+        // Changing only the model clears the resume token and keeps the current agent.
+        let data = ok(
+            &state,
+            DaemonRequest::SetSessionModel {
+                session_id: sess.id,
+                agent: None,
+                model: Some("claude-opus-4-6".into()),
+            },
+        )
+        .await;
+        let updated: SessionInfo = serde_json::from_value(data["session"].clone()).unwrap();
+        assert_eq!(updated.agent, AgentKind::Claude);
+        assert_eq!(updated.model.as_deref(), Some("claude-opus-4-6"));
+        assert!(!state.resume_tokens.lock().contains_key(&sess.id));
+
+        // Whitespace-only model resets model to None and clears the resume token.
+        state
+            .resume_tokens
+            .lock()
+            .insert(sess.id, "claude-token-2".into());
+        let data = ok(
+            &state,
+            DaemonRequest::SetSessionModel {
+                session_id: sess.id,
+                agent: None,
+                model: Some("   ".into()),
+            },
+        )
+        .await;
+        let updated: SessionInfo = serde_json::from_value(data["session"].clone()).unwrap();
+        assert_eq!(updated.model, None);
+        assert!(!state.resume_tokens.lock().contains_key(&sess.id));
+
+        // Unknown session returns 404.
+        assert_eq!(
+            err_code(
+                &state,
+                DaemonRequest::SetSessionModel {
+                    session_id: new_id(),
+                    agent: Some(AgentKind::Codex),
+                    model: None,
+                },
+            )
+            .await,
+            404
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rename_session_persists_emits_caps_and_rejects_invalid_labels() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        let sess = create_mock_session(&state, tmp.path(), "original").await;
+
+        let mut rx = state.subscribe();
+        let data = ok(
+            &state,
+            DaemonRequest::RenameSession {
+                session_id: sess.id,
+                label: "  Fix Auth Flow  ".into(),
+            },
+        )
+        .await;
+        let renamed: SessionInfo = serde_json::from_value(data["session"].clone()).unwrap();
+        assert_eq!(renamed.label, "Fix Auth Flow");
+        assert_eq!(
+            state.ledger().get_session(sess.id).unwrap().unwrap().label,
+            "Fix Auth Flow"
+        );
+        assert!(drain(&mut rx).iter().any(|ev| matches!(
+            ev,
+            DaemonEvent::SessionUpdated { session }
+                if session.id == sess.id && session.label == "Fix Auth Flow"
+        )));
+
+        // Labels over 120 chars are capped at 120 chars.
+        let long_label = "x".repeat(150);
+        let data = ok(
+            &state,
+            DaemonRequest::RenameSession {
+                session_id: sess.id,
+                label: long_label,
+            },
+        )
+        .await;
+        let capped: SessionInfo = serde_json::from_value(data["session"].clone()).unwrap();
+        assert_eq!(capped.label.chars().count(), 120);
+
+        // Empty / whitespace-only labels are rejected with 400.
+        for empty in ["", "   \t\n  "] {
+            match state
+                .handle_request(DaemonRequest::RenameSession {
+                    session_id: sess.id,
+                    label: empty.into(),
+                })
+                .await
+            {
+                DaemonResponse::Error { code, message } => {
+                    assert_eq!(code, 400);
+                    assert_eq!(message, "session label cannot be empty");
+                }
+                other => panic!("expected 400 error for empty label, got {other:?}"),
+            }
+        }
+
+        // Labels containing control characters are rejected with 400.
+        for bad in ["line1\nline2", "null\0byte", "ansi\x1b[31mred", "tab\there"] {
+            assert_eq!(
+                err_code(
+                    &state,
+                    DaemonRequest::RenameSession {
+                        session_id: sess.id,
+                        label: bad.into(),
+                    },
+                )
+                .await,
+                400,
+                "control-char label `{bad:?}` should be rejected"
+            );
+        }
+
+        // Unknown session returns 404.
+        assert_eq!(
+            err_code(
+                &state,
+                DaemonRequest::RenameSession {
+                    session_id: new_id(),
+                    label: "Valid Label".into(),
+                },
+            )
+            .await,
+            404
+        );
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mid_turn_user_mutations_survive_gui_turn_completion() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(tmp.path()).await;
+        let stale_snapshot = create_mock_session(&state, tmp.path(), "before-turn").await;
+        let sid = stale_snapshot.id;
+
+        // Simulate user toggling Party Mode, Knowledge Mode, renaming, and switching agent/model
+        // after the turn was dispatched with `stale_snapshot`.
+        ok(
+            &state,
+            DaemonRequest::RenameSession {
+                session_id: sid,
+                label: "Renamed Mid-Turn".into(),
+            },
+        )
+        .await;
+        ok(
+            &state,
+            DaemonRequest::SetSessionPartyMode {
+                session_id: sid,
+                enabled: true,
+            },
+        )
+        .await;
+        ok(
+            &state,
+            DaemonRequest::SetSessionKnowledgeMode {
+                session_id: sid,
+                mode: KnowledgeMode::Own,
+            },
+        )
+        .await;
+        ok(
+            &state,
+            DaemonRequest::SetSessionModel {
+                session_id: sid,
+                agent: Some(AgentKind::Claude),
+                model: Some("claude-sonnet-4-5".into()),
+            },
+        )
+        .await;
+
+        // Complete a Mock turn starting from the pre-mutation snapshot.
+        state
+            .run_gui_turn(stale_snapshot, "finish up".into(), 0, 0)
+            .await;
+
+        let after = state.ledger().get_session(sid).unwrap().unwrap();
+        assert!(matches!(after.state, AgentState::Done { .. }));
+        assert_eq!(after.label, "Renamed Mid-Turn");
+        assert!(after.party_mode);
+        assert_eq!(after.knowledge_mode, KnowledgeMode::Own);
+        assert_eq!(after.agent, AgentKind::Claude);
+        assert_eq!(after.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(!state.resume_tokens.lock().contains_key(&sid));
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn startup_migrates_legacy_muse_and_towa_assistant_intro_messages() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy-assistant.db");
+        let now = Utc::now();
+
+        let muse_id = new_id();
+        let towa_id = new_id();
+        {
+            let ledger = Ledger::open(&db_path).unwrap();
+            for (id, label, intro) in [
+                (
+                    muse_id,
+                    "Muse · App Assistant",
+                    "Hi, I'm **Muse** — your app-wide xQcode assistant.",
+                ),
+                (
+                    towa_id,
+                    SHEPHERD_ASSISTANT_LABEL,
+                    "Hi, I'm **Towa** — your app-wide xQcode assistant.",
+                ),
+            ] {
+                let session = SessionInfo {
+                    id,
+                    label: label.to_string(),
+                    workspace_path: tmp.path().display().to_string(),
+                    host: "local".into(),
+                    mode: SessionMode::Gui,
+                    agent: AgentKind::Mock,
+                    model: None,
+                    state: AgentState::Idle,
+                    role: SessionRole::Assistant,
+                    knowledge_mode: KnowledgeMode::OneForAll,
+                    party_mode: false,
+                    task_summary: None,
+                    meeting_orchestrator_id: None,
+                    parent_id: None,
+                    children: Vec::new(),
+                    die_with_parent: false,
+                    worktree_branch: None,
+                    quota_policy: QuotaPolicy::WaitAndRetry,
+                    telemetry: UsageTelemetry::default(),
+                    cwd: Some(tmp.path().display().to_string()),
+                    resume_command: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                ledger.upsert_session(&session).unwrap();
+                ledger
+                    .append_message(&ChatMessage {
+                        id: new_id(),
+                        session_id: id,
+                        role: ChatRole::Assistant,
+                        content: intro.to_string(),
+                        tool_name: None,
+                        metadata: Some(serde_json::json!({ "assistant_intro": true })),
+                        created_at: now,
+                    })
+                    .unwrap();
+            }
+        }
+
+        let config = DaemonConfig {
+            socket_path: tmp.path().join("xqcd.sock"),
+            db_path: db_path.clone(),
+            workspace_path: tmp.path().to_path_buf(),
+            ..DaemonConfig::default()
+        };
+        let state = DaemonState::start(config).await.unwrap();
+
+        for id in [muse_id, towa_id] {
+            let sess = state.ledger().get_session(id).unwrap().unwrap();
+            assert_eq!(sess.label, SHEPHERD_ASSISTANT_LABEL);
+            let msgs = state.ledger().list_messages(id).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(
+                msgs[0].content,
+                "Hi, I'm **Shepherd** — your app-wide xQcode assistant."
+            );
+        }
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn provider_usage_limit_guard_blocks_turns_below_floor_and_allows_above_or_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = DaemonConfig {
+            socket_path: tmp.path().join("xqcd.sock"),
+            db_path: tmp.path().join("ledger.db"),
+            workspace_path: tmp.path().to_path_buf(),
+            ..DaemonConfig::default()
+        };
+        let state = DaemonState::start(config).await.unwrap();
+
+        // Inject observed 5h remaining = 45.0% for Mock agent.
+        state.observed_provider_usage.lock().insert(
+            AgentKind::Mock,
+            vec![ProviderUsageWindow {
+                id: "mock-5h".to_string(),
+                group: "Mock".to_string(),
+                window: "5h".to_string(),
+                remaining_pct: 45.0,
+                reset_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            }],
+        );
+
+        // Configure 50% 5h floor for Mock.
+        let mut limits = ProviderUsageLimitsConfig::default();
+        limits.providers.insert(
+            AgentKind::Mock,
+            xqcode_proto::ProviderUsageLimit {
+                enabled: true,
+                min_remaining_5h_pct: Some(50),
+                min_remaining_weekly_pct: None,
+            },
+        );
+        let set_resp = state
+            .handle_request(DaemonRequest::SetUsageLimits {
+                config: limits.clone(),
+            })
+            .await;
+        assert!(matches!(set_resp, DaemonResponse::Ok { .. }));
+
+        // Create Mock session and attempt SendPrompt -> MUST stop cleanly in Blocked(Quota).
+        let create_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("Usage Guard Test".to_string()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: created } = create_resp else {
+            panic!("CreateSession failed: {create_resp:?}");
+        };
+        let sid: SessionId = serde_json::from_value(created["id"].clone()).unwrap();
+
+        let send_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: sid,
+                prompt: "Should be stopped by usage guard".to_string(),
+            })
+            .await;
+        let DaemonResponse::Ok { data: blocked_data } = send_resp else {
+            panic!("SendPrompt failed unexpectedly: {send_resp:?}");
+        };
+        assert_eq!(blocked_data["blocked"].as_bool(), Some(true));
+        let sess = state.ledger().get_session(sid).unwrap().unwrap();
+        assert!(matches!(
+            sess.state,
+            AgentState::Blocked {
+                kind: BlockedKind::QuotaLimit,
+                ..
+            }
+        ));
+
+        // Lower floor to 40% (45% >= 40%) -> turn now runs normally!
+        limits
+            .providers
+            .get_mut(&AgentKind::Mock)
+            .unwrap()
+            .min_remaining_5h_pct = Some(40);
+        let _ = state
+            .handle_request(DaemonRequest::SetUsageLimits { config: limits })
+            .await;
+        let allow_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: sid,
+                prompt: "Allowed above floor".to_string(),
+            })
+            .await;
+        let DaemonResponse::Ok { data: allow_data } = allow_resp else {
+            panic!("SendPrompt above floor failed: {allow_resp:?}");
+        };
+        assert!(allow_data.get("blocked").is_none());
 
         state.shutdown();
     }

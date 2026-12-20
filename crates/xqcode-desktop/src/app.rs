@@ -40,6 +40,10 @@ pub struct XqcodeApp {
     pub pane_terminal_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
     pub pane_split_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
     pub resizing_split: Option<SplitResizeDrag>,
+    pub dragging_sidebar_session: Option<SessionId>,
+    pub drag_over_sidebar_session: Option<SessionId>,
+    pub dragging_pane_id: Option<PaneId>,
+    pub drag_over_pane_id: Option<PaneId>,
     pub anim_frame: u64,
     pending_initial_prompt: Option<String>,
     poll_task: Option<Task<()>>,
@@ -95,6 +99,7 @@ impl XqcodeApp {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        theme::register_bundled_fonts(cx);
         let installed_fonts = cx.text_system().all_font_names();
         let installed_terminal_fonts = theme::discover_terminal_fonts(&installed_fonts);
         state.terminal_prefs.font_family = theme::resolve_installed_font(
@@ -182,6 +187,10 @@ impl XqcodeApp {
             pane_terminal_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_split_bounds: Rc::new(RefCell::new(HashMap::new())),
             resizing_split: None,
+            dragging_sidebar_session: None,
+            drag_over_sidebar_session: None,
+            dragging_pane_id: None,
+            drag_over_pane_id: None,
             anim_frame: 0,
             pending_initial_prompt: None,
             poll_task,
@@ -250,6 +259,17 @@ impl XqcodeApp {
             && !split_ids.contains(&drag.split_id)
         {
             self.resizing_split = None;
+        }
+        if let Some(pid) = self.dragging_pane_id
+            && !leaves.contains(&pid)
+        {
+            self.dragging_pane_id = None;
+            self.drag_over_pane_id = None;
+        }
+        if let Some(pid) = self.drag_over_pane_id
+            && !leaves.contains(&pid)
+        {
+            self.drag_over_pane_id = None;
         }
     }
 
@@ -566,6 +586,157 @@ impl XqcodeApp {
         cx.notify();
     }
 
+    pub fn swap_panes(&mut self, a: PaneId, b: PaneId, cx: &mut Context<Self>) -> bool {
+        if self.state.swap_panes(a, b) {
+            self.last_pane_terminal_sizes.clear();
+            self.resize_visible_terminals();
+            self.sync_focused_session_with_daemon();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_focused_pane(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        if self.state.move_focused_pane(forward) {
+            self.last_pane_terminal_sizes.clear();
+            self.resize_visible_terminals();
+            self.sync_focused_session_with_daemon();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn nudge_focused_split_ratio(
+        &mut self,
+        axis: SplitAxis,
+        delta: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.nudge_focused_split_ratio(axis, delta) {
+            self.last_pane_terminal_sizes.clear();
+            self.resize_visible_terminals();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn start_rename_session(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        if self.state.start_rename_session(sid) {
+            cx.notify();
+        }
+    }
+
+    pub fn commit_rename_session(&mut self, cx: &mut Context<Self>) {
+        if let Some((sid, label)) = self.state.commit_rename_session() {
+            self.bridge.rename_session(sid, label);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_rename_session(&mut self, cx: &mut Context<Self>) {
+        self.state.cancel_rename_session();
+        cx.notify();
+    }
+
+    pub fn move_session_order(&mut self, sid: SessionId, delta: isize, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if self.state.move_session_order(sid, delta) {
+            self.persist_terminal_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn reorder_session_before(
+        &mut self,
+        dragged: SessionId,
+        target: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.reorder_session_before(dragged, target) {
+            self.persist_terminal_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn on_sidebar_thread_mouse_down(
+        &mut self,
+        sid: SessionId,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if event.click_count >= 2 {
+            self.dragging_sidebar_session = None;
+            self.drag_over_sidebar_session = None;
+            self.start_rename_session(sid, cx);
+            return;
+        }
+        if self.state.renaming_session_id == Some(sid) {
+            return;
+        }
+        self.dragging_sidebar_session = Some(sid);
+        self.drag_over_sidebar_session = None;
+    }
+
+    pub fn on_sidebar_thread_mouse_move(
+        &mut self,
+        target_sid: SessionId,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dragged) = self.dragging_sidebar_session else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if dragged != target_sid && self.drag_over_sidebar_session != Some(target_sid) {
+            self.drag_over_sidebar_session = Some(target_sid);
+            cx.notify();
+        }
+    }
+
+    pub fn on_pane_header_mouse_down(
+        &mut self,
+        pane_id: PaneId,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.focus_pane(pane_id, cx);
+        if self.state.pane_count() > 1 {
+            self.dragging_pane_id = Some(pane_id);
+            self.drag_over_pane_id = None;
+        }
+    }
+
+    pub fn on_pane_leaf_mouse_move(
+        &mut self,
+        pane_id: PaneId,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dragged) = self.dragging_pane_id else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let next_over = (dragged != pane_id).then_some(pane_id);
+        if self.drag_over_pane_id != next_over {
+            self.drag_over_pane_id = next_over;
+            cx.notify();
+        }
+    }
+
     pub fn on_split_divider_mouse_down(
         &mut self,
         split_id: PaneId,
@@ -597,13 +768,27 @@ impl XqcodeApp {
     }
 
     pub fn on_workspace_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            let mut changed = false;
+            if self.resizing_split.is_some() {
+                self.finish_split_resize(cx);
+            }
+            if self.dragging_sidebar_session.take().is_some()
+                || self.drag_over_sidebar_session.take().is_some()
+            {
+                changed = true;
+            }
+            if self.dragging_pane_id.take().is_some() || self.drag_over_pane_id.take().is_some() {
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
         let Some(drag) = self.resizing_split else {
             return;
         };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.finish_split_resize(cx);
-            return;
-        }
         if drag.container_extent <= 1.0 {
             return;
         }
@@ -628,6 +813,29 @@ impl XqcodeApp {
 
     pub fn on_workspace_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
         self.finish_split_resize(cx);
+        let dragged_sid = self.dragging_sidebar_session.take();
+        let over_sid = self.drag_over_sidebar_session.take();
+        if let (Some(src), Some(dst)) = (dragged_sid, over_sid) {
+            if src != dst {
+                self.reorder_session_before(src, dst, cx);
+            } else {
+                cx.notify();
+            }
+        } else if over_sid.is_some() {
+            cx.notify();
+        }
+
+        let dragged_pane = self.dragging_pane_id.take();
+        let over_pane = self.drag_over_pane_id.take();
+        if let (Some(src), Some(dst)) = (dragged_pane, over_pane) {
+            if src != dst {
+                self.swap_panes(src, dst, cx);
+            } else {
+                cx.notify();
+            }
+        } else if over_pane.is_some() {
+            cx.notify();
+        }
     }
 
     pub fn start_new_thread_view(&mut self, cx: &mut Context<Self>) {
@@ -717,8 +925,28 @@ impl XqcodeApp {
         cx.notify();
     }
 
+    fn sync_active_gui_session_model(&mut self) {
+        let Some(sid) = self
+            .state
+            .focused_session()
+            .filter(|s| s.mode == SessionMode::Gui)
+            .map(|s| s.id)
+        else {
+            return;
+        };
+        let provider = self.state.selected_provider;
+        let effective_model = self.state.resolve_model_arg();
+        if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
+            sess.agent = provider;
+            sess.model = effective_model.clone();
+        }
+        self.bridge
+            .set_session_model(sid, Some(provider), effective_model);
+    }
+
     pub fn select_model(&mut self, provider: AgentKind, model_id: String, cx: &mut Context<Self>) {
         self.state.select_model(provider, model_id);
+        self.sync_active_gui_session_model();
         self.persist_terminal_prefs();
         cx.notify();
     }
@@ -748,6 +976,7 @@ impl XqcodeApp {
 
     pub fn set_effort(&mut self, effort: EffortLevel, cx: &mut Context<Self>) {
         self.state.set_effort(effort);
+        self.sync_active_gui_session_model();
         cx.notify();
     }
 
@@ -755,11 +984,18 @@ impl XqcodeApp {
         let entering_remote = tab == SettingsTab::Remote
             && !(self.state.center_view == CenterView::Settings
                 && self.state.settings_tab == SettingsTab::Remote);
+        let entering_usage = tab == SettingsTab::Usage
+            && !(self.state.center_view == CenterView::Settings
+                && self.state.settings_tab == SettingsTab::Usage);
         self.state.open_settings(tab);
         if entering_remote {
             // Refresh live fleet remotes + paired companion devices whenever the tab is opened.
             self.bridge.list_remotes();
             self.bridge.list_paired_devices();
+        }
+        if entering_usage {
+            self.state.usage_refreshing = true;
+            self.bridge.check_provider_usage(None, true);
         }
         cx.notify();
     }
@@ -833,6 +1069,60 @@ impl XqcodeApp {
             .insert(agent.as_str().to_string(), mode);
         self.bridge
             .set_one_for_all_config(self.state.one_for_all.clone());
+        cx.notify();
+    }
+
+    pub fn refresh_usage_limits(&mut self, cx: &mut Context<Self>) {
+        self.state.usage_refreshing = true;
+        self.bridge.check_provider_usage(None, true);
+        cx.notify();
+    }
+
+    pub fn toggle_provider_usage_limit(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        let entry = self.state.usage_limits.providers.entry(agent).or_default();
+        entry.enabled = !entry.enabled;
+        if entry.enabled
+            && entry.min_remaining_5h_pct.is_none()
+            && entry.min_remaining_weekly_pct.is_none()
+        {
+            entry.min_remaining_5h_pct = Some(50);
+        }
+        self.bridge
+            .set_usage_limits(self.state.usage_limits.clone());
+        cx.notify();
+    }
+
+    pub fn set_provider_usage_5h_floor(
+        &mut self,
+        agent: AgentKind,
+        pct: Option<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = pct.map(|p| p.min(100));
+        let entry = self.state.usage_limits.providers.entry(agent).or_default();
+        entry.min_remaining_5h_pct = clamped;
+        if clamped.is_some() {
+            entry.enabled = true;
+        }
+        self.bridge
+            .set_usage_limits(self.state.usage_limits.clone());
+        cx.notify();
+    }
+
+    pub fn set_provider_usage_weekly_floor(
+        &mut self,
+        agent: AgentKind,
+        pct: Option<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = pct.map(|p| p.min(100));
+        let entry = self.state.usage_limits.providers.entry(agent).or_default();
+        entry.min_remaining_weekly_pct = clamped;
+        if clamped.is_some() {
+            entry.enabled = true;
+        }
+        self.bridge
+            .set_usage_limits(self.state.usage_limits.clone());
         cx.notify();
     }
 
@@ -1996,6 +2286,12 @@ impl XqcodeApp {
                 self.close_focused_pane(cx);
             }
             "focus_next_pane" => self.cycle_focus_pane(true, cx),
+            "move_pane_forward" => {
+                self.move_focused_pane(true, cx);
+            }
+            "move_pane_backward" => {
+                self.move_focused_pane(false, cx);
+            }
             "equalize_splits" => self.equalize_splits(cx),
             "open_project" => self.open_project_picker(cx),
             "toggle_sidebar" => self.toggle_sidebar(cx),
@@ -2022,6 +2318,52 @@ impl XqcodeApp {
     ) {
         let key_lower = event.keystroke.key.to_ascii_lowercase();
         let mods = event.keystroke.modifiers;
+
+        // Inline thread rename takes strict priority over composer, terminal, and shortcuts.
+        if self.state.renaming_session_id.is_some() {
+            if mods.platform {
+                match key_lower.as_str() {
+                    "v" => {
+                        if let Some(item) = cx.read_from_clipboard()
+                            && let Some(text) = item.text()
+                        {
+                            let single_line = text.replace(['\r', '\n'], " ");
+                            self.state.rename_draft.push_str(&single_line);
+                            cx.notify();
+                        }
+                    }
+                    "backspace" => {
+                        self.state.rename_draft.clear();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match key_lower.as_str() {
+                "escape" | "esc" => {
+                    self.cancel_rename_session(cx);
+                }
+                "enter" | "return" => {
+                    self.commit_rename_session(cx);
+                }
+                "backspace" => {
+                    self.state.rename_draft.pop();
+                    cx.notify();
+                }
+                "space" => {
+                    self.state.rename_draft.push(' ');
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(text) = extract_printable_input(event) {
+                        self.state.rename_draft.push_str(&text);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
 
         // Global platform (Cmd on macOS) shortcuts.
         if mods.platform {
@@ -2054,12 +2396,36 @@ impl XqcodeApp {
                     self.close_focused_pane(cx);
                     return;
                 }
+                "]" if mods.shift => {
+                    self.move_focused_pane(true, cx);
+                    return;
+                }
+                "[" if mods.shift => {
+                    self.move_focused_pane(false, cx);
+                    return;
+                }
                 "]" => {
                     self.cycle_focus_pane(true, cx);
                     return;
                 }
                 "[" => {
                     self.cycle_focus_pane(false, cx);
+                    return;
+                }
+                "left" if mods.alt => {
+                    self.nudge_focused_split_ratio(SplitAxis::Horizontal, -0.05, cx);
+                    return;
+                }
+                "right" if mods.alt => {
+                    self.nudge_focused_split_ratio(SplitAxis::Horizontal, 0.05, cx);
+                    return;
+                }
+                "up" if mods.alt => {
+                    self.nudge_focused_split_ratio(SplitAxis::Vertical, -0.05, cx);
+                    return;
+                }
+                "down" if mods.alt => {
+                    self.nudge_focused_split_ratio(SplitAxis::Vertical, 0.05, cx);
                     return;
                 }
                 "o" => {
@@ -2513,6 +2879,7 @@ impl XqcodeApp {
             "open_settings" => {
                 let tab = match arg.to_ascii_lowercase().as_str() {
                     "models" => SettingsTab::Models,
+                    "usage" | "limits" => SettingsTab::Usage,
                     "terminal" => SettingsTab::Terminal,
                     "remote" | "pairing" => SettingsTab::Remote,
                     _ => SettingsTab::General,
@@ -4311,6 +4678,108 @@ mod tests {
                 "banner: {banner}"
             );
             assert!(banner.contains("sox"));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn settings_usage_tab_renders_and_updates_provider_usage_floors(cx: &mut TestAppContext) {
+        let ws = "/tmp/xqcode-usage-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        app.update(vcx, |app, cx| {
+            app.open_settings(SettingsTab::Usage, cx);
+            assert_eq!(app.state.center_view, CenterView::Settings);
+            assert_eq!(app.state.settings_tab, SettingsTab::Usage);
+            assert!(app.state.usage_refreshing);
+
+            // Simulate live telemetry returning Antigravity 5h at 45.2% with 50% floor breached.
+            let mut cfg = xqcode_proto::ProviderUsageLimitsConfig::default();
+            cfg.providers.insert(
+                AgentKind::Agy,
+                xqcode_proto::ProviderUsageLimit {
+                    enabled: true,
+                    min_remaining_5h_pct: Some(50),
+                    min_remaining_weekly_pct: Some(25),
+                },
+            );
+            let snap = xqcode_proto::ProviderUsageSnapshot {
+                agent: AgentKind::Agy,
+                windows: vec![xqcode_proto::ProviderUsageWindow {
+                    id: "gemini-5h".into(),
+                    group: "Gemini Models".into(),
+                    window: "5h".into(),
+                    remaining_pct: 45.2,
+                    reset_at: Some(Utc::now() + chrono::Duration::hours(2)),
+                }],
+                source: "agy usage --json".into(),
+                checked_at: Utc::now(),
+                blocked_reason: Some(
+                    "Antigravity 5h quota remaining (45.2%) is below configured floor (50%)".into(),
+                ),
+            };
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(
+                    DaemonEvent::UsageLimitsUpdated {
+                        config: cfg,
+                        snapshots: vec![snap],
+                    },
+                ));
+            assert!(app.drain_bridge_notifications());
+            assert!(!app.state.usage_refreshing);
+            assert_eq!(
+                app.state
+                    .usage_limits
+                    .limit_for(AgentKind::Agy)
+                    .min_remaining_5h_pct,
+                Some(50)
+            );
+            assert!(
+                app.state
+                    .usage_snapshot_for(AgentKind::Agy)
+                    .and_then(|s| s.blocked_reason.as_ref())
+                    .is_some()
+            );
+
+            // Lower floor to 25% and toggle Claude guard on -> sends SetUsageLimits RPCs.
+            app.set_provider_usage_5h_floor(AgentKind::Agy, Some(25), cx);
+            app.toggle_provider_usage_limit(AgentKind::Claude, cx);
+            assert_eq!(
+                app.state
+                    .usage_limits
+                    .limit_for(AgentKind::Agy)
+                    .min_remaining_5h_pct,
+                Some(25)
+            );
+            assert!(app.state.usage_limits.limit_for(AgentKind::Claude).enabled);
+            assert_eq!(
+                app.state
+                    .usage_limits
+                    .limit_for(AgentKind::Claude)
+                    .min_remaining_5h_pct,
+                Some(50)
+            );
+            let sent = app.bridge.take_recorded_requests();
+            assert!(sent.iter().any(|r| matches!(
+                r,
+                DaemonRequest::CheckProviderUsage {
+                    agent: None,
+                    refresh: true
+                }
+            )));
+            assert!(
+                sent.iter()
+                    .any(|r| matches!(r, DaemonRequest::SetUsageLimits { .. }))
+            );
             cx.notify();
         });
         vcx.refresh().unwrap();

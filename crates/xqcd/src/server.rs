@@ -367,7 +367,8 @@ fn event_matches_filter(event: &DaemonEvent, filter: Option<SessionId>) -> bool 
         | DaemonEvent::OneForAllUpdated { .. }
         | DaemonEvent::MemoryDeleted { .. }
         | DaemonEvent::PairedDevicesUpdated { .. }
-        | DaemonEvent::VoiceCaptureStateChanged { .. } => false,
+        | DaemonEvent::VoiceCaptureStateChanged { .. }
+        | DaemonEvent::UsageLimitsUpdated { .. } => false,
     }
 }
 

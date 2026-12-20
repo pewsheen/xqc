@@ -16,9 +16,10 @@ use xqcode_cli::mcp::{
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, DaemonRequest,
     DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, QuotaPolicy,
-    RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode, SwarmId, SwarmPattern,
-    SwarmRun, VoiceCaptureStatus,
+    OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus,
+    ProviderUsageLimitsConfig, ProviderUsageSnapshot, QuotaPolicy, RemoteHostConfig,
+    RemoteTransport, SessionId, SessionInfo, SessionMode, SwarmId, SwarmPattern, SwarmRun,
+    VoiceCaptureStatus,
 };
 
 #[derive(Debug, Parser)]
@@ -121,7 +122,7 @@ enum Command {
         #[command(subcommand)]
         action: OneForAllCommand,
     },
-    /// Manage per-session settings (knowledge mode, party mode)
+    /// Manage per-session settings (knowledge mode, party mode, model, rename)
     Session {
         #[command(subcommand)]
         action: SessionCommand,
@@ -133,6 +134,11 @@ enum Command {
     },
     /// Spawn an emergency meeting room attached to an orchestrator thread
     Meeting(MeetingArgs),
+    /// Inspect live provider usage and configure per-provider reserve limit guardrails
+    Usage {
+        #[command(subcommand)]
+        action: UsageCommand,
+    },
     /// Gracefully shut down the xqcd daemon
     Shutdown(ShutdownArgs),
     /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
@@ -604,6 +610,10 @@ enum SessionCommand {
     Knowledge(SessionKnowledgeArgs),
     /// Turn a session's party mode on or off
     Party(SessionPartyArgs),
+    /// Set a session's model identifier (and optionally agent backend)
+    Model(SessionModelArgs),
+    /// Rename a session with a new human-readable label
+    Rename(SessionRenameArgs),
 }
 
 #[derive(Debug, Args)]
@@ -614,6 +624,67 @@ struct SessionPartyArgs {
     /// Party mode state: on or off
     #[arg(action = clap::ArgAction::Set, value_parser = parse_on_off, value_name = "on|off")]
     enabled: bool,
+}
+
+#[derive(Debug, Args)]
+struct SessionModelArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// Model identifier override
+    model: String,
+
+    /// Optional agent backend override (agy, claude, codex, pi, opencode, shell, or mock)
+    #[arg(long, value_parser = parse_agent_kind, value_name = "AGENT")]
+    agent: Option<AgentKind>,
+}
+
+#[derive(Debug, Args)]
+struct SessionRenameArgs {
+    /// Session UUID (or unique prefix)
+    session_id: String,
+
+    /// New human-readable label for the session
+    #[arg(required = true, num_args = 1..)]
+    name: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum UsageCommand {
+    /// Inspect live provider usage windows and active reserve limits
+    Status(UsageStatusArgs),
+    /// Configure a per-provider minimum remaining % floor (stop when remaining drops below floor)
+    Limit(UsageLimitArgs),
+}
+
+#[derive(Debug, Args)]
+struct UsageStatusArgs {
+    /// Optional provider/agent filter (agy/antigravity, claude, codex/openai, pi, opencode)
+    #[arg(long, value_parser = parse_agent_kind, value_name = "AGENT")]
+    agent: Option<AgentKind>,
+
+    /// Force a fresh live provider probe (bypassing the 45s cache)
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(Debug, Args)]
+struct UsageLimitArgs {
+    /// Provider/agent to configure (agy/antigravity, claude, codex/openai, pi, opencode)
+    #[arg(value_parser = parse_agent_kind, value_name = "AGENT")]
+    agent: AgentKind,
+
+    /// Minimum remaining 5-hour quota % (0..100); stop when remaining < PCT
+    #[arg(long = "5h", value_name = "PCT")]
+    five_hour: Option<u8>,
+
+    /// Minimum remaining weekly quota % (0..100); stop when remaining < PCT
+    #[arg(long, value_name = "PCT")]
+    weekly: Option<u8>,
+
+    /// Disable the usage limit guard for this provider
+    #[arg(long)]
+    off: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -791,10 +862,9 @@ fn extract_list<T: DeserializeOwned>(data: &serde_json::Value, key: &str) -> Res
 }
 
 fn extract_object<T: DeserializeOwned>(data: &serde_json::Value, key: &str) -> Option<T> {
-    serde_json::from_value::<T>(data.clone()).ok().or_else(|| {
-        data.get(key)
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-    })
+    data.get(key)
+        .and_then(|v| serde_json::from_value::<T>(v.clone()).ok())
+        .or_else(|| serde_json::from_value::<T>(data.clone()).ok())
 }
 
 async fn resolve_session_id(client: &mut XqClient, raw: &str) -> Result<SessionId> {
@@ -2191,6 +2261,48 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            SessionCommand::Model(args) => {
+                let model = args.model.trim().to_string();
+                if model.is_empty() {
+                    bail!("model must not be empty");
+                }
+                let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+                let data = client
+                    .call(DaemonRequest::SetSessionModel {
+                        session_id,
+                        agent: args.agent,
+                        model: Some(model.clone()),
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else if let Some(agent) = args.agent {
+                    println!(
+                        "Set session {session_id} agent to {} and model to {model}",
+                        agent.as_str()
+                    );
+                } else {
+                    println!("Set session {session_id} model to {model}");
+                }
+            }
+            SessionCommand::Rename(args) => {
+                let label = args.name.join(" ").trim().to_string();
+                if label.is_empty() {
+                    bail!("session name must not be empty");
+                }
+                let session_id = resolve_session_id(&mut client, &args.session_id).await?;
+                let data = client
+                    .call(DaemonRequest::RenameSession {
+                        session_id,
+                        label: label.clone(),
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("Renamed session {session_id} to {label:?}");
+                }
+            }
         },
         Command::Meeting(args) => {
             let orchestrator_id = resolve_session_id(&mut client, &args.orchestrator_id).await?;
@@ -2218,6 +2330,70 @@ async fn main() -> Result<()> {
                 print_json(&data)?;
             }
         }
+        Command::Usage { action } => match action {
+            UsageCommand::Status(args) => {
+                let data = client
+                    .call(DaemonRequest::CheckProviderUsage {
+                        agent: args.agent,
+                        refresh: args.refresh,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let config: ProviderUsageLimitsConfig =
+                        extract_object(&data, "config").unwrap_or_default();
+                    let snapshots: Vec<ProviderUsageSnapshot> = extract_list(&data, "snapshots")?;
+                    print_usage_snapshots(&config, &snapshots);
+                }
+            }
+            UsageCommand::Limit(args) => {
+                if !args.off && args.five_hour.is_none() && args.weekly.is_none() {
+                    bail!("specify at least one of --5h <PCT>, --weekly <PCT>, or --off");
+                }
+                if let Some(p) = args.five_hour
+                    && p > 100
+                {
+                    bail!("--5h must be between 0 and 100 (got {p})");
+                }
+                if let Some(p) = args.weekly
+                    && p > 100
+                {
+                    bail!("--weekly must be between 0 and 100 (got {p})");
+                }
+
+                let current = client.call(DaemonRequest::GetUsageLimits).await?;
+                let mut config: ProviderUsageLimitsConfig =
+                    extract_object(&current, "config").unwrap_or_default();
+                let entry = config.providers.entry(args.agent).or_default();
+                if args.off {
+                    entry.enabled = false;
+                } else {
+                    entry.enabled = true;
+                    if let Some(p) = args.five_hour {
+                        entry.min_remaining_5h_pct = Some(p);
+                    }
+                    if let Some(p) = args.weekly {
+                        entry.min_remaining_weekly_pct = Some(p);
+                    }
+                }
+                let data = client
+                    .call(DaemonRequest::SetUsageLimits { config })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let updated_cfg: ProviderUsageLimitsConfig =
+                        extract_object(&data, "config").unwrap_or_default();
+                    let snapshots: Vec<ProviderUsageSnapshot> = extract_list(&data, "snapshots")?;
+                    let filtered: Vec<ProviderUsageSnapshot> = snapshots
+                        .into_iter()
+                        .filter(|s| s.agent == args.agent)
+                        .collect();
+                    print_usage_snapshots(&updated_cfg, &filtered);
+                }
+            }
+        },
         Command::Shutdown(args) => {
             let data = client
                 .call(DaemonRequest::Shutdown {
@@ -2466,6 +2642,50 @@ fn print_paired_devices(devices: &[PairedDevice]) {
         &["ID", "DEVICE", "PLATFORM", "STATUS", "PAIRED", "LAST SEEN"],
         &paired_device_rows(devices),
     );
+}
+
+fn print_usage_snapshots(config: &ProviderUsageLimitsConfig, snapshots: &[ProviderUsageSnapshot]) {
+    if snapshots.is_empty() {
+        println!("No provider usage snapshots available.");
+        return;
+    }
+    let rows: Vec<Vec<String>> = snapshots
+        .iter()
+        .map(|s| {
+            let limit = config.limit_for(s.agent);
+            let guard = if limit.enabled {
+                let f5 = limit
+                    .min_remaining_5h_pct
+                    .map(|p| format!("5h>={p}%"))
+                    .unwrap_or_else(|| "5h:off".to_string());
+                let fw = limit
+                    .min_remaining_weekly_pct
+                    .map(|p| format!("wk>={p}%"))
+                    .unwrap_or_else(|| "wk:off".to_string());
+                format!("ON ({f5}, {fw})")
+            } else {
+                "OFF".to_string()
+            };
+            let windows = if s.windows.is_empty() {
+                s.source.clone()
+            } else {
+                s.windows
+                    .iter()
+                    .map(|w| format!("{} {}: {:.1}%", w.group, w.window, w.remaining_pct))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            let status = if let Some(ref reason) = s.blocked_reason {
+                format!("STOPPED: {reason}")
+            } else if s.windows.is_empty() {
+                "no live telemetry".to_string()
+            } else {
+                "OK".to_string()
+            };
+            vec![s.agent.display_name().to_string(), guard, windows, status]
+        })
+        .collect();
+    print_table(&["PROVIDER", "GUARD", "REMAINING QUOTA", "STATUS"], &rows);
 }
 
 fn print_voice_status(status: &VoiceCaptureStatus) {
@@ -3374,6 +3594,78 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_session_model_and_rename() {
+        let id = Uuid::now_v7().to_string();
+
+        let cli = Cli::try_parse_from(["xqc", "session", "model", &id, "claude-opus-4"]).unwrap();
+        assert!(!cli.json);
+        match cli.command {
+            Command::Session {
+                action: SessionCommand::Model(args),
+            } => {
+                assert_eq!(args.session_id, id);
+                assert_eq!(args.model, "claude-opus-4");
+                assert_eq!(args.agent, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc", "session", "model", &id, "o3", "--agent", "codex", "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Session {
+                action: SessionCommand::Model(args),
+            } => {
+                assert_eq!(args.session_id, id);
+                assert_eq!(args.model, "o3");
+                assert_eq!(args.agent, Some(AgentKind::Codex));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Reject missing model or invalid agent
+        assert!(Cli::try_parse_from(["xqc", "session", "model", &id]).is_err());
+        assert!(
+            Cli::try_parse_from(["xqc", "session", "model", &id, "o3", "--agent", "bogus"])
+                .is_err()
+        );
+
+        let cli =
+            Cli::try_parse_from(["xqc", "session", "rename", &id, "Fix", "auth", "bug"]).unwrap();
+        assert!(!cli.json);
+        match cli.command {
+            Command::Session {
+                action: SessionCommand::Rename(args),
+            } => {
+                assert_eq!(args.session_id, id);
+                assert_eq!(args.name, vec!["Fix", "auth", "bug"]);
+                assert_eq!(args.name.join(" "), "Fix auth bug");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "session", "rename", &id, "Release Prep", "--json"])
+            .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Command::Session {
+                action: SessionCommand::Rename(args),
+            } => {
+                assert_eq!(args.session_id, id);
+                assert_eq!(args.name, vec!["Release Prep"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Reject missing name
+        assert!(Cli::try_parse_from(["xqc", "session", "rename", &id]).is_err());
+        assert!(Cli::try_parse_from(["xqc", "session", "rename"]).is_err());
+    }
+
+    #[test]
     fn cli_parses_remote_pair_devices_and_revoke() {
         let cli = Cli::try_parse_from(["xqc", "remote", "pair"]).unwrap();
         match cli.command {
@@ -3588,5 +3880,72 @@ mod tests {
         let s = extract_object::<VoiceCaptureStatus>(&status, "status").unwrap();
         assert_eq!(s.backend, "sox/rec");
         assert!(s.stt_available);
+    }
+
+    #[test]
+    fn cli_parses_usage_status_and_limit_commands() {
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "usage",
+            "status",
+            "--agent",
+            "antigravity",
+            "--refresh",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Usage {
+                action: UsageCommand::Status(args),
+            } => {
+                assert_eq!(args.agent, Some(AgentKind::Agy));
+                assert!(args.refresh);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "xqc", "usage", "limit", "openai", "--5h", "50", "--weekly", "25",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Usage {
+                action: UsageCommand::Limit(args),
+            } => {
+                assert_eq!(args.agent, AgentKind::Codex);
+                assert_eq!(args.five_hour, Some(50));
+                assert_eq!(args.weekly, Some(25));
+                assert!(!args.off);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["xqc", "usage", "limit", "claude", "--off"]).unwrap();
+        match cli.command {
+            Command::Usage {
+                action: UsageCommand::Limit(args),
+            } => {
+                assert_eq!(args.agent, AgentKind::Claude);
+                assert!(args.off);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Regression test: extract_object must prefer nested `"config"` key over
+        // deserializing an outer wrapper into a `#[serde(default)]` struct.
+        let wrapped = serde_json::json!({
+            "config": {
+                "providers": {
+                    "agy": {
+                        "enabled": true,
+                        "min_remaining_5h_pct": 50
+                    }
+                }
+            },
+            "snapshots": []
+        });
+        let extracted: ProviderUsageLimitsConfig = extract_object(&wrapped, "config").unwrap();
+        let agy = extracted.limit_for(AgentKind::Agy);
+        assert!(agy.enabled);
+        assert_eq!(agy.min_remaining_5h_pct, Some(50));
     }
 }

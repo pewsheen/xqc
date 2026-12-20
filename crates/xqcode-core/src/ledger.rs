@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use xqcode_proto::{
     ArtifactRef, ChatMessage, MemoryEntry, OneForAllConfig, PairedDevice, ProjectRecord,
-    RemoteHostConfig, ReplaySeed, SessionId, SessionInfo, SwarmId, SwarmRun,
+    ProviderUsageLimitsConfig, RemoteHostConfig, ReplaySeed, SessionId, SessionInfo, SwarmId,
+    SwarmRun,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -749,6 +750,39 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn get_usage_limits_config(&self) -> CoreResult<ProviderUsageLimitsConfig> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'usage_limits_config'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str::<ProviderUsageLimitsConfig>(&json)
+                .map(|cfg| cfg.sanitized())
+                .unwrap_or_default()),
+            None => Ok(ProviderUsageLimitsConfig::default()),
+        }
+    }
+
+    pub fn set_usage_limits_config(&self, config: &ProviderUsageLimitsConfig) -> CoreResult<()> {
+        let sanitized = config.sanitized();
+        let value_json = serde_json::to_string(&sanitized)?;
+        let updated_at = fmt_ts(Utc::now());
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at)
+             VALUES ('usage_limits_config', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at",
+            params![value_json, updated_at],
+        )?;
+        Ok(())
+    }
+
     // --- Paired Devices ---
 
     pub fn upsert_paired_device(&self, device: &PairedDevice, token_hash: &str) -> CoreResult<()> {
@@ -1186,5 +1220,46 @@ mod tests {
         let listed_after = ledger.list_paired_devices().unwrap();
         assert_eq!(listed_after.len(), 1);
         assert!(listed_after[0].revoked);
+    }
+
+    #[test]
+    fn usage_limits_config_roundtrips_and_clamps_via_ledger() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        assert!(
+            ledger
+                .get_usage_limits_config()
+                .unwrap()
+                .providers
+                .is_empty()
+        );
+
+        let mut cfg = xqcode_proto::ProviderUsageLimitsConfig::default();
+        cfg.providers.insert(
+            AgentKind::Agy,
+            xqcode_proto::ProviderUsageLimit {
+                enabled: true,
+                min_remaining_5h_pct: Some(50),
+                min_remaining_weekly_pct: Some(25),
+            },
+        );
+        cfg.providers.insert(
+            AgentKind::Claude,
+            xqcode_proto::ProviderUsageLimit {
+                enabled: true,
+                min_remaining_5h_pct: Some(150),
+                min_remaining_weekly_pct: None,
+            },
+        );
+        ledger.set_usage_limits_config(&cfg).unwrap();
+
+        let loaded = ledger.get_usage_limits_config().unwrap();
+        let agy = loaded.providers.get(&AgentKind::Agy).unwrap();
+        assert!(agy.enabled);
+        assert_eq!(agy.min_remaining_5h_pct, Some(50));
+        assert_eq!(agy.min_remaining_weekly_pct, Some(25));
+
+        let claude = loaded.providers.get(&AgentKind::Claude).unwrap();
+        assert_eq!(claude.min_remaining_5h_pct, Some(100));
+        assert_eq!(claude.min_remaining_weekly_pct, None);
     }
 }

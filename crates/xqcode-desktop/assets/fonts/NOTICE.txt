@@ -1,0 +1,3 @@
+Bundled Terminal Nerd Font: MesloLGS NF (Regular, Bold, Italic, Bold Italic)
+Upstream: Meslo LG (Apache License 2.0) patched with Nerd Fonts (MIT License) for Powerlevel10k / terminal glyphs.
+Registered at runtime via GPUI TextSystem::add_fonts so xQcode renders Nerd Font icons out of the box with zero manual font installation.

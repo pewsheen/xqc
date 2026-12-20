@@ -13,7 +13,7 @@ use tokio::io::{
 use uuid::Uuid;
 use xqcode_proto::{
     AgentKind, AgentState, ChatMessage, ChatRole, DaemonRequest, KnowledgeMode, OneForAllConfig,
-    QuotaPolicy, SessionInfo, SessionMode, SwarmPattern,
+    ProviderUsageLimitsConfig, QuotaPolicy, SessionInfo, SessionMode, SwarmPattern,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -183,15 +183,15 @@ fn tool_err(message: impl Into<String>) -> Value {
 
 pub fn parse_agent_kind(raw: &str) -> std::result::Result<AgentKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "agy" => Ok(AgentKind::Agy),
-        "claude" => Ok(AgentKind::Claude),
-        "codex" => Ok(AgentKind::Codex),
+        "agy" | "antigravity" => Ok(AgentKind::Agy),
+        "claude" | "anthropic" => Ok(AgentKind::Claude),
+        "codex" | "openai" => Ok(AgentKind::Codex),
         "pi" => Ok(AgentKind::Pi),
         "opencode" | "open_code" | "open-code" => Ok(AgentKind::OpenCode),
         "shell" => Ok(AgentKind::Shell),
         "mock" => Ok(AgentKind::Mock),
         _ => Err(format!(
-            "invalid agent '{raw}'; expected one of: agy, claude, codex, pi, opencode, shell, mock"
+            "invalid agent '{raw}'; expected one of: agy (antigravity), claude (anthropic), codex (openai), pi, opencode, shell, mock"
         )),
     }
 }
@@ -590,7 +590,7 @@ pub async fn wait_for_session_reply<B: DaemonBackend>(
     }
 }
 
-/// Complete MCP tool catalog (37 tools) for xQcode app control & One-for-All orchestration.
+/// Complete MCP tool catalog (41 tools) for xQcode app control & One-for-All orchestration.
 pub fn tool_definitions() -> Vec<Value> {
     let agent_enum = json!(["agy", "claude", "codex", "pi", "opencode", "shell", "mock"]);
     let knowledge_enum = json!(["one_for_all", "own"]);
@@ -1346,6 +1346,100 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "xqcode_set_session_model",
+            "description": "Update a thread's model identifier and/or coding agent backend.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the thread."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional model identifier override."
+                    },
+                    "agent": {
+                        "type": "string",
+                        "enum": agent_enum,
+                        "description": "Optional coding agent backend override."
+                    }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_rename_thread",
+            "description": "Rename an existing thread with a new human-readable label.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the thread to rename."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "New human-readable label for the thread."
+                    }
+                },
+                "required": ["session_id", "label"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_usage_status",
+            "description": "Inspect live provider usage windows (5h and weekly remaining %) and configured usage-limit reserve guardrails.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "enum": agent_enum,
+                        "description": "Optional provider/agent filter (e.g. 'agy', 'claude', 'codex', 'pi', 'opencode')."
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "If true, bypass cache and re-probe live provider usage telemetry (default: false)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_set_usage_limit",
+            "description": "Configure per-provider usage limit guardrails (minimum remaining % for 5h and/or weekly windows). When remaining quota drops below the floor, xQcode stops dispatching turns for that provider.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "enum": agent_enum,
+                        "description": "Provider/agent to configure (e.g. 'agy', 'claude', 'codex', 'pi', 'opencode')."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Enable or disable the usage limit guard for this provider (default: true when setting a floor)."
+                    },
+                    "min_remaining_5h_pct": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "Minimum 5-hour remaining quota % (0..100). Pass null to clear the 5h floor."
+                    },
+                    "min_remaining_weekly_pct": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "Minimum weekly remaining quota % (0..100). Pass null to clear the weekly floor."
+                    }
+                },
+                "required": ["agent"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1958,6 +2052,87 @@ impl<B: DaemonBackend> McpServer<B> {
                     })
                     .await
             }
+            "xqcode_set_session_model" => {
+                let session_id = required_uuid(args, "session_id")?;
+                let agent = match optional_str(args, "agent")? {
+                    Some(a) => Some(parse_agent_kind(&a).map_err(|e| anyhow!(e))?),
+                    None => None,
+                };
+                let model = optional_str(args, "model")?
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty());
+                self.backend
+                    .call(DaemonRequest::SetSessionModel {
+                        session_id,
+                        agent,
+                        model,
+                    })
+                    .await
+            }
+            "xqcode_rename_thread" => {
+                let session_id = required_uuid(args, "session_id")?;
+                let label = required_non_empty_str(args, "label")?.trim().to_string();
+                self.backend
+                    .call(DaemonRequest::RenameSession { session_id, label })
+                    .await
+            }
+            "xqcode_usage_status" => {
+                let agent = match optional_str(args, "agent")? {
+                    Some(a) => Some(parse_agent_kind(&a).map_err(|e| anyhow!(e))?),
+                    None => None,
+                };
+                let refresh = optional_bool(args, "refresh")?.unwrap_or(false);
+                self.backend
+                    .call(DaemonRequest::CheckProviderUsage { agent, refresh })
+                    .await
+            }
+            "xqcode_set_usage_limit" => {
+                let agent_raw = required_non_empty_str(args, "agent")?;
+                let agent = parse_agent_kind(&agent_raw).map_err(|e| anyhow!(e))?;
+                let enabled_opt = optional_bool(args, "enabled")?;
+                let parse_pct_field = |key: &str| -> Result<Option<Option<u8>>> {
+                    match args.get(key) {
+                        None => Ok(None),
+                        Some(Value::Null) => Ok(Some(None)),
+                        Some(v) => {
+                            let n = v.as_u64().ok_or_else(|| {
+                                anyhow!(
+                                    "field '{key}' must be an integer between 0 and 100 or null"
+                                )
+                            })?;
+                            if n > 100 {
+                                bail!("field '{key}' must be between 0 and 100 (got {n})");
+                            }
+                            Ok(Some(Some(n as u8)))
+                        }
+                    }
+                };
+                let five_h_patch = parse_pct_field("min_remaining_5h_pct")?;
+                let weekly_patch = parse_pct_field("min_remaining_weekly_pct")?;
+
+                let current = self.backend.call(DaemonRequest::GetUsageLimits).await?;
+                let mut config: ProviderUsageLimitsConfig = current
+                    .get("config")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let entry = config.providers.entry(agent).or_default();
+                if let Some(v) = five_h_patch {
+                    entry.min_remaining_5h_pct = v;
+                }
+                if let Some(v) = weekly_patch {
+                    entry.min_remaining_weekly_pct = v;
+                }
+                if let Some(en) = enabled_opt {
+                    entry.enabled = en;
+                } else if entry.min_remaining_5h_pct.is_some()
+                    || entry.min_remaining_weekly_pct.is_some()
+                {
+                    entry.enabled = true;
+                }
+                self.backend
+                    .call(DaemonRequest::SetUsageLimits { config })
+                    .await
+            }
             other => bail!("Unknown tool: {other}"),
         }
     }
@@ -2193,7 +2368,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_exposes_all_37_tools_with_valid_schemas() {
+    async fn tools_list_exposes_all_41_tools_with_valid_schemas() {
         let mut server = McpServer::new(MockDaemon::empty());
         let resp = server
             .handle_raw(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
@@ -2203,7 +2378,7 @@ mod tests {
         let tools = resp["result"]["tools"]
             .as_array()
             .expect("tools must be an array");
-        assert_eq!(tools.len(), 37, "expected exactly 37 MCP tools");
+        assert_eq!(tools.len(), 41, "expected exactly 41 MCP tools");
 
         let expected: HashSet<&str> = [
             "xqcode_status",
@@ -2243,6 +2418,10 @@ mod tests {
             "xqcode_revoke_device",
             "xqcode_voice_status",
             "xqcode_transcribe_voice",
+            "xqcode_set_session_model",
+            "xqcode_rename_thread",
+            "xqcode_usage_status",
+            "xqcode_set_usage_limit",
         ]
         .into_iter()
         .collect();
@@ -3434,5 +3613,254 @@ mod tests {
             assert_eq!(resp["result"]["isError"], true, "call {call} got: {resp}");
         }
         assert!(server.backend().recorded.is_empty());
+    }
+
+    #[test]
+    fn session_model_and_rename_tool_schemas_are_strict_and_exact() {
+        let tools = tool_definitions();
+        let find = |name: &str| -> Value {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("tool {name} missing"))
+        };
+
+        let model_schema = find("xqcode_set_session_model")["inputSchema"].clone();
+        assert_eq!(model_schema["type"], "object");
+        assert_eq!(model_schema["additionalProperties"], false);
+        let model_props: HashSet<&str> = model_schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(model_props, HashSet::from(["session_id", "model", "agent"]));
+        assert_eq!(model_schema["required"], json!(["session_id"]));
+        assert_eq!(model_schema["properties"]["session_id"]["type"], "string");
+        assert_eq!(model_schema["properties"]["model"]["type"], "string");
+        assert_eq!(model_schema["properties"]["agent"]["type"], "string");
+        assert!(model_schema["properties"]["agent"]["enum"].is_array());
+
+        let rename_schema = find("xqcode_rename_thread")["inputSchema"].clone();
+        assert_eq!(rename_schema["type"], "object");
+        assert_eq!(rename_schema["additionalProperties"], false);
+        let rename_props: HashSet<&str> = rename_schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(rename_props, HashSet::from(["session_id", "label"]));
+        assert_eq!(rename_schema["required"], json!(["session_id", "label"]));
+        assert_eq!(rename_schema["properties"]["session_id"]["type"], "string");
+        assert_eq!(rename_schema["properties"]["label"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn session_model_and_rename_tools_dispatch_and_validate() {
+        let sid = Uuid::now_v7();
+        let mut server = McpServer::new(MockDaemon::with_responses(vec![
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "ok": true })),
+            Ok(json!({ "ok": true })),
+        ]));
+
+        let good_calls = vec![
+            tools_call(
+                1,
+                "xqcode_set_session_model",
+                json!({ "session_id": sid.to_string(), "model": "claude-opus-4" }),
+            ),
+            tools_call(
+                2,
+                "xqcode_set_session_model",
+                json!({
+                    "session_id": sid.to_string(),
+                    "agent": "codex",
+                    "model": "  o3  "
+                }),
+            ),
+            tools_call(
+                3,
+                "xqcode_set_session_model",
+                json!({ "session_id": sid.to_string(), "agent": "claude" }),
+            ),
+            tools_call(
+                4,
+                "xqcode_set_session_model",
+                json!({ "session_id": sid.to_string(), "model": "   " }),
+            ),
+            tools_call(
+                5,
+                "xqcode_rename_thread",
+                json!({ "session_id": sid.to_string(), "label": "  Fix auth bug  " }),
+            ),
+        ];
+
+        for call in &good_calls {
+            let resp = server.handle_raw(call).await.unwrap();
+            assert_eq!(resp["result"]["isError"], false, "call {call} got: {resp}");
+        }
+
+        assert_eq!(
+            server.backend().recorded,
+            vec![
+                DaemonRequest::SetSessionModel {
+                    session_id: sid,
+                    agent: None,
+                    model: Some("claude-opus-4".to_string()),
+                },
+                DaemonRequest::SetSessionModel {
+                    session_id: sid,
+                    agent: Some(AgentKind::Codex),
+                    model: Some("o3".to_string()),
+                },
+                DaemonRequest::SetSessionModel {
+                    session_id: sid,
+                    agent: Some(AgentKind::Claude),
+                    model: None,
+                },
+                DaemonRequest::SetSessionModel {
+                    session_id: sid,
+                    agent: None,
+                    model: None,
+                },
+                DaemonRequest::RenameSession {
+                    session_id: sid,
+                    label: "Fix auth bug".to_string(),
+                },
+            ]
+        );
+
+        let mut err_server = McpServer::new(MockDaemon::empty());
+        let bad_calls = vec![
+            tools_call(10, "xqcode_set_session_model", json!({})),
+            tools_call(
+                11,
+                "xqcode_set_session_model",
+                json!({ "session_id": "not-a-uuid", "model": "o3" }),
+            ),
+            tools_call(
+                12,
+                "xqcode_set_session_model",
+                json!({ "session_id": sid.to_string(), "agent": "gpt-999" }),
+            ),
+            tools_call(
+                13,
+                "xqcode_set_session_model",
+                json!({ "session_id": sid.to_string(), "model": 123 }),
+            ),
+            tools_call(
+                14,
+                "xqcode_set_session_model",
+                json!({ "session_id": sid.to_string(), "agent": 42 }),
+            ),
+            tools_call(15, "xqcode_rename_thread", json!({})),
+            tools_call(
+                16,
+                "xqcode_rename_thread",
+                json!({ "session_id": sid.to_string() }),
+            ),
+            tools_call(
+                17,
+                "xqcode_rename_thread",
+                json!({ "session_id": "bad-uuid", "label": "Valid" }),
+            ),
+            tools_call(
+                18,
+                "xqcode_rename_thread",
+                json!({ "session_id": sid.to_string(), "label": "   " }),
+            ),
+            tools_call(
+                19,
+                "xqcode_rename_thread",
+                json!({ "session_id": sid.to_string(), "label": 42 }),
+            ),
+        ];
+
+        for call in &bad_calls {
+            let resp = err_server.handle_raw(call).await.unwrap();
+            assert_eq!(resp["result"]["isError"], true, "call {call} got: {resp}");
+        }
+        assert!(err_server.backend().recorded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_limit_mcp_tools_dispatch_and_validate() {
+        let mut server = McpServer::new(MockDaemon::with_responses(vec![
+            Ok(json!({ "snapshots": [] })),
+            Ok(json!({ "config": ProviderUsageLimitsConfig::default(), "snapshots": [] })),
+            Ok(json!({ "config": ProviderUsageLimitsConfig::default(), "snapshots": [] })),
+        ]));
+
+        let status_req = json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "xqcode_usage_status",
+                "arguments": { "agent": "antigravity", "refresh": true }
+            }
+        })
+        .to_string();
+        let status_resp = server.handle_raw(&status_req).await.unwrap();
+        assert_eq!(status_resp["result"]["isError"], false);
+
+        let set_req = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "xqcode_set_usage_limit",
+                "arguments": {
+                    "agent": "agy",
+                    "enabled": true,
+                    "min_remaining_5h_pct": 50,
+                    "min_remaining_weekly_pct": 25
+                }
+            }
+        })
+        .to_string();
+        let set_resp = server.handle_raw(&set_req).await.unwrap();
+        assert_eq!(set_resp["result"]["isError"], false);
+
+        let recorded = &server.backend().recorded;
+        assert_eq!(recorded.len(), 3);
+        assert!(matches!(
+            recorded[0],
+            DaemonRequest::CheckProviderUsage {
+                agent: Some(AgentKind::Agy),
+                refresh: true
+            }
+        ));
+        assert!(matches!(recorded[1], DaemonRequest::GetUsageLimits));
+        match &recorded[2] {
+            DaemonRequest::SetUsageLimits { config } => {
+                let lim = config.providers.get(&AgentKind::Agy).unwrap();
+                assert!(lim.enabled);
+                assert_eq!(lim.min_remaining_5h_pct, Some(50));
+                assert_eq!(lim.min_remaining_weekly_pct, Some(25));
+            }
+            other => panic!("expected SetUsageLimits, got {other:?}"),
+        }
+
+        // Reject out-of-range percentage (>100) without touching daemon.
+        let mut err_server = McpServer::new(MockDaemon::empty());
+        let bad = json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "xqcode_set_usage_limit",
+                "arguments": { "agent": "agy", "min_remaining_5h_pct": 120 }
+            }
+        })
+        .to_string();
+        let bad_resp = err_server.handle_raw(&bad).await.unwrap();
+        assert_eq!(bad_resp["result"]["isError"], true);
+        assert!(err_server.backend().recorded.is_empty());
     }
 }

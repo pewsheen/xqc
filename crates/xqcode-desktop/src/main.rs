@@ -22,6 +22,8 @@ actions!(
         CloseFocusedPane,
         FocusNextPane,
         FocusPrevPane,
+        MovePaneForward,
+        MovePaneBackward,
         EqualizeSplits,
         ToggleVoiceCapture,
     ]
@@ -175,6 +177,9 @@ fn main() {
     });
 
     app.run(|cx: &mut App| {
+        // Register bundled MesloLGS NF Nerd Font before opening any window.
+        xqcode_desktop::theme::register_bundled_fonts(cx);
+
         // Install macOS top-right menu bar icon (left-click: open, right-click: quit menu).
         if let Some((handle, mut tray_rx)) = tray::install_tray() {
             cx.set_global(GlobalTray(handle));
@@ -246,6 +251,20 @@ fn main() {
                 });
             }
         });
+        cx.on_action(|_: &MovePaneForward, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.move_focused_pane(true, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &MovePaneBackward, cx: &mut App| {
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.move_focused_pane(false, cx);
+                });
+            }
+        });
         cx.on_action(|_: &EqualizeSplits, cx: &mut App| {
             if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
                 let _ = handle.update(cx, |app, _, cx| {
@@ -270,6 +289,8 @@ fn main() {
             KeyBinding::new("cmd-shift-w", CloseFocusedPane, None),
             KeyBinding::new("cmd-]", FocusNextPane, None),
             KeyBinding::new("cmd-[", FocusPrevPane, None),
+            KeyBinding::new("cmd-shift-]", MovePaneForward, None),
+            KeyBinding::new("cmd-shift-[", MovePaneBackward, None),
             KeyBinding::new("cmd-shift-=", EqualizeSplits, None),
             KeyBinding::new("cmd-shift-v", ToggleVoiceCapture, None),
         ]);
@@ -303,6 +324,8 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Focus Next Pane", FocusNextPane),
                 MenuItem::action("Focus Previous Pane", FocusPrevPane),
+                MenuItem::action("Swap / Move Pane Forward", MovePaneForward),
+                MenuItem::action("Swap / Move Pane Backward", MovePaneBackward),
                 MenuItem::separator(),
                 MenuItem::action("Equalize Splits", EqualizeSplits),
                 MenuItem::separator(),

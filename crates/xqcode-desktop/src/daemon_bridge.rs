@@ -15,9 +15,10 @@ use xqcode_core::{HubSyncReport, SkillEntry};
 use xqcode_proto::{
     AgentKind, ArtifactRef, ChatMessage, DaemonEvent, DaemonRequest, DaemonResponse,
     DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, QuotaPolicy,
-    RemoteHostConfig, RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo,
-    SessionMode, SwarmId, SwarmPattern, SwarmRun, VoiceCaptureStatus, WireMessage,
+    OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus,
+    ProviderUsageLimitsConfig, ProviderUsageSnapshot, QuotaPolicy, RemoteHostConfig,
+    RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo, SessionMode,
+    SwarmId, SwarmPattern, SwarmRun, VoiceCaptureStatus, WireMessage,
 };
 
 /// Prevents background `DaemonBridge` threads from auto-restarting `xqcd` while
@@ -64,6 +65,10 @@ pub enum BridgeNotification {
     RollbackAck(SwarmId),
     ProjectsLoaded(Vec<ProjectRecord>),
     OneForAllLoaded(OneForAllConfig),
+    UsageLimitsLoaded {
+        config: ProviderUsageLimitsConfig,
+        snapshots: Vec<ProviderUsageSnapshot>,
+    },
     MemoriesLoaded(Vec<MemoryEntry>),
     MemorySaved(MemoryEntry),
     MemoryDeleted(Uuid),
@@ -110,10 +115,15 @@ enum PendingRpcKind {
     SetSessionKnowledgeMode,
     GetOneForAllConfig,
     SetOneForAllConfig,
+    GetUsageLimits,
+    SetUsageLimits,
+    CheckProviderUsage,
     ListMemories,
     PutMemory,
     DeleteMemory(Uuid),
     SetSessionPartyMode,
+    SetSessionModel,
+    RenameSession,
     CreatePairingTicket,
     ListPairedDevices,
     RevokePairedDevice(Uuid),
@@ -170,10 +180,15 @@ impl PendingRpcKind {
             DaemonRequest::SetSessionKnowledgeMode { .. } => Self::SetSessionKnowledgeMode,
             DaemonRequest::GetOneForAllConfig => Self::GetOneForAllConfig,
             DaemonRequest::SetOneForAllConfig { .. } => Self::SetOneForAllConfig,
+            DaemonRequest::GetUsageLimits => Self::GetUsageLimits,
+            DaemonRequest::SetUsageLimits { .. } => Self::SetUsageLimits,
+            DaemonRequest::CheckProviderUsage { .. } => Self::CheckProviderUsage,
             DaemonRequest::ListMemories { .. } => Self::ListMemories,
             DaemonRequest::PutMemory { .. } => Self::PutMemory,
             DaemonRequest::DeleteMemory { id } => Self::DeleteMemory(*id),
             DaemonRequest::SetSessionPartyMode { .. } => Self::SetSessionPartyMode,
+            DaemonRequest::SetSessionModel { .. } => Self::SetSessionModel,
+            DaemonRequest::RenameSession { .. } => Self::RenameSession,
             DaemonRequest::CreatePairingTicket { .. } => Self::CreatePairingTicket,
             DaemonRequest::ListPairedDevices => Self::ListPairedDevices,
             DaemonRequest::RevokePairedDevice { device_id } => Self::RevokePairedDevice(*device_id),
@@ -411,6 +426,7 @@ impl DaemonBridge {
     pub fn request_refresh_all(&self, workspace_path: &str) {
         self.list_projects();
         self.get_one_for_all_config();
+        self.get_usage_limits();
         self.list_memories(None, None, Some(50));
         self.list_sessions();
         self.list_swarms();
@@ -695,6 +711,18 @@ impl DaemonBridge {
         self.send_request(DaemonRequest::SetOneForAllConfig { config });
     }
 
+    pub fn get_usage_limits(&self) {
+        self.send_request(DaemonRequest::GetUsageLimits);
+    }
+
+    pub fn set_usage_limits(&self, config: ProviderUsageLimitsConfig) {
+        self.send_request(DaemonRequest::SetUsageLimits { config });
+    }
+
+    pub fn check_provider_usage(&self, agent: Option<AgentKind>, refresh: bool) {
+        self.send_request(DaemonRequest::CheckProviderUsage { agent, refresh });
+    }
+
     pub fn list_memories(
         &self,
         query: Option<String>,
@@ -736,6 +764,23 @@ impl DaemonBridge {
             session_id,
             enabled,
         });
+    }
+
+    pub fn set_session_model(
+        &self,
+        session_id: SessionId,
+        agent: Option<AgentKind>,
+        model: Option<String>,
+    ) {
+        self.send_request(DaemonRequest::SetSessionModel {
+            session_id,
+            agent,
+            model,
+        });
+    }
+
+    pub fn rename_session(&self, session_id: SessionId, label: String) {
+        self.send_request(DaemonRequest::RenameSession { session_id, label });
     }
 
     pub fn create_pairing_ticket(&self, ttl_secs: Option<u64>, label: Option<String>) {
@@ -909,6 +954,7 @@ async fn run_bridge_loop(
                     DaemonRequest::DaemonStatus,
                     DaemonRequest::ListProjects,
                     DaemonRequest::GetOneForAllConfig,
+                    DaemonRequest::GetUsageLimits,
                     DaemonRequest::ListMemories {
                         query: None,
                         workspace_path: None,
@@ -1287,6 +1333,19 @@ fn dispatch_ok_payload(
                 push_note(inbound, BridgeNotification::OneForAllLoaded(config));
             }
         }
+        PendingRpcKind::GetUsageLimits
+        | PendingRpcKind::SetUsageLimits
+        | PendingRpcKind::CheckProviderUsage => {
+            let config = decode_direct_or_field::<ProviderUsageLimitsConfig>(&data, "config")
+                .unwrap_or_default();
+            let snapshots =
+                decode_direct_or_field::<Vec<ProviderUsageSnapshot>>(&data, "snapshots")
+                    .unwrap_or_default();
+            push_note(
+                inbound,
+                BridgeNotification::UsageLimitsLoaded { config, snapshots },
+            );
+        }
         PendingRpcKind::ListMemories => {
             if let Some(memories) = decode_direct_or_field::<Vec<MemoryEntry>>(&data, "memories")
                 .or_else(|| decode_direct_or_field::<Vec<MemoryEntry>>(&data, "entries"))
@@ -1308,7 +1367,9 @@ fn dispatch_ok_payload(
                 .unwrap_or(id);
             push_note(inbound, BridgeNotification::MemoryDeleted(deleted_id));
         }
-        PendingRpcKind::SetSessionPartyMode => {
+        PendingRpcKind::SetSessionPartyMode
+        | PendingRpcKind::SetSessionModel
+        | PendingRpcKind::RenameSession => {
             if let Some(session) = decode_direct_or_field::<SessionInfo>(&data, "session") {
                 push_note(
                     inbound,
@@ -1612,7 +1673,7 @@ mod tests {
                 let (r, mut w) = stream.into_split();
                 let mut lines = BufReader::new(r).lines();
 
-                for _ in 0..13 {
+                for _ in 0..14 {
                     let Some(line) = lines.next_line().await.unwrap() else {
                         break;
                     };
@@ -1625,6 +1686,10 @@ mod tests {
                         DaemonRequest::GetOneForAllConfig => {
                             serde_json::json!({ "config": OneForAllConfig::default() })
                         }
+                        DaemonRequest::GetUsageLimits => serde_json::json!({
+                            "config": ProviderUsageLimitsConfig::default(),
+                            "snapshots": [],
+                        }),
                         DaemonRequest::ListMemories { .. } => serde_json::json!({ "memories": [] }),
                         DaemonRequest::ListProviders => serde_json::json!([]),
                         DaemonRequest::ListRemotes => serde_json::json!([]),
@@ -1949,5 +2014,98 @@ mod tests {
         assert!(matches!(&notes[1], BridgeNotification::OneForAllLoaded(c) if c.enabled));
         assert!(matches!(&notes[2], BridgeNotification::MemorySaved(e) if e.id == mem_id));
         assert!(matches!(&notes[3], BridgeNotification::MemoryDeleted(id) if *id == mem_id));
+    }
+
+    #[test]
+    fn set_session_model_and_rename_session_record_and_decode_updates() {
+        let bridge = DaemonBridge::disconnected_mock();
+        let sid = new_id();
+        bridge.set_session_model(
+            sid,
+            Some(AgentKind::Agy),
+            Some("gemini-4-neon::max".to_string()),
+        );
+        bridge.rename_session(sid, "Refactor Auth".to_string());
+
+        let reqs = bridge.take_recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(matches!(
+            &reqs[0],
+            DaemonRequest::SetSessionModel {
+                session_id,
+                agent: Some(AgentKind::Agy),
+                model: Some(m),
+            } if *session_id == sid && m == "gemini-4-neon::max"
+        ));
+        assert!(matches!(
+            &reqs[1],
+            DaemonRequest::RenameSession { session_id, label }
+                if *session_id == sid && label == "Refactor Auth"
+        ));
+
+        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let mut pending = HashMap::new();
+        let now = Utc::now();
+        let updated_sess = SessionInfo {
+            id: sid,
+            label: "Refactor Auth".into(),
+            workspace_path: "/tmp/xqc".into(),
+            cwd: None,
+            host: "local".into(),
+            mode: SessionMode::Gui,
+            agent: AgentKind::Agy,
+            model: Some("gemini-4-neon::max".into()),
+            state: AgentState::Idle,
+            role: SessionRole::Standard,
+            parent_id: None,
+            children: Vec::new(),
+            task_summary: None,
+            meeting_orchestrator_id: None,
+            die_with_parent: false,
+            worktree_branch: None,
+            resume_command: None,
+            quota_policy: QuotaPolicy::default(),
+            knowledge_mode: KnowledgeMode::OneForAll,
+            party_mode: false,
+            telemetry: UsageTelemetry::default(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        pending.insert(1, PendingRpcKind::SetSessionModel);
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 1,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({ "session": updated_sess }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+        pending.insert(2, PendingRpcKind::RenameSession);
+        handle_rpc_response(
+            RpcResponseEnvelope {
+                id: 2,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({ "session": updated_sess }),
+                },
+            },
+            &mut pending,
+            &inbound,
+        );
+
+        let notes: Vec<_> = inbound.lock().drain(..).collect();
+        assert_eq!(notes.len(), 2);
+        assert!(matches!(
+            &notes[0],
+            BridgeNotification::Event(DaemonEvent::SessionUpdated { session })
+                if session.id == sid && session.model.as_deref() == Some("gemini-4-neon::max")
+        ));
+        assert!(matches!(
+            &notes[1],
+            BridgeNotification::Event(DaemonEvent::SessionUpdated { session })
+                if session.id == sid && session.label == "Refactor Auth"
+        ));
     }
 }

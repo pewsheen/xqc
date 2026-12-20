@@ -1,7 +1,7 @@
 use crate::daemon_bridge::BridgeNotification;
 use crate::terminal::TerminalPaneState;
 use crate::theme::{
-    AppPreferences, GeneralPreferences, ModelGroupBy, ModelPreferences, TerminalPreferences,
+    self, AppPreferences, GeneralPreferences, ModelGroupBy, ModelPreferences, TerminalPreferences,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
@@ -13,8 +13,9 @@ use xqcode_core::{HubSyncReport, SkillEntry, discover_skills, sync_workspace_hub
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, BlockedKind, ChatMessage, ChatRole,
     DaemonEvent, GitDiffResult, GitStatusSnapshot, MemoryEntry, OneForAllConfig, OscEvent,
-    PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, RemoteHostConfig, RemoteTransport,
-    SessionId, SessionInfo, SessionMode, SessionRole, SwarmRun, VoiceCaptureStatus, new_id,
+    PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, ProviderUsageLimitsConfig,
+    ProviderUsageSnapshot, RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode,
+    SessionRole, SwarmRun, VoiceCaptureStatus, new_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,25 +403,71 @@ impl SplitNode {
             second.equalize();
         }
     }
+
+    pub fn contains_leaf(&self, target: PaneId) -> bool {
+        self.find_leaf(target).is_some()
+    }
+
+    /// Finds the innermost enclosing `Split` ancestor of `target_leaf` matching `desired_axis`.
+    pub fn find_enclosing_split(
+        &self,
+        target_leaf: PaneId,
+        desired_axis: SplitAxis,
+    ) -> Option<(PaneId, f32)> {
+        match self {
+            Self::Leaf { .. } => None,
+            Self::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let deeper = if first.contains_leaf(target_leaf) {
+                    first.find_enclosing_split(target_leaf, desired_axis)
+                } else if second.contains_leaf(target_leaf) {
+                    second.find_enclosing_split(target_leaf, desired_axis)
+                } else {
+                    return None;
+                };
+                if deeper.is_some() {
+                    return deeper;
+                }
+                if *axis == desired_axis {
+                    Some((*id, *ratio))
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     Models,
+    Usage,
     Terminal,
     Remote,
 }
 
 impl SettingsTab {
     pub fn all() -> &'static [Self] {
-        &[Self::General, Self::Models, Self::Terminal, Self::Remote]
+        &[
+            Self::General,
+            Self::Models,
+            Self::Usage,
+            Self::Terminal,
+            Self::Remote,
+        ]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Models => "Models",
+            Self::Usage => "Usage Limits",
             Self::Terminal => "Terminal",
             Self::Remote => "Remote & Pairing",
         }
@@ -472,6 +519,44 @@ impl EffortLevel {
             Self::Max => "max",
         }
     }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+}
+
+/// Splits a raw model identifier like `"gemini-4-neon::max"` or `"gemini-4-neon-high"` into
+/// `(base_model_id, parsed_effort)`.
+pub fn parse_model_and_effort(raw: &str) -> (&str, Option<EffortLevel>) {
+    let trimmed = raw.trim();
+    if let Some((base, suffix)) = trimmed.rsplit_once("::")
+        && !base.is_empty()
+        && let Some(effort) = EffortLevel::from_slug(suffix)
+    {
+        return (base, Some(effort));
+    }
+    const DASH_SUFFIXES: &[(&str, EffortLevel)] = &[
+        ("-xhigh", EffortLevel::XHigh),
+        ("-medium", EffortLevel::Medium),
+        ("-high", EffortLevel::High),
+        ("-low", EffortLevel::Low),
+        ("-max", EffortLevel::Max),
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    for &(suffix, effort) in DASH_SUFFIXES {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            let base = &trimmed[..trimmed.len() - suffix.len()];
+            return (base, Some(effort));
+        }
+    }
+    (trimmed, None)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,6 +745,9 @@ pub struct WorkspaceState {
     pub general_prefs: GeneralPreferences,
     pub model_prefs: ModelPreferences,
     pub one_for_all: OneForAllConfig,
+    pub usage_limits: ProviderUsageLimitsConfig,
+    pub usage_snapshots: Vec<ProviderUsageSnapshot>,
+    pub usage_refreshing: bool,
     pub shared_memories: Vec<MemoryEntry>,
     pub center_view: CenterView,
     pub split_root: SplitNode,
@@ -696,6 +784,9 @@ pub struct WorkspaceState {
     pub pairing_ticket: Option<PairingTicket>,
     pub paired_devices: Vec<PairedDevice>,
     pub voice_status: VoiceCaptureStatus,
+    pub renaming_session_id: Option<SessionId>,
+    pub rename_draft: String,
+    pub thread_order: Vec<SessionId>,
     last_voice_transcript: Option<(String, DateTime<Utc>)>,
     provider_user_selected: bool,
     persist_projects: bool,
@@ -709,6 +800,11 @@ impl WorkspaceState {
         state.terminal_prefs = prefs.terminal;
         state.general_prefs = prefs.general;
         state.model_prefs = prefs.models;
+        state.thread_order = prefs
+            .thread_order
+            .iter()
+            .filter_map(|raw| Uuid::parse_str(raw).ok())
+            .collect();
         if state.is_model_hidden(state.selected_provider, &state.selected_model_id)
             && let Some((next_provider, next_id)) = state
                 .visible_models()
@@ -764,6 +860,9 @@ impl WorkspaceState {
             general_prefs: GeneralPreferences::default(),
             model_prefs: ModelPreferences::default(),
             one_for_all: OneForAllConfig::default(),
+            usage_limits: ProviderUsageLimitsConfig::default(),
+            usage_snapshots: Vec::new(),
+            usage_refreshing: false,
             shared_memories: Vec::new(),
             center_view: CenterView::NewAgent,
             split_root: SplitNode::Leaf {
@@ -804,6 +903,9 @@ impl WorkspaceState {
             pairing_ticket: None,
             paired_devices: Vec::new(),
             voice_status: VoiceCaptureStatus::default(),
+            renaming_session_id: None,
+            rename_draft: String::new(),
+            thread_order: Vec::new(),
             last_voice_transcript: None,
             provider_user_selected: false,
             persist_projects,
@@ -943,12 +1045,174 @@ impl WorkspaceState {
     pub fn root_sessions_for_project(&self, path: &str) -> Vec<&SessionInfo> {
         let normalized = normalize_project_path(path);
         let existing_ids: HashSet<SessionId> = self.sessions.iter().map(|s| s.id).collect();
-        self.sessions
+        let mut roots: Vec<(usize, &SessionInfo)> = self
+            .sessions
             .iter()
             .filter(|s| s.role != SessionRole::Assistant)
             .filter(|s| normalize_project_path(&s.workspace_path) == normalized)
             .filter(|s| s.parent_id.is_none_or(|pid| !existing_ids.contains(&pid)))
-            .collect()
+            .enumerate()
+            .collect();
+        if !self.thread_order.is_empty() {
+            roots.sort_by_key(|(nat_idx, s)| {
+                let rank = self
+                    .thread_order
+                    .iter()
+                    .position(|id| *id == s.id)
+                    .unwrap_or(usize::MAX);
+                (rank, *nat_idx)
+            });
+        }
+        roots.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Moves `session_id` up (`delta < 0`) or down (`delta > 0`) among its sibling root threads.
+    pub fn move_session_order(&mut self, session_id: SessionId, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let Some(sess) = self.session_by_id(session_id) else {
+            return false;
+        };
+        if sess.role == SessionRole::Assistant {
+            return false;
+        }
+        let ws = sess.workspace_path.clone();
+        let mut ids: Vec<SessionId> = self
+            .root_sessions_for_project(&ws)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        if !ids.contains(&session_id) {
+            // Fallback for orphan/standalone threads.
+            let known_paths: HashSet<String> = self
+                .projects
+                .iter()
+                .map(|p| normalize_project_path(&p.path))
+                .collect();
+            ids = self
+                .sessions
+                .iter()
+                .filter(|s| s.role != SessionRole::Assistant)
+                .filter(|s| !known_paths.contains(&normalize_project_path(&s.workspace_path)))
+                .map(|s| s.id)
+                .collect();
+            if !self.thread_order.is_empty() {
+                ids.sort_by_key(|id| {
+                    self.thread_order
+                        .iter()
+                        .position(|o| o == id)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+        }
+        if ids.len() <= 1 {
+            return false;
+        }
+        let Some(idx) = ids.iter().position(|&id| id == session_id) else {
+            return false;
+        };
+        let target_idx = (idx as isize + delta).clamp(0, (ids.len() - 1) as isize) as usize;
+        if target_idx == idx {
+            return false;
+        }
+        ids.remove(idx);
+        ids.insert(target_idx, session_id);
+        self.apply_group_thread_order(&ids);
+        self.save_preferences();
+        true
+    }
+
+    /// Reorders `dragged` directly before `target` in the sidebar thread order.
+    pub fn reorder_session_before(&mut self, dragged: SessionId, target: SessionId) -> bool {
+        if dragged == target {
+            return false;
+        }
+        let Some(dragged_ws) = self
+            .session_by_id(dragged)
+            .filter(|s| s.role != SessionRole::Assistant)
+            .map(|s| normalize_project_path(&s.workspace_path))
+        else {
+            return false;
+        };
+        let Some(target_ws) = self
+            .session_by_id(target)
+            .filter(|s| s.role != SessionRole::Assistant)
+            .map(|s| normalize_project_path(&s.workspace_path))
+        else {
+            return false;
+        };
+
+        if dragged_ws == target_ws {
+            let mut ids: Vec<SessionId> = self
+                .root_sessions_for_project(&target_ws)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            let Some(from_idx) = ids.iter().position(|&id| id == dragged) else {
+                return false;
+            };
+            ids.remove(from_idx);
+            let Some(target_idx) = ids.iter().position(|&id| id == target) else {
+                return false;
+            };
+            ids.insert(target_idx, dragged);
+            self.apply_group_thread_order(&ids);
+        } else {
+            // Ensure both sessions exist in thread_order and place dragged directly before target.
+            let mut ordered = self.thread_order.clone();
+            for s in &self.sessions {
+                if s.role != SessionRole::Assistant && !ordered.contains(&s.id) {
+                    ordered.push(s.id);
+                }
+            }
+            ordered.retain(|&id| id != dragged);
+            if let Some(target_idx) = ordered.iter().position(|&id| id == target) {
+                ordered.insert(target_idx, dragged);
+            } else {
+                ordered.push(dragged);
+            }
+            self.thread_order = ordered;
+        }
+        self.save_preferences();
+        true
+    }
+
+    fn apply_group_thread_order(&mut self, group_ids: &[SessionId]) {
+        let group_set: HashSet<SessionId> = group_ids.iter().copied().collect();
+        self.thread_order.retain(|id| !group_set.contains(id));
+        self.thread_order.extend_from_slice(group_ids);
+    }
+
+    /// Starts inline renaming for `sid`, pre-filling the draft with its current label.
+    pub fn start_rename_session(&mut self, sid: SessionId) -> bool {
+        let Some(label) = self.session_by_id(sid).map(|s| s.label.clone()) else {
+            return false;
+        };
+        self.close_popovers();
+        self.renaming_session_id = Some(sid);
+        self.rename_draft = label;
+        true
+    }
+
+    pub fn cancel_rename_session(&mut self) {
+        self.renaming_session_id = None;
+        self.rename_draft.clear();
+    }
+
+    /// Commits the current inline rename draft optimistically, returning `(session_id, new_label)`.
+    pub fn commit_rename_session(&mut self) -> Option<(SessionId, String)> {
+        let sid = self.renaming_session_id.take()?;
+        let new_label = std::mem::take(&mut self.rename_draft).trim().to_string();
+        if new_label.is_empty() {
+            return None;
+        }
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            sess.label = new_label.clone();
+            Some((sid, new_label))
+        } else {
+            None
+        }
     }
 
     /// Child worker sessions belonging directly to `parent_id`, ordered by creation time.
@@ -1032,6 +1296,96 @@ impl WorkspaceState {
         self.split_root.equalize();
     }
 
+    /// Swaps the leaf contents (`session_id`, `show_new_agent`) of panes `a` and `b`
+    /// while preserving split tree structure & ratios and keeping focus on the moved pane.
+    pub fn swap_panes(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b {
+            return false;
+        }
+        let Some(leaf_a) = self.split_root.find_leaf(a) else {
+            return false;
+        };
+        let Some(leaf_b) = self.split_root.find_leaf(b) else {
+            return false;
+        };
+        if let Some((sid, show_new)) = self.split_root.find_leaf_mut(a) {
+            *sid = leaf_b.0;
+            *show_new = leaf_b.1;
+        }
+        if let Some((sid, show_new)) = self.split_root.find_leaf_mut(b) {
+            *sid = leaf_a.0;
+            *show_new = leaf_a.1;
+        }
+        if self.focused_pane_id == a {
+            self.focused_pane_id = b;
+        } else if self.focused_pane_id == b {
+            self.focused_pane_id = a;
+        }
+        let focused = self.focused_pane_id;
+        self.focus_pane(focused);
+        true
+    }
+
+    /// Moves/swaps the focused pane with the next (`forward == true`) or previous leaf pane.
+    pub fn move_focused_pane(&mut self, forward: bool) -> bool {
+        let leaves = self.leaf_pane_ids();
+        if leaves.len() <= 1 {
+            return false;
+        }
+        let Some(idx) = leaves.iter().position(|&id| id == self.focused_pane_id) else {
+            return false;
+        };
+        let target_idx = if forward {
+            (idx + 1) % leaves.len()
+        } else {
+            (idx + leaves.len() - 1) % leaves.len()
+        };
+        self.swap_panes(leaves[idx], leaves[target_idx])
+    }
+
+    /// Nudges the innermost split enclosing the focused pane on `axis` by `delta`.
+    pub fn nudge_focused_split_ratio(&mut self, axis: SplitAxis, delta: f32) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
+        let Some((split_id, current_ratio)) = self
+            .split_root
+            .find_enclosing_split(self.focused_pane_id, axis)
+        else {
+            return false;
+        };
+        self.set_split_ratio(split_id, current_ratio + delta)
+    }
+
+    /// Ordered `(1-based pane_number, pane_id, effective_session_id)` for all panes in the split tree.
+    pub fn split_pane_entries(&self) -> Vec<(usize, PaneId, Option<SessionId>)> {
+        let mut leaves = Vec::new();
+        self.split_root.leaves_with_sessions(&mut leaves);
+        leaves
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (pane_id, sid, show_new))| {
+                let effective = if show_new {
+                    None
+                } else {
+                    sid.filter(|id| self.sessions.iter().any(|s| s.id == *id))
+                };
+                (idx + 1, pane_id, effective)
+            })
+            .collect()
+    }
+
+    /// Returns session IDs currently grouped in the sidebar `Split View` card (non-empty only when `pane_count() > 1`).
+    pub fn split_grouped_session_ids(&self) -> HashSet<SessionId> {
+        if self.pane_count() <= 1 {
+            return HashSet::new();
+        }
+        self.split_pane_entries()
+            .into_iter()
+            .filter_map(|(_, _, sid)| sid)
+            .collect()
+    }
+
     fn ensure_valid_focus(&mut self) {
         if self.split_root.find_leaf(self.focused_pane_id).is_none()
             && let Some(first) = self.leaf_pane_ids().first().copied()
@@ -1108,6 +1462,7 @@ impl WorkspaceState {
         }
         if let Some(sid) = effective_sid {
             self.ensure_terminal_for_session(sid);
+            self.sync_model_selection_from_session(sid);
         }
     }
 
@@ -1275,6 +1630,120 @@ impl WorkspaceState {
         Some(model.id.clone())
     }
 
+    /// Syncs `selected_provider`, `selected_model_id`, and `selected_effort` from a GUI session.
+    pub fn sync_model_selection_from_session(&mut self, sid: SessionId) {
+        let Some((agent, model)) = self
+            .session_by_id(sid)
+            .filter(|s| s.mode == SessionMode::Gui)
+            .map(|s| (s.agent, s.model.clone()))
+        else {
+            return;
+        };
+        if agent == AgentKind::Shell {
+            return;
+        }
+        self.selected_provider = agent;
+        if let Some(raw) = model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (base, parsed_effort) = parse_model_and_effort(raw);
+            if !base.is_empty() {
+                self.selected_model_id = base.to_string();
+            }
+            if let Some(eff) = parsed_effort {
+                self.selected_effort = eff;
+            }
+        } else {
+            self.sync_model_for_provider();
+        }
+    }
+
+    /// Resolves `(friendly_model_label, optional_effort_label)` for the composer footer bar
+    /// so users always see both the active model name AND effort level directly on the input bar.
+    pub fn resolve_display_model_and_effort(
+        &self,
+        session: Option<&SessionInfo>,
+    ) -> (String, Option<&'static str>) {
+        if let Some(sess) = session {
+            if let Some(raw) = sess
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (base_id, parsed_effort) = parse_model_and_effort(raw);
+                let matched = self
+                    .models
+                    .iter()
+                    .find(|m| m.provider == sess.agent && m.id == base_id)
+                    .or_else(|| self.models.iter().find(|m| m.id == base_id))
+                    .or_else(|| {
+                        self.models
+                            .iter()
+                            .find(|m| m.provider == sess.agent && m.id == raw)
+                    });
+                let label = matched
+                    .map(|m| m.label.clone())
+                    .unwrap_or_else(|| base_id.to_string());
+                let supports_effort = matched.map(|m| m.supports_effort).unwrap_or_else(|| {
+                    parsed_effort.is_some()
+                        || matches!(
+                            sess.agent,
+                            AgentKind::Agy | AgentKind::Claude | AgentKind::Codex
+                        )
+                });
+                let effort =
+                    supports_effort.then(|| parsed_effort.unwrap_or(self.selected_effort).label());
+                return (label, effort);
+            }
+            let matched = if self.selected_provider == sess.agent {
+                self.selected_model_option()
+            } else {
+                self.models.iter().find(|m| m.provider == sess.agent)
+            };
+            if let Some(opt) = matched {
+                return (
+                    opt.label.clone(),
+                    opt.supports_effort.then(|| self.selected_effort.label()),
+                );
+            }
+            let supports_effort = matches!(
+                sess.agent,
+                AgentKind::Agy | AgentKind::Claude | AgentKind::Codex
+            );
+            return (
+                theme::provider_short(sess.agent).to_string(),
+                supports_effort.then(|| self.selected_effort.label()),
+            );
+        }
+
+        if let Some(opt) = self.selected_model_option() {
+            (
+                opt.label.clone(),
+                opt.supports_effort.then(|| self.selected_effort.label()),
+            )
+        } else {
+            (
+                theme::provider_short(self.selected_provider).to_string(),
+                None,
+            )
+        }
+    }
+
+    pub fn format_composer_model_label(&self, session: Option<&SessionInfo>) -> String {
+        let (label, effort) = self.resolve_display_model_and_effort(session);
+        match effort {
+            Some(eff) => format!("{label} · {eff}"),
+            None => label,
+        }
+    }
+
+    pub fn focused_session(&self) -> Option<&SessionInfo> {
+        if self.center_view != CenterView::Session {
+            return None;
+        }
+        self.pane_session(self.focused_pane_id)
+            .or_else(|| self.selected_session())
+    }
+
     pub fn model_key(provider: AgentKind, model_id: &str) -> String {
         format!("{}:{}", provider.as_str(), model_id)
     }
@@ -1401,6 +1870,7 @@ impl WorkspaceState {
                 self.general_prefs.clone(),
                 self.model_prefs.clone(),
             )
+            .with_thread_order(self.thread_order.iter().map(Uuid::to_string).collect())
             .save();
         }
     }
@@ -1721,6 +2191,7 @@ impl WorkspaceState {
         self.center_view = CenterView::Session;
         self.close_popovers();
         self.ensure_terminal_for_session(id);
+        self.sync_model_selection_from_session(id);
     }
 
     pub fn upsert_session(&mut self, session: SessionInfo) {
@@ -1752,6 +2223,10 @@ impl WorkspaceState {
         self.terminals.remove(&session_id);
         self.composer_drafts.remove(&session_id);
         self.hydrated_terminals.remove(&session_id);
+        self.thread_order.retain(|&id| id != session_id);
+        if self.renaming_session_id == Some(session_id) {
+            self.cancel_rename_session();
+        }
 
         // Reconcile any split panes displaying the closed session.
         let mut leaves = Vec::new();
@@ -1967,6 +2442,18 @@ impl WorkspaceState {
                 title: "Focus Next Pane",
                 subtitle: "Cycle focus to the next split pane in the center layout",
                 shortcut: "Cmd+]",
+            },
+            CommandAction {
+                id: "move_pane_forward",
+                title: "Swap / Move Focused Pane Forward",
+                subtitle: "Swap the focused split pane with the next pane in the layout",
+                shortcut: "Cmd+Shift+]",
+            },
+            CommandAction {
+                id: "move_pane_backward",
+                title: "Swap / Move Focused Pane Backward",
+                subtitle: "Swap the focused split pane with the previous pane in the layout",
+                shortcut: "Cmd+Shift+[",
             },
             CommandAction {
                 id: "equalize_splits",
@@ -2315,6 +2802,11 @@ impl WorkspaceState {
             BridgeNotification::OneForAllLoaded(config) => {
                 self.one_for_all = config;
             }
+            BridgeNotification::UsageLimitsLoaded { config, snapshots } => {
+                self.usage_limits = config;
+                self.merge_usage_snapshots(snapshots);
+                self.usage_refreshing = false;
+            }
             BridgeNotification::MemoriesLoaded(memories) => {
                 self.shared_memories = memories;
             }
@@ -2378,6 +2870,7 @@ impl WorkspaceState {
                 }
             }
             DaemonEvent::SessionUpdated { session } => {
+                let updated_id = session.id;
                 if matches!(
                     session.state,
                     AgentState::Idle | AgentState::Done { .. } | AgentState::Error { .. }
@@ -2386,6 +2879,9 @@ impl WorkspaceState {
                     self.streaming_reply.remove(&session.id);
                 }
                 self.upsert_session(session);
+                if self.selected_session_id == Some(updated_id) {
+                    self.sync_model_selection_from_session(updated_id);
+                }
             }
             DaemonEvent::SessionClosed {
                 session_id,
@@ -2500,6 +2996,11 @@ impl WorkspaceState {
             DaemonEvent::OneForAllUpdated { config } => {
                 self.one_for_all = config;
             }
+            DaemonEvent::UsageLimitsUpdated { config, snapshots } => {
+                self.usage_limits = config;
+                self.merge_usage_snapshots(snapshots);
+                self.usage_refreshing = false;
+            }
             DaemonEvent::MemoryUpdated { entry } => {
                 upsert_memory(&mut self.shared_memories, entry);
             }
@@ -2520,6 +3021,24 @@ impl WorkspaceState {
                 self.apply_voice_transcript(&raw_transcript, &normalized_prompt, session_id);
             }
         }
+    }
+
+    pub fn merge_usage_snapshots(&mut self, incoming: Vec<ProviderUsageSnapshot>) {
+        for snap in incoming {
+            if let Some(existing) = self
+                .usage_snapshots
+                .iter_mut()
+                .find(|s| s.agent == snap.agent)
+            {
+                *existing = snap;
+            } else {
+                self.usage_snapshots.push(snap);
+            }
+        }
+    }
+
+    pub fn usage_snapshot_for(&self, agent: AgentKind) -> Option<&ProviderUsageSnapshot> {
+        self.usage_snapshots.iter().find(|s| s.agent == agent)
     }
 
     // -------------------------------------------------------------------------
@@ -3412,11 +3931,13 @@ mod tests {
             &[
                 SettingsTab::General,
                 SettingsTab::Models,
+                SettingsTab::Usage,
                 SettingsTab::Terminal,
                 SettingsTab::Remote
             ]
         );
         assert_eq!(SettingsTab::Models.label(), "Models");
+        assert_eq!(SettingsTab::Usage.label(), "Usage Limits");
         assert_eq!(model_provider_group_label(AgentKind::Codex), "OpenAI");
         assert_eq!(model_provider_group_label(AgentKind::Claude), "Claude");
         assert_eq!(model_provider_group_label(AgentKind::Agy), "Antigravity");
@@ -3956,5 +4477,177 @@ mod tests {
             max_panes_reached,
             MAX_BFS_DEPTH
         );
+    }
+
+    #[test]
+    fn model_effort_parsing_display_sync_and_sidebar_grouping_work() {
+        assert_eq!(
+            parse_model_and_effort("gemini-4-neon::max"),
+            ("gemini-4-neon", Some(EffortLevel::Max))
+        );
+        assert_eq!(
+            parse_model_and_effort("gemini-4-neon-xhigh"),
+            ("gemini-4-neon", Some(EffortLevel::XHigh))
+        );
+        assert_eq!(
+            parse_model_and_effort("gemini-4-neon-high"),
+            ("gemini-4-neon", Some(EffortLevel::High))
+        );
+        assert_eq!(
+            parse_model_and_effort("claude-opus-5-5"),
+            ("claude-opus-5-5", None)
+        );
+
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let mut s1 = make_session("alpha", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        s1.agent = AgentKind::Agy;
+        s1.model = Some("gemini-4-neon::max".into());
+        let s1_id = s1.id;
+
+        let mut s2 = make_session("beta", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        s2.agent = AgentKind::Claude;
+        s2.model = Some("claude-opus-5-5".into());
+        let s2_id = s2.id;
+
+        let s3 = make_session("gamma", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let s3_id = s3.id;
+
+        state.upsert_session(s1);
+        state.upsert_session(s2);
+        state.upsert_session(s3);
+
+        // Selecting s1 syncs provider/model/effort from its session state.
+        state.select_session(s1_id);
+        assert_eq!(state.selected_provider, AgentKind::Agy);
+        assert_eq!(state.selected_model_id, "gemini-4-neon");
+        assert_eq!(state.selected_effort, EffortLevel::Max);
+        assert_eq!(
+            state.format_composer_model_label(state.session_by_id(s1_id)),
+            "Gemini 4 Neon · Max"
+        );
+
+        // Switching to s2 syncs Claude Opus 5.5 and displays both label and effort.
+        state.select_session(s2_id);
+        assert_eq!(state.selected_provider, AgentKind::Claude);
+        assert_eq!(state.selected_model_id, "claude-opus-5-5");
+        assert_eq!(
+            state.format_composer_model_label(state.session_by_id(s2_id)),
+            "Claude Opus 5.5 · Max"
+        );
+
+        // Single pane -> split_grouped_session_ids is empty.
+        assert!(state.split_grouped_session_ids().is_empty());
+
+        // Split right with s1 -> both s2 and s1 are grouped in split view, s3 remains outside.
+        let p2 = state.split_focused_pane(SplitAxis::Horizontal, Some(s1_id));
+        let grouped = state.split_grouped_session_ids();
+        assert_eq!(grouped.len(), 2);
+        assert!(grouped.contains(&s1_id));
+        assert!(grouped.contains(&s2_id));
+        assert!(!grouped.contains(&s3_id));
+
+        // Closing split pane returns all threads seamlessly to project sections.
+        assert!(state.close_pane(p2));
+        assert!(state.split_grouped_session_ids().is_empty());
+    }
+
+    #[test]
+    fn inline_rename_thread_reordering_and_split_pane_swap_resize_work() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let s1 = make_session("first", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let s2 = make_session("second", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let s3 = make_session("third", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let (id1, id2, id3) = (s1.id, s2.id, s3.id);
+        state.upsert_session(s1);
+        state.upsert_session(s2);
+        state.upsert_session(s3);
+
+        // Inline rename: start -> edit -> commit
+        assert!(state.start_rename_session(id1));
+        assert_eq!(state.renaming_session_id, Some(id1));
+        assert_eq!(state.rename_draft, "first");
+        state.rename_draft = "  Auth Service  ".into();
+        let committed = state.commit_rename_session();
+        assert_eq!(committed, Some((id1, "Auth Service".to_string())));
+        assert_eq!(state.renaming_session_id, None);
+        assert_eq!(
+            state.session_by_id(id1).map(|s| s.label.as_str()),
+            Some("Auth Service")
+        );
+
+        // Blank rename cancels cleanly without blanking label.
+        assert!(state.start_rename_session(id1));
+        state.rename_draft = "   ".into();
+        assert_eq!(state.commit_rename_session(), None);
+        assert_eq!(
+            state.session_by_id(id1).map(|s| s.label.as_str()),
+            Some("Auth Service")
+        );
+
+        // Reorder threads via move_session_order & reorder_session_before.
+        let initial: Vec<SessionId> = state
+            .root_sessions_for_project("/tmp/xqc")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(initial.len(), 3);
+        let first_id = initial[0];
+        let second_id = initial[1];
+        let third_id = initial[2];
+
+        assert!(state.move_session_order(third_id, -1));
+        let after_up: Vec<SessionId> = state
+            .root_sessions_for_project("/tmp/xqc")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(after_up, vec![first_id, third_id, second_id]);
+
+        assert!(state.reorder_session_before(second_id, first_id));
+        let after_drag: Vec<SessionId> = state
+            .root_sessions_for_project("/tmp/xqc")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(after_drag, vec![second_id, first_id, third_id]);
+
+        // Split pane swap, move_focused_pane, and nudge_focused_split_ratio preserve invariants.
+        state.select_session(id1);
+        let p1 = state.focused_pane_id;
+        let p2 = state.split_focused_pane(SplitAxis::Horizontal, Some(id2));
+        let p3 = state.split_focused_pane(SplitAxis::Vertical, Some(id3));
+        assert_eq!(state.pane_count(), 3);
+        assert_eq!(state.focused_pane_id, p3);
+        assert_eq!(state.pane_session(p3).map(|s| s.id), Some(id3));
+
+        // Swap p1 and p3: p3 moves to p1's slot and focus follows it to p1!
+        assert!(state.swap_panes(p1, p3));
+        assert_eq!(state.focused_pane_id, p1);
+        assert_eq!(state.pane_session(p1).map(|s| s.id), Some(id3));
+        assert_eq!(state.pane_session(p3).map(|s| s.id), Some(id1));
+
+        // Move focused pane forward: moves from p1 -> p2, focus follows to p2!
+        assert!(state.move_focused_pane(true));
+        assert_eq!(state.focused_pane_id, p2);
+        assert_eq!(state.pane_session(p2).map(|s| s.id), Some(id3));
+
+        // Keyboard split resize nudges horizontal & vertical enclosing splits and clamps safely.
+        assert!(state.nudge_focused_split_ratio(SplitAxis::Horizontal, 0.10));
+        assert!(state.nudge_focused_split_ratio(SplitAxis::Vertical, -0.15));
+        let mut ratios = Vec::new();
+        state.split_root.split_ratios(&mut ratios);
+        assert_eq!(ratios.len(), 2);
+        for (_, r) in &ratios {
+            assert!(*r >= MIN_SPLIT_RATIO && *r <= MAX_SPLIT_RATIO);
+        }
+        let area_sum: f32 = state
+            .leaf_pane_ids()
+            .into_iter()
+            .map(|pid| {
+                let (wf, hf) = state.pane_width_height_fraction(pid);
+                wf * hf
+            })
+            .sum();
+        assert!((area_sum - 1.0).abs() < 1e-4);
     }
 }

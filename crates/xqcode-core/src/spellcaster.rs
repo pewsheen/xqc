@@ -60,8 +60,10 @@ fn cook_re() -> &'static Regex {
 fn swarm_harder_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\bswarm\s+it\s+harder\b|\bkeep\s+swarming\b")
-            .expect("valid swarm harder regex")
+        Regex::new(
+            r"(?i)\bswarm\s+it\s+harder\b|\bkeep\s+swarming\b|\bzerg\s+it\s+harder\b|\bzerg\s+rush\b",
+        )
+        .expect("valid swarm harder regex")
     })
 }
 
@@ -75,7 +77,8 @@ fn swarm_less_re() -> &'static Regex {
 fn swarm_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\bmass\s+swarm\b|\bswarm(?:\s+it)?\b").expect("valid swarm regex")
+        Regex::new(r"(?i)\bmass\s+swarm\b|\bswarm(?:\s+it)?\b|\bzerg(?:\s+it)?\b")
+            .expect("valid swarm regex")
     })
 }
 
@@ -375,5 +378,14 @@ mod tests {
             ]
         );
         assert_eq!(res.target_model.as_deref(), Some("astra"));
+    }
+
+    #[test]
+    fn zerg_triggers_swarm_and_zerg_rush_triggers_swarm_harder() {
+        let z = normalize_prompt("zerg it across all modules");
+        assert_eq!(z.directives, vec![SpellcasterDirective::Swarm]);
+
+        let zr = normalize_prompt("zerg rush the bugfixes");
+        assert_eq!(zr.directives, vec![SpellcasterDirective::SwarmHarder]);
     }
 }

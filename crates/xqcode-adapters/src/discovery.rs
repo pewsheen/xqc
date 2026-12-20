@@ -1,19 +1,27 @@
-use std::collections::HashSet;
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
-use xqcode_proto::{AgentKind, ProviderModelInfo, ProviderStatus};
+use xqcode_proto::{
+    AgentKind, ProviderModelInfo, ProviderStatus, ProviderUsageLimit, ProviderUsageSnapshot,
+    ProviderUsageWindow,
+};
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
+const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(45);
 
 type AgyModelsCache = OnceLock<Mutex<Option<(Instant, Vec<ProviderModelInfo>)>>>;
+type ProviderUsageCache = OnceLock<Mutex<HashMap<AgentKind, (Instant, ProviderUsageSnapshot)>>>;
 
 static AGY_MODELS_CACHE: AgyModelsCache = OnceLock::new();
+static PROVIDER_USAGE_CACHE: ProviderUsageCache = OnceLock::new();
 
 static ENRICHED_PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -436,6 +444,272 @@ pub async fn discover_providers_with_versions() -> Vec<ProviderStatus> {
     futures::future::join_all(futures).await
 }
 
+/// Parse live `agy usage --json` output into normalized quota windows (`5h`, `weekly`, etc.).
+pub fn parse_agy_usage_json(raw: &str) -> Vec<ProviderUsageWindow> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let groups = val
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .or_else(|| val.get("data").and_then(|d| d.get("groups")))
+        .or_else(|| val.get("groups"))
+        .and_then(|g| g.as_array());
+    let Some(groups) = groups else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for group in groups {
+        let group_name = group
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Account")
+            .trim()
+            .to_string();
+        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        for bucket in buckets {
+            let id = bucket
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let window = bucket
+                .get("window")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let Some(frac) = bucket.get("remaining_fraction").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            if window.is_empty() || !frac.is_finite() {
+                continue;
+            }
+            let remaining_pct = (frac * 100.0).clamp(0.0, 100.0) as f32;
+            let reset_at = bucket
+                .get("reset_time")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            out.push(ProviderUsageWindow {
+                id: if id.is_empty() {
+                    format!("{group_name}:{window}")
+                } else {
+                    id
+                },
+                group: group_name.clone(),
+                window,
+                remaining_pct,
+                reset_at,
+            });
+        }
+    }
+    out
+}
+
+/// Probe live remaining usage for a provider (cached for 45s, 3s hard timeout).
+/// Must be invoked on a blocking thread (`spawn_blocking`) when called from async contexts.
+pub fn probe_provider_usage(agent: AgentKind, force_refresh: bool) -> ProviderUsageSnapshot {
+    let cache = PROVIDER_USAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !force_refresh
+        && let Ok(guard) = cache.lock()
+        && let Some((at, snap)) = guard.get(&agent)
+        && at.elapsed() < USAGE_CACHE_TTL
+    {
+        return snap.clone();
+    }
+
+    let now = Utc::now();
+    let snap = match agent {
+        AgentKind::Agy => {
+            if let Some(bin_path) = find_binary_in_path("agy") {
+                match run_blocking_capture_with_timeout(
+                    &bin_path,
+                    &["usage", "--json"],
+                    USAGE_PROBE_TIMEOUT,
+                ) {
+                    Some(raw) => {
+                        let windows = parse_agy_usage_json(&raw);
+                        ProviderUsageSnapshot {
+                            agent,
+                            windows,
+                            source: "agy usage --json".to_string(),
+                            checked_at: now,
+                            blocked_reason: None,
+                        }
+                    }
+                    None => ProviderUsageSnapshot {
+                        agent,
+                        windows: Vec::new(),
+                        source: "agy usage unavailable".to_string(),
+                        checked_at: now,
+                        blocked_reason: None,
+                    },
+                }
+            } else {
+                ProviderUsageSnapshot {
+                    agent,
+                    windows: Vec::new(),
+                    source: "agy not installed".to_string(),
+                    checked_at: now,
+                    blocked_reason: None,
+                }
+            }
+        }
+        _ => ProviderUsageSnapshot {
+            agent,
+            windows: Vec::new(),
+            source: "provider-telemetry".to_string(),
+            checked_at: now,
+            blocked_reason: None,
+        },
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(agent, (Instant::now(), snap.clone()));
+    }
+    snap
+}
+
+fn run_blocking_capture_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .env("PATH", resolve_enriched_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let raw = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return status.success().then_some(raw);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.map(|h| h.join());
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.map(|h| h.join());
+                return None;
+            }
+        }
+    }
+}
+
+/// Evaluate whether a provider's live remaining usage breaches the user's configured reserve floor.
+/// Returns `Some(stop_reason)` if execution must stop, or `None` if allowed.
+pub fn evaluate_usage_limit(
+    agent: AgentKind,
+    limit: &ProviderUsageLimit,
+    windows: &[ProviderUsageWindow],
+    model_hint: Option<&str>,
+) -> Option<String> {
+    if !limit.enabled || windows.is_empty() {
+        return None;
+    }
+    let limit = limit.sanitized();
+    let hint_lower = model_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let matching_group: Vec<&ProviderUsageWindow> = if let Some(ref hint) = hint_lower {
+        let filtered: Vec<&ProviderUsageWindow> = windows
+            .iter()
+            .filter(|w| {
+                let g = w.group.to_ascii_lowercase();
+                let id = w.id.to_ascii_lowercase();
+                if hint.contains("claude")
+                    || hint.contains("gpt")
+                    || hint.contains("sonnet")
+                    || hint.contains("opus")
+                {
+                    g.contains("claude") || g.contains("gpt") || id.starts_with("3p")
+                } else if hint.contains("gemini") || hint.contains("orchestrator") {
+                    g.contains("gemini") || id.starts_with("gemini")
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if filtered.is_empty() {
+            windows.iter().collect()
+        } else {
+            filtered
+        }
+    } else {
+        windows.iter().collect()
+    };
+
+    let checks: [(&str, Option<u8>); 2] = [
+        ("5h", limit.min_remaining_5h_pct),
+        ("weekly", limit.min_remaining_weekly_pct),
+    ];
+
+    for (window_key, floor_opt) in checks {
+        let Some(floor) = floor_opt else {
+            continue;
+        };
+        if floor == 0 {
+            continue;
+        }
+        let worst = matching_group
+            .iter()
+            .copied()
+            .filter(|w| w.window.eq_ignore_ascii_case(window_key))
+            .min_by(|a, b| a.remaining_pct.total_cmp(&b.remaining_pct));
+        if let Some(bucket) = worst
+            && bucket.remaining_pct < f32::from(floor)
+        {
+            let reset_note = bucket
+                .reset_at
+                .map(|dt| format!(" (resets at {})", dt.to_rfc3339()))
+                .unwrap_or_default();
+            return Some(format!(
+                "Usage limit reached for {} ({}): {} remaining {:.1}% is below configured {}% floor{}",
+                agent.display_name(),
+                bucket.group,
+                bucket.window,
+                bucket.remaining_pct,
+                floor,
+                reset_note
+            ));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +894,61 @@ claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
         assert_eq!(parsed[2].id, "claude-opus-5-5");
         assert_eq!(parsed[2].label, "Claude Opus 5.5");
         assert!(parsed[2].supports_effort);
+    }
+
+    #[test]
+    fn parses_live_agy_usage_json_and_enforces_reserve_floor_by_group() {
+        let sample = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0148, "reset_time": "2026-12-20T06:59:07Z"},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.452, "reset_time": "2026-12-14T16:08:49Z"}
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.14, "reset_time": "2026-12-20T06:19:07Z"},
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let windows = parse_agy_usage_json(sample);
+        assert_eq!(windows.len(), 4);
+
+        let limit = ProviderUsageLimit {
+            enabled: true,
+            min_remaining_5h_pct: Some(50),
+            min_remaining_weekly_pct: None,
+        };
+        // Gemini 5h is 45.2% < 50% -> must STOP.
+        let blocked = evaluate_usage_limit(AgentKind::Agy, &limit, &windows, Some("gemini-4-neon"));
+        assert!(blocked.as_deref().unwrap_or("").contains("45.2%"));
+        assert!(blocked.as_deref().unwrap_or("").contains("50%"));
+
+        // Claude/GPT 3p group 5h is 100% >= 50% -> allowed when explicitly targeting Claude model.
+        let allowed_3p =
+            evaluate_usage_limit(AgentKind::Agy, &limit, &windows, Some("claude-opus-5-5"));
+        assert!(allowed_3p.is_none());
+
+        // Disabled guard allows regardless of remaining quota.
+        let disabled = ProviderUsageLimit {
+            enabled: false,
+            min_remaining_5h_pct: Some(90),
+            min_remaining_weekly_pct: Some(90),
+        };
+        assert!(
+            evaluate_usage_limit(AgentKind::Agy, &disabled, &windows, Some("gemini-4-neon"))
+                .is_none()
+        );
     }
 }

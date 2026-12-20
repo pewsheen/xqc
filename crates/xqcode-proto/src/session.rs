@@ -8,14 +8,14 @@ pub fn new_id() -> Uuid {
     Uuid::now_v7()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionMode {
     Gui,
     Terminal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     Agy,
@@ -462,4 +462,75 @@ pub struct GitDiffResult {
     pub diff: String,
     #[serde(default)]
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderUsageWindow {
+    pub id: String,
+    pub group: String,
+    /// Window identifier such as `"5h"` or `"weekly"`.
+    pub window: String,
+    /// Remaining quota percentage in `0.0..=100.0`.
+    pub remaining_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderUsageLimit {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Minimum remaining percentage (`0..=100`) required for the 5-hour window.
+    /// When remaining usage drops below this floor, xqcd stops dispatching turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_remaining_5h_pct: Option<u8>,
+    /// Minimum remaining percentage (`0..=100`) required for the weekly window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_remaining_weekly_pct: Option<u8>,
+}
+
+impl ProviderUsageLimit {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            min_remaining_5h_pct: self.min_remaining_5h_pct.map(|v| v.min(100)),
+            min_remaining_weekly_pct: self.min_remaining_weekly_pct.map(|v| v.min(100)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderUsageLimitsConfig {
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<AgentKind, ProviderUsageLimit>,
+}
+
+impl ProviderUsageLimitsConfig {
+    pub fn limit_for(&self, agent: AgentKind) -> ProviderUsageLimit {
+        self.providers
+            .get(&agent)
+            .map(ProviderUsageLimit::sanitized)
+            .unwrap_or_default()
+    }
+
+    pub fn sanitized(&self) -> Self {
+        Self {
+            providers: self
+                .providers
+                .iter()
+                .map(|(k, v)| (*k, v.sanitized()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderUsageSnapshot {
+    pub agent: AgentKind,
+    #[serde(default)]
+    pub windows: Vec<ProviderUsageWindow>,
+    pub source: String,
+    pub checked_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }

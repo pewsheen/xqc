@@ -215,6 +215,8 @@ async fn http_get_url(url: &str) -> (u16, String) {
 
 fn run_git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .arg("-c")
+        .arg("commit.gpgsign=false")
         .args(args)
         .current_dir(repo)
         .output()

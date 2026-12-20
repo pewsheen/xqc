@@ -334,6 +334,41 @@ pub fn find_terminal_theme(id: &str) -> &'static TerminalTheme {
         .unwrap_or(&themes[0])
 }
 
+pub const BUNDLED_NERD_FONT: &str = "MesloLGS NF";
+
+const BUNDLED_MESLO_REGULAR: &[u8] = include_bytes!("../assets/fonts/MesloLGS-NF-Regular.ttf");
+const BUNDLED_MESLO_BOLD: &[u8] = include_bytes!("../assets/fonts/MesloLGS-NF-Bold.ttf");
+const BUNDLED_MESLO_ITALIC: &[u8] = include_bytes!("../assets/fonts/MesloLGS-NF-Italic.ttf");
+const BUNDLED_MESLO_BOLD_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/MesloLGS-NF-BoldItalic.ttf");
+
+/// Registers the bundled `MesloLGS NF` Nerd Font family (Regular, Bold, Italic, Bold Italic)
+/// directly into GPUI's text system so Powerlevel10k / Devicons / Powerline glyphs work
+/// out of the box on fresh macOS and Linux machines without installing any system fonts.
+pub fn register_bundled_fonts(cx: &gpui::App) {
+    let already_loaded = cx
+        .text_system()
+        .all_font_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(BUNDLED_NERD_FONT));
+    if already_loaded {
+        return;
+    }
+    let fonts = vec![
+        std::borrow::Cow::Borrowed(BUNDLED_MESLO_REGULAR),
+        std::borrow::Cow::Borrowed(BUNDLED_MESLO_BOLD),
+        std::borrow::Cow::Borrowed(BUNDLED_MESLO_ITALIC),
+        std::borrow::Cow::Borrowed(BUNDLED_MESLO_BOLD_ITALIC),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!(error = %err, "failed to register bundled MesloLGS NF fonts");
+    }
+}
+
+pub fn is_bundled_font(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(BUNDLED_NERD_FONT)
+}
+
 pub const FONT_PRESETS: &[&str] = &[
     "MesloLGS NF",
     "FiraCode Nerd Font Mono",
@@ -454,10 +489,11 @@ pub fn discover_terminal_fonts(all_system_fonts: &[String]) -> Vec<String> {
             out.push(trimmed.to_string());
         }
     }
-    out.sort_by_key(|name| terminal_font_rank(name));
-    if out.is_empty() {
-        out.push("Menlo".to_string());
+    // Always include our bundled default Nerd Font (`MesloLGS NF`) prioritized first.
+    if seen.insert(BUNDLED_NERD_FONT.to_ascii_lowercase()) {
+        out.push(BUNDLED_NERD_FONT.to_string());
     }
+    out.sort_by_key(|name| terminal_font_rank(name));
     out
 }
 
@@ -665,6 +701,8 @@ pub struct AppPreferences {
     pub general: GeneralPreferences,
     #[serde(flatten)]
     pub models: ModelPreferences,
+    #[serde(default)]
+    pub thread_order: Vec<String>,
 }
 
 impl AppPreferences {
@@ -677,7 +715,13 @@ impl AppPreferences {
             terminal: terminal.sanitized(),
             general,
             models,
+            thread_order: Vec::new(),
         }
+    }
+
+    pub fn with_thread_order(mut self, thread_order: Vec<String>) -> Self {
+        self.thread_order = thread_order;
+        self
     }
 
     pub fn preferences_path() -> PathBuf {
@@ -1118,5 +1162,21 @@ mod tests {
             thread_agent_badge(AgentKind::Claude, SessionRole::Meeting),
             ("◎", 0x332818, 0xf0a84b)
         );
+    }
+
+    #[test]
+    fn discover_terminal_fonts_always_prioritizes_bundled_meslo_nerd_font() {
+        let empty = discover_terminal_fonts(&[]);
+        assert_eq!(empty.first().map(String::as_str), Some(BUNDLED_NERD_FONT));
+
+        let no_nerds = discover_terminal_fonts(&["Helvetica".into(), "Menlo".into()]);
+        assert_eq!(
+            no_nerds.first().map(String::as_str),
+            Some(BUNDLED_NERD_FONT)
+        );
+        assert!(no_nerds.contains(&"Menlo".to_string()));
+        assert!(is_bundled_font("MesloLGS NF"));
+        assert!(is_bundled_font("meslolgs nf"));
+        assert!(!is_bundled_font("Menlo"));
     }
 }
