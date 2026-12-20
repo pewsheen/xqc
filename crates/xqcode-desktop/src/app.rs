@@ -1,3 +1,4 @@
+use crate::composer_input::{COMPOSER_LINE_HEIGHT, ComposerLayoutCache};
 use crate::daemon_bridge::{BridgeNotification, DaemonBridge};
 use crate::state::{
     CenterView, ContextMenuTarget, EffortLevel, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneId, RightTab,
@@ -13,6 +14,7 @@ use gpui::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -39,6 +41,9 @@ pub struct XqcodeApp {
     pub terminal_grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub pane_terminal_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
     pub pane_split_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub composer_layout: Rc<RefCell<ComposerLayoutCache>>,
+    pub composer_auto_scroll: bool,
+    pub aux_marked_range: Option<Range<usize>>,
     pub resizing_split: Option<SplitResizeDrag>,
     pub dragging_sidebar_session: Option<SessionId>,
     pub drag_over_sidebar_session: Option<SessionId>,
@@ -186,6 +191,9 @@ impl XqcodeApp {
             terminal_grid_bounds: Rc::new(Cell::new(None)),
             pane_terminal_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_split_bounds: Rc::new(RefCell::new(HashMap::new())),
+            composer_layout: Rc::new(RefCell::new(ComposerLayoutCache::default())),
+            composer_auto_scroll: true,
+            aux_marked_range: None,
             resizing_split: None,
             dragging_sidebar_session: None,
             drag_over_sidebar_session: None,
@@ -768,6 +776,20 @@ impl XqcodeApp {
     }
 
     pub fn on_workspace_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.state.composer_selecting {
+            if event.pressed_button == Some(MouseButton::Left) {
+                let offset = self
+                    .composer_layout
+                    .borrow()
+                    .offset_for_window_point(event.position);
+                self.composer_auto_scroll = true;
+                self.state.composer_move_to(offset, true);
+                cx.notify();
+                return;
+            } else {
+                self.state.composer_selecting = false;
+            }
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             let mut changed = false;
             if self.resizing_split.is_some() {
@@ -812,6 +834,7 @@ impl XqcodeApp {
     }
 
     pub fn on_workspace_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.state.composer_selecting = false;
         self.finish_split_resize(cx);
         let dragged_sid = self.dragging_sidebar_session.take();
         let over_sid = self.drag_over_sidebar_session.take();
@@ -2310,6 +2333,99 @@ impl XqcodeApp {
         }
     }
 
+    pub fn is_composer_input_active(&self) -> bool {
+        if self.state.command_palette_open
+            || self.state.renaming_session_id.is_some()
+            || self.state.center_view == CenterView::Settings
+        {
+            return false;
+        }
+        if self.state.center_view == CenterView::NewAgent
+            && self.state.new_session_mode == SessionMode::Terminal
+        {
+            return false;
+        }
+        if self.state.center_view == CenterView::Session
+            && let Some(session) = self.state.selected_session()
+            && session.mode == SessionMode::Terminal
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn is_any_text_input_active(&self) -> bool {
+        self.state.command_palette_open
+            || self.state.renaming_session_id.is_some()
+            || self.is_composer_input_active()
+    }
+
+    pub fn active_input_text(&self) -> Option<&str> {
+        if self.state.command_palette_open {
+            Some(&self.state.command_palette_query)
+        } else if self.state.renaming_session_id.is_some() {
+            Some(&self.state.rename_draft)
+        } else if self.is_composer_input_active() {
+            Some(&self.state.composer_text)
+        } else {
+            None
+        }
+    }
+
+    pub fn on_composer_mouse_down(
+        &mut self,
+        pane_id: PaneId,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if self.state.focused_pane_id != pane_id {
+            self.focus_pane(pane_id, cx);
+        }
+        self.state.close_popovers();
+        let offset = self
+            .composer_layout
+            .borrow()
+            .offset_for_window_point(event.position);
+        self.composer_auto_scroll = true;
+        match event.click_count {
+            0 | 1 => {
+                self.state.composer_move_to(offset, event.modifiers.shift);
+                self.state.composer_selecting = true;
+            }
+            2 => {
+                self.state.composer_select_word_at(offset);
+                self.state.composer_selecting = false;
+            }
+            _ => {
+                self.state.composer_select_line_at(offset);
+                self.state.composer_selecting = false;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn on_composer_scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta_px: f32 = match event.delta {
+            gpui::ScrollDelta::Lines(pt) => -pt.y * COMPOSER_LINE_HEIGHT,
+            gpui::ScrollDelta::Pixels(pt) => -f32::from(pt.y),
+        };
+        if delta_px.abs() < 0.1 {
+            return;
+        }
+        let max_scroll = self.composer_layout.borrow().max_scroll_y();
+        if max_scroll <= 0.0 {
+            return;
+        }
+        let current = self.composer_layout.borrow().scroll_y;
+        let next = (current + delta_px).clamp(0.0, max_scroll);
+        self.state.composer_scroll_y = next;
+        self.composer_layout.borrow_mut().scroll_y = next;
+        self.composer_auto_scroll = false;
+        cx.notify();
+    }
+
     pub fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2338,29 +2454,28 @@ impl XqcodeApp {
                     }
                     _ => {}
                 }
+                cx.stop_propagation();
                 return;
             }
             match key_lower.as_str() {
                 "escape" | "esc" => {
+                    self.aux_marked_range = None;
                     self.cancel_rename_session(cx);
+                    cx.stop_propagation();
                 }
                 "enter" | "return" => {
+                    self.aux_marked_range = None;
                     self.commit_rename_session(cx);
+                    cx.stop_propagation();
                 }
                 "backspace" => {
+                    self.aux_marked_range = None;
                     self.state.rename_draft.pop();
                     cx.notify();
+                    cx.stop_propagation();
                 }
-                "space" => {
-                    self.state.rename_draft.push(' ');
-                    cx.notify();
-                }
-                _ => {
-                    if let Some(text) = extract_printable_input(event) {
-                        self.state.rename_draft.push_str(&text);
-                        cx.notify();
-                    }
-                }
+                // Let printable keys & space flow through EntityInputHandler (supports CJK IME!).
+                _ => {}
             }
             return;
         }
@@ -2370,94 +2485,117 @@ impl XqcodeApp {
             match key_lower.as_str() {
                 "k" => {
                     self.toggle_command_palette(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "n" => {
                     self.start_new_thread_view(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "t" => {
                     self.create_shell_terminal(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "d" if mods.shift => {
                     self.split_focused_pane(SplitAxis::Vertical, None, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "v" if mods.shift => {
                     self.toggle_voice_capture(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "d" => {
                     self.split_focused_pane(SplitAxis::Horizontal, None, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "w" if mods.shift => {
                     self.close_focused_pane(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "]" if mods.shift => {
                     self.move_focused_pane(true, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "[" if mods.shift => {
                     self.move_focused_pane(false, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "]" => {
                     self.cycle_focus_pane(true, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "[" => {
                     self.cycle_focus_pane(false, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "left" if mods.alt => {
                     self.nudge_focused_split_ratio(SplitAxis::Horizontal, -0.05, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "right" if mods.alt => {
                     self.nudge_focused_split_ratio(SplitAxis::Horizontal, 0.05, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "up" if mods.alt => {
                     self.nudge_focused_split_ratio(SplitAxis::Vertical, -0.05, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "down" if mods.alt => {
                     self.nudge_focused_split_ratio(SplitAxis::Vertical, 0.05, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "o" => {
                     self.open_project_picker(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "b" => {
                     self.toggle_sidebar(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "\\" => {
                     self.toggle_right_panel(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "r" => {
                     self.refresh_git_status(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "=" | "+" if mods.shift => {
                     self.equalize_splits(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "=" | "+" => {
                     self.adjust_font_size(1.0, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "," => {
                     self.open_settings(SettingsTab::General, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "-" => {
                     self.adjust_font_size(-1.0, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 _ => {}
@@ -2468,13 +2606,16 @@ impl XqcodeApp {
         if self.state.command_palette_open {
             match key_lower.as_str() {
                 "escape" | "esc" => {
+                    self.aux_marked_range = None;
                     self.state.command_palette_open = false;
                     cx.notify();
+                    cx.stop_propagation();
                 }
                 "up" => {
                     self.state.command_palette_selected =
                         self.state.command_palette_selected.saturating_sub(1);
                     cx.notify();
+                    cx.stop_propagation();
                 }
                 "down" => {
                     let count = self.state.filtered_commands().len();
@@ -2483,26 +2624,26 @@ impl XqcodeApp {
                             (self.state.command_palette_selected + 1).min(count - 1);
                     }
                     cx.notify();
+                    cx.stop_propagation();
                 }
                 "enter" | "return" => {
+                    self.aux_marked_range = None;
                     let cmds = self.state.filtered_commands();
                     if let Some(cmd) = cmds.get(self.state.command_palette_selected) {
                         let id = cmd.id;
                         self.execute_command_id(id, cx);
                     }
+                    cx.stop_propagation();
                 }
                 "backspace" => {
+                    self.aux_marked_range = None;
                     self.state.command_palette_query.pop();
                     self.state.command_palette_selected = 0;
                     cx.notify();
+                    cx.stop_propagation();
                 }
-                _ => {
-                    if let Some(text) = extract_printable_input(event) {
-                        self.state.command_palette_query.push_str(&text);
-                        self.state.command_palette_selected = 0;
-                        cx.notify();
-                    }
-                }
+                // Printable keys & space flow through EntityInputHandler (supports CJK IME!).
+                _ => {}
             }
             return;
         }
@@ -2520,6 +2661,7 @@ impl XqcodeApp {
                 }
                 cx.notify();
             }
+            cx.stop_propagation();
             return;
         }
 
@@ -2550,6 +2692,7 @@ impl XqcodeApp {
                 }
                 _ => {}
             }
+            cx.stop_propagation();
             return;
         }
 
@@ -2563,19 +2706,25 @@ impl XqcodeApp {
                 match key_lower.as_str() {
                     "v" => {
                         self.paste_into_terminal(cx);
+                        cx.stop_propagation();
                         return;
                     }
                     "c" => {
                         if !self.copy_terminal_selection(cx) {
                             self.copy_terminal_all_output(cx);
                         }
+                        cx.stop_propagation();
                         return;
                     }
                     "a" => {
                         self.select_all_terminal(cx);
+                        cx.stop_propagation();
                         return;
                     }
-                    _ => return,
+                    _ => {
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
             }
             if mods.shift && key_lower == "pageup" {
@@ -2583,6 +2732,7 @@ impl XqcodeApp {
                     term.scroll_display(10);
                     cx.notify();
                 }
+                cx.stop_propagation();
                 return;
             }
             if mods.shift && key_lower == "pagedown" {
@@ -2590,6 +2740,7 @@ impl XqcodeApp {
                     term.scroll_display(-10);
                     cx.notify();
                 }
+                cx.stop_propagation();
                 return;
             }
             let encoded = self
@@ -2606,58 +2757,136 @@ impl XqcodeApp {
                 self.bridge.send_pty_input(sid, &bytes);
                 cx.notify();
             }
+            cx.stop_propagation();
             return;
         }
 
-        // Composer clipboard & cursor editing shortcuts (GUI session or New Thread view).
+        // Composer clipboard, undo/redo, selection & cursor editing shortcuts (GUI session or New Thread view).
         if mods.platform {
             match key_lower.as_str() {
                 "v" => {
                     if let Some(item) = cx.read_from_clipboard()
                         && let Some(text) = item.text()
                     {
+                        self.composer_auto_scroll = true;
                         self.state.composer_insert(&text);
                         cx.notify();
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "c" => {
-                    if !self.state.composer_text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.state.composer_text.clone(),
-                        ));
+                    let to_copy = if self.state.composer_has_selection() {
+                        Some(self.state.composer_selected_text().to_string())
+                    } else if !self.state.composer_text.is_empty() {
+                        Some(self.state.composer_text.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(text) = to_copy {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "x" => {
-                    if !self.state.composer_text.is_empty() {
-                        let text = self.state.composer_clear();
+                    let cut = if self.state.composer_has_selection() {
+                        self.state.composer_cut_selected()
+                    } else if !self.state.composer_text.is_empty() {
+                        Some(self.state.composer_clear())
+                    } else {
+                        None
+                    };
+                    if let Some(text) = cut {
+                        self.composer_auto_scroll = true;
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         cx.notify();
                     }
+                    cx.stop_propagation();
                     return;
                 }
                 "a" => {
                     self.state.composer_select_all();
                     cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" if mods.shift => {
+                    if self.state.composer_redo() {
+                        self.composer_auto_scroll = true;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" => {
+                    if self.state.composer_undo() {
+                        self.composer_auto_scroll = true;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 "backspace" => {
-                    self.state.composer_clear();
+                    self.composer_auto_scroll = true;
+                    self.state.composer_delete_to_line_start();
                     cx.notify();
+                    cx.stop_propagation();
                     return;
                 }
                 "left" => {
-                    self.state.composer_move_home();
+                    self.composer_auto_scroll = true;
+                    self.state.composer_move_line_start(mods.shift);
                     cx.notify();
+                    cx.stop_propagation();
                     return;
                 }
                 "right" => {
-                    self.state.composer_move_end();
+                    self.composer_auto_scroll = true;
+                    self.state.composer_move_line_end(mods.shift);
                     cx.notify();
+                    cx.stop_propagation();
                     return;
                 }
-                _ => return,
+                "up" => {
+                    self.composer_auto_scroll = true;
+                    self.state.composer_move_doc_start(mods.shift);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.composer_auto_scroll = true;
+                    self.state.composer_move_doc_end(mods.shift);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
+        // Control shortcuts on macOS (Emacs-style Ctrl+A / Ctrl+E / Ctrl+K).
+        if mods.control && !mods.alt {
+            match key_lower.as_str() {
+                "a" => {
+                    self.composer_auto_scroll = true;
+                    self.state.composer_move_line_start(mods.shift);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "e" => {
+                    self.composer_auto_scroll = true;
+                    self.state.composer_move_line_end(mods.shift);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -2672,56 +2901,103 @@ impl XqcodeApp {
                     self.state.close_settings();
                 } else {
                     self.state.status_banner = None;
-                    self.state.composer_selected_all = false;
+                    self.state.composer_unmark();
+                    let head = self.state.composer_selection_head();
+                    self.state.composer_move_to(head, false);
                 }
                 cx.notify();
+                cx.stop_propagation();
             }
             "enter" | "return" => {
-                if mods.shift {
+                if self.state.composer_marked_range.is_some() {
+                    // Never submit while an IME composition is active; just confirm/unmark.
+                    self.state.composer_unmark();
+                    cx.notify();
+                } else if mods.shift {
+                    self.composer_auto_scroll = true;
                     self.state.composer_insert("\n");
                     cx.notify();
                 } else {
+                    self.composer_auto_scroll = true;
+                    self.composer_layout.borrow_mut().scroll_y = 0.0;
                     self.submit_composer(cx);
                 }
+                cx.stop_propagation();
             }
             "backspace" => {
+                self.composer_auto_scroll = true;
                 if mods.alt {
                     self.state.composer_delete_word_back();
                 } else {
                     self.state.composer_backspace();
                 }
                 cx.notify();
+                cx.stop_propagation();
             }
             "delete" => {
-                self.state.composer_delete_forward();
+                self.composer_auto_scroll = true;
+                if mods.alt {
+                    self.state.composer_delete_word_forward();
+                } else {
+                    self.state.composer_delete_forward();
+                }
                 cx.notify();
+                cx.stop_propagation();
             }
             "left" => {
-                self.state.composer_move_left();
+                self.composer_auto_scroll = true;
+                self.state.composer_move_left_ext(mods.shift, mods.alt);
                 cx.notify();
+                cx.stop_propagation();
             }
             "right" => {
-                self.state.composer_move_right();
+                self.composer_auto_scroll = true;
+                self.state.composer_move_right_ext(mods.shift, mods.alt);
                 cx.notify();
+                cx.stop_propagation();
+            }
+            "up" => {
+                self.composer_auto_scroll = true;
+                let head = self.state.composer_selection_head();
+                let mut pref_x = self.state.composer_preferred_x;
+                let next =
+                    self.composer_layout
+                        .borrow()
+                        .vertical_move_offset(head, -1, &mut pref_x);
+                self.state.composer_move_to(next, mods.shift);
+                self.state.composer_preferred_x = pref_x;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "down" => {
+                self.composer_auto_scroll = true;
+                let head = self.state.composer_selection_head();
+                let mut pref_x = self.state.composer_preferred_x;
+                let next = self
+                    .composer_layout
+                    .borrow()
+                    .vertical_move_offset(head, 1, &mut pref_x);
+                self.state.composer_move_to(next, mods.shift);
+                self.state.composer_preferred_x = pref_x;
+                cx.notify();
+                cx.stop_propagation();
             }
             "home" => {
-                self.state.composer_move_home();
+                self.composer_auto_scroll = true;
+                self.state.composer_move_line_start(mods.shift);
                 cx.notify();
+                cx.stop_propagation();
             }
             "end" => {
-                self.state.composer_move_end();
+                self.composer_auto_scroll = true;
+                self.state.composer_move_line_end(mods.shift);
                 cx.notify();
+                cx.stop_propagation();
             }
-            "space" => {
-                self.state.composer_insert(" ");
-                cx.notify();
-            }
-            _ => {
-                if let Some(text) = extract_printable_input(event) {
-                    self.state.composer_insert(&text);
-                    cx.notify();
-                }
-            }
+            // Do NOT intercept printable characters or space here: let GPUI / macOS
+            // NSTextInputContext dispatch them to EntityInputHandler so CJK IME
+            // composition, dead keys, accents, emoji picker, and Latin typing all work natively!
+            _ => {}
         }
     }
 
@@ -2904,35 +3180,6 @@ impl XqcodeApp {
         }
         false
     }
-}
-
-fn extract_printable_input(event: &KeyDownEvent) -> Option<String> {
-    let mods = event.keystroke.modifiers;
-    if mods.platform || mods.control || mods.alt {
-        return None;
-    }
-    let key = event.keystroke.key.as_str();
-    match key.to_ascii_lowercase().as_str() {
-        "enter" | "return" | "backspace" | "tab" | "escape" | "esc" | "up" | "down" | "left"
-        | "right" | "home" | "end" | "delete" | "pageup" | "pagedown" => return None,
-        _ => {}
-    }
-    if let Some(kc) = &event.keystroke.key_char
-        && !kc.is_empty()
-        && !kc.chars().any(char::is_control)
-    {
-        return Some(kc.clone());
-    }
-    if key.chars().count() == 1 {
-        let ch = key.chars().next().unwrap();
-        if !ch.is_control() {
-            if mods.shift {
-                return Some(ch.to_uppercase().to_string());
-            }
-            return Some(ch.to_string());
-        }
-    }
-    None
 }
 
 fn default_workspace_path() -> String {
@@ -4783,5 +5030,262 @@ mod tests {
             cx.notify();
         });
         vcx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn renders_rich_markdown_in_chat_mode_and_streaming_reply(cx: &mut TestAppContext) {
+        let (app, vcx) = cx.add_window_view(XqcodeApp::new_headless_test);
+        let ws = app.read_with(vcx, |app, _| app.state.workspace_path.clone());
+        let gui_sess = make_session(&ws, SessionMode::Gui, AgentKind::Agy, "Markdown chat");
+        let gui_id = gui_sess.id;
+
+        let rich_markdown = "\
+# Release Summary
+
+Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [clickable link](https://example.com/docs).
+
+## Checklist
+- [x] Parsed headings, lists, and blockquotes
+- [ ] Verify streaming reply
+  - Nested bullet with `snake_case_id`
+
+1. First ordered step
+2. Second ordered step
+
+> Blockquote with **emphasis** and https://example.com
+
+| File | Status | Alignment |
+| :--- | :---: | ---: |
+| `markdown.rs` | Ready | 100% |
+
+---
+
+```diff
+@@ -1,2 +1,2 @@
+-raw prose
++rendered markdown
+```";
+
+        let streaming_partial = "## Live Stream\n\n- Streaming **bold** and `code` with an unclosed fence:\n```rust\nlet x = 42;";
+
+        app.update(vcx, |app, cx| {
+            app.bridge
+                .push_local_notification(BridgeNotification::ConnectionChanged(true));
+            app.bridge
+                .push_local_notification(BridgeNotification::SessionsLoaded(vec![
+                    gui_sess.clone(),
+                ]));
+            app.bridge
+                .push_local_notification(BridgeNotification::MessagesLoaded {
+                    session_id: gui_id,
+                    messages: vec![
+                        ChatMessage {
+                            id: new_id(),
+                            session_id: gui_id,
+                            role: ChatRole::User,
+                            content: "Show markdown summary".to_string(),
+                            tool_name: None,
+                            metadata: None,
+                            created_at: Utc::now(),
+                        },
+                        ChatMessage {
+                            id: new_id(),
+                            session_id: gui_id,
+                            role: ChatRole::Assistant,
+                            content: rich_markdown.to_string(),
+                            tool_name: None,
+                            metadata: None,
+                            created_at: Utc::now(),
+                        },
+                    ],
+                });
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::MessageDelta {
+                    session_id: gui_id,
+                    role: ChatRole::Assistant,
+                    delta: streaming_partial.to_string(),
+                }));
+            assert!(app.drain_bridge_notifications());
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            let msgs = app.state.messages.get(&gui_id).expect("messages loaded");
+            assert_eq!(msgs.len(), 2);
+            let blocks = crate::markdown::parse_markdown(&msgs[1].content);
+            assert!(blocks.iter().any(|b| matches!(b, crate::markdown::MarkdownBlock::Heading { level: 1, .. })));
+            assert!(blocks.iter().any(|b| matches!(b, crate::markdown::MarkdownBlock::Table { .. })));
+            assert!(blocks.iter().any(|b| matches!(b, crate::markdown::MarkdownBlock::BlockQuote(_))));
+            assert!(blocks.iter().any(|b| matches!(b, crate::markdown::MarkdownBlock::CodeBlock { lang, .. } if lang == "diff")));
+        });
+    }
+
+    #[gpui::test]
+    fn composer_cjk_ime_wrapping_selection_undo_and_user_markdown_work(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+
+        let ws = "/tmp/xqcode-cjk-ime-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let chat = make_session(&ws, SessionMode::Gui, AgentKind::Claude, "CJK Chat");
+        let chat_id = chat.id;
+        app.update(vcx, |app, cx| {
+            app.state.upsert_session(chat);
+            app.select_session(chat_id, cx);
+            app.state.messages.insert(
+                chat_id,
+                vec![
+                    ChatMessage {
+                        id: new_id(),
+                        session_id: chat_id,
+                        role: ChatRole::User,
+                        content: "請幫我修 **C++ / Rust** 的 `composer_input` 問題\n\n```rust\nfn main() {}\n```".into(),
+                        tool_name: None,
+                        metadata: None,
+                        created_at: Utc::now(),
+                    },
+                    ChatMessage {
+                        id: new_id(),
+                        session_id: chat_id,
+                        role: ChatRole::Assistant,
+                        content: "## 修復摘要\n\n- 支援 **中文 / 日本語 / 한국어** 輸入法\n- 支援滑鼠與鍵盤選取文字\n\n| 項目 | 狀態 |\n| --- | --- |\n| CJK IME | OK |".into(),
+                        tool_name: None,
+                        metadata: None,
+                        created_at: Utc::now(),
+                    },
+                ],
+            );
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // 1. CJK IME preedit -> update -> commit through EntityInputHandler.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.accepts_text_input(window, cx));
+
+                app.replace_and_mark_text_in_range(None, "nihao", Some(0..5), window, cx);
+                assert_eq!(app.state.composer_text, "nihao");
+                assert_eq!(app.marked_text_range(window, cx), Some(0..5));
+                let el_bounds = app.composer_layout.borrow().bounds;
+                let bounds = app.bounds_for_range(0..5, el_bounds, window, cx);
+                assert!(bounds.is_some());
+                assert!(f32::from(bounds.unwrap().size.height) > 0.0);
+
+                // Update composition to CJK characters "你好" (6 UTF-8 bytes, 2 UTF-16 units)
+                app.replace_and_mark_text_in_range(None, "你好", Some(2..2), window, cx);
+                assert_eq!(app.state.composer_text, "你好");
+                assert_eq!(app.marked_text_range(window, cx), Some(0..2));
+
+                // Commit final CJK + emoji + Latin text
+                app.replace_text_in_range(None, "你好世界🚀hello", window, cx);
+                assert_eq!(app.state.composer_text, "你好世界🚀hello");
+                assert_eq!(app.marked_text_range(window, cx), None);
+
+                // UTF-16 length: 4 CJK (4) + 🚀 (2) + "hello" (5) = 11
+                assert_eq!(app.text_length_utf16(window, cx), Some(11));
+                let mut adj = None;
+                assert_eq!(
+                    app.text_for_range(0..6, &mut adj, window, cx).as_deref(),
+                    Some("你好世界🚀")
+                );
+                assert_eq!(adj, Some(0..6));
+
+                // Select only "世界🚀" (UTF-16 range 2..6), cut, undo, redo
+                app.set_selected_text_range(2..6, window, cx);
+                assert_eq!(app.state.composer_selected_text(), "世界🚀");
+                let cut = app.state.composer_cut_selected();
+                assert_eq!(cut.as_deref(), Some("世界🚀"));
+                assert_eq!(app.state.composer_text, "你好hello");
+
+                assert!(app.state.composer_undo());
+                assert_eq!(app.state.composer_text, "你好世界🚀hello");
+                assert!(app.state.composer_redo());
+                assert_eq!(app.state.composer_text, "你好hello");
+                cx.notify();
+            });
+        });
+        vcx.refresh().unwrap();
+
+        // 2. Cursor is right after "你好" (before "hello"): Cmd+Right -> end, then
+        //    Shift+Left x5 selects ONLY "hello", Cmd+C copies ONLY selection, Backspace deletes it.
+        vcx.simulate_keystrokes("cmd-right shift-left shift-left shift-left shift-left shift-left");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.composer_selected_text(), "hello");
+        });
+        vcx.simulate_keystrokes("cmd-c");
+        app.read_with(vcx, |_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("hello")
+            );
+        });
+        vcx.simulate_keystrokes("backspace");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.composer_text, "你好");
+        });
+
+        // 3. Long unbroken sentence + CJK paragraph wraps cleanly inside bounded viewport <= 160px.
+        let long_cjk_and_url = format!(
+            "{}\n{}",
+            "這是一個非常非常長的中文句子用來測試當輸入非常長的時候排版完全不會爆掉而且可以自動換行並且捲動"
+                .repeat(12),
+            "https://example.com/".to_string() + &"a".repeat(260)
+        );
+        app.update(vcx, |app, cx| {
+            app.state.composer_clear();
+            app.state.composer_insert(&long_cjk_and_url);
+            app.state.composer_select_all();
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            let layout = app.composer_layout.borrow();
+            assert!(
+                f32::from(layout.bounds.size.width) > 0.0
+                    && f32::from(layout.bounds.size.width) <= 760.0,
+                "composer width must stay bounded, got {:?}",
+                layout.bounds.size.width
+            );
+            assert!(
+                f32::from(layout.bounds.size.height)
+                    <= crate::composer_input::COMPOSER_MAX_HEIGHT + 1.0,
+                "composer height must clamp to max height, got {:?}",
+                layout.bounds.size.height
+            );
+            assert!(
+                layout.content_height > crate::composer_input::COMPOSER_MAX_HEIGHT,
+                "long text should wrap onto multiple lines exceeding viewport height, got {}",
+                layout.content_height
+            );
+            let rects = layout.selection_rects(app.state.composer_selection.clone());
+            assert!(
+                rects.len() >= 4,
+                "wrapped select-all should produce multi-row selection rects, got {}",
+                rects.len()
+            );
+        });
+
+        // 4. Inline thread rename also accepts CJK via EntityInputHandler.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_rename_session(chat_id, cx);
+                app.state.rename_draft.clear();
+                app.replace_and_mark_text_in_range(None, "測試", Some(2..2), window, cx);
+                app.replace_text_in_range(None, "中文標題", window, cx);
+                assert_eq!(app.state.rename_draft, "中文標題");
+                app.cancel_rename_session(cx);
+            });
+        });
     }
 }

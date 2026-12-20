@@ -20,6 +20,11 @@ pub const TEXT_PRIMARY: u32 = 0xededf0;
 pub const TEXT_SECONDARY: u32 = 0x9b9ca3;
 pub const TEXT_MUTED: u32 = 0x666870;
 
+// Markdown inline code & rich text tokens
+pub const CODE_INLINE_BG: u32 = 0x262830;
+pub const CODE_INLINE_FG: u32 = 0x9ecbff;
+pub const BLOCKQUOTE_BAR: u32 = 0x454854;
+
 pub const BTN_PRIMARY_BG: u32 = 0xededf0; // Crisp light-on-dark primary send button
 pub const BTN_PRIMARY_FG: u32 = 0x141416;
 

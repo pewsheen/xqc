@@ -7,6 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use xqcode_core::{HubSyncReport, SkillEntry, discover_skills, sync_workspace_hub};
@@ -774,6 +775,14 @@ pub struct WorkspaceState {
     pub composer_text: String,
     pub composer_cursor: usize,
     pub composer_selected_all: bool,
+    pub composer_selection: Range<usize>,
+    pub composer_selection_reversed: bool,
+    pub composer_marked_range: Option<Range<usize>>,
+    pub composer_undo_stack: Vec<(String, Range<usize>, bool)>,
+    pub composer_redo_stack: Vec<(String, Range<usize>, bool)>,
+    pub composer_selecting: bool,
+    pub composer_scroll_y: f32,
+    pub composer_preferred_x: Option<f32>,
     pub sidebar_open: bool,
     pub right_panel_open: bool,
     pub command_palette_open: bool,
@@ -893,6 +902,14 @@ impl WorkspaceState {
             composer_text: String::new(),
             composer_cursor: 0,
             composer_selected_all: false,
+            composer_selection: 0..0,
+            composer_selection_reversed: false,
+            composer_marked_range: None,
+            composer_undo_stack: Vec::new(),
+            composer_redo_stack: Vec::new(),
+            composer_selecting: false,
+            composer_scroll_y: 0.0,
+            composer_preferred_x: None,
             sidebar_open: true,
             right_panel_open: true,
             command_palette_open: false,
@@ -1966,138 +1983,472 @@ impl WorkspaceState {
     }
 
     // -------------------------------------------------------------------------
-    // Cursor-aware Composer Editing
+    // Cursor, Selection, Undo/Redo & IME-aware Composer Editing
     // -------------------------------------------------------------------------
 
-    fn clamp_composer_cursor(&mut self) {
-        let len = self.composer_text.len();
-        if self.composer_cursor > len {
-            self.composer_cursor = len;
+    fn clamp_to_char_boundary(text: &str, mut offset: usize) -> usize {
+        if offset > text.len() {
+            offset = text.len();
         }
-        while self.composer_cursor > 0 && !self.composer_text.is_char_boundary(self.composer_cursor)
+        while offset > 0 && !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
+    pub fn normalize_composer_selection(&mut self) {
+        let start =
+            Self::clamp_to_char_boundary(&self.composer_text, self.composer_selection.start);
+        let end = Self::clamp_to_char_boundary(&self.composer_text, self.composer_selection.end);
+        self.composer_selection = if start <= end { start..end } else { end..start };
+        if self.composer_selection.is_empty() {
+            self.composer_selection_reversed = false;
+        }
+        if let Some(ref marked) = self.composer_marked_range {
+            let ms = Self::clamp_to_char_boundary(&self.composer_text, marked.start);
+            let me = Self::clamp_to_char_boundary(&self.composer_text, marked.end);
+            self.composer_marked_range = (ms < me).then_some(ms..me);
+        }
+        self.composer_cursor = self.composer_selection_head();
+        self.composer_selected_all = !self.composer_text.is_empty()
+            && self.composer_selection == (0..self.composer_text.len());
+    }
+
+    pub fn composer_selection_head(&self) -> usize {
+        if self.composer_selection_reversed {
+            self.composer_selection.start
+        } else {
+            self.composer_selection.end
+        }
+    }
+
+    pub fn composer_selection_anchor(&self) -> usize {
+        if self.composer_selection_reversed {
+            self.composer_selection.end
+        } else {
+            self.composer_selection.start
+        }
+    }
+
+    pub fn composer_has_selection(&self) -> bool {
+        !self.composer_selection.is_empty()
+    }
+
+    pub fn composer_selected_text(&self) -> &str {
+        let start =
+            Self::clamp_to_char_boundary(&self.composer_text, self.composer_selection.start);
+        let end = Self::clamp_to_char_boundary(&self.composer_text, self.composer_selection.end);
+        if start < end {
+            &self.composer_text[start..end]
+        } else {
+            ""
+        }
+    }
+
+    fn push_composer_undo(&mut self) {
+        const MAX_UNDO: usize = 100;
+        let snap = (
+            self.composer_text.clone(),
+            self.composer_selection.clone(),
+            self.composer_selection_reversed,
+        );
+        if self
+            .composer_undo_stack
+            .last()
+            .is_some_and(|last| last.0 == snap.0)
         {
-            self.composer_cursor -= 1;
+            return;
         }
+        if self.composer_undo_stack.len() >= MAX_UNDO {
+            self.composer_undo_stack.remove(0);
+        }
+        self.composer_undo_stack.push(snap);
+        self.composer_redo_stack.clear();
+    }
+
+    pub fn composer_undo(&mut self) -> bool {
+        self.composer_marked_range = None;
+        self.composer_preferred_x = None;
+        let Some((prev_text, prev_sel, prev_rev)) = self.composer_undo_stack.pop() else {
+            return false;
+        };
+        self.composer_redo_stack.push((
+            self.composer_text.clone(),
+            self.composer_selection.clone(),
+            self.composer_selection_reversed,
+        ));
+        self.composer_text = prev_text;
+        self.composer_selection = prev_sel;
+        self.composer_selection_reversed = prev_rev;
+        self.normalize_composer_selection();
+        true
+    }
+
+    pub fn composer_redo(&mut self) -> bool {
+        self.composer_marked_range = None;
+        self.composer_preferred_x = None;
+        let Some((next_text, next_sel, next_rev)) = self.composer_redo_stack.pop() else {
+            return false;
+        };
+        self.composer_undo_stack.push((
+            self.composer_text.clone(),
+            self.composer_selection.clone(),
+            self.composer_selection_reversed,
+        ));
+        self.composer_text = next_text;
+        self.composer_selection = next_sel;
+        self.composer_selection_reversed = next_rev;
+        self.normalize_composer_selection();
+        true
+    }
+
+    pub fn composer_set_selection(&mut self, range: Range<usize>, reversed: bool) {
+        self.composer_preferred_x = None;
+        self.composer_selection = range;
+        self.composer_selection_reversed = reversed;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_move_to(&mut self, offset: usize, select: bool) {
+        self.composer_marked_range = None;
+        let clamped = Self::clamp_to_char_boundary(&self.composer_text, offset);
+        if select {
+            let anchor = self.composer_selection_anchor();
+            if clamped < anchor {
+                self.composer_selection = clamped..anchor;
+                self.composer_selection_reversed = true;
+            } else {
+                self.composer_selection = anchor..clamped;
+                self.composer_selection_reversed = false;
+            }
+        } else {
+            self.composer_selection = clamped..clamped;
+            self.composer_selection_reversed = false;
+        }
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_replace_range(&mut self, range_utf8: Option<Range<usize>>, text: &str) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        let target = match range_utf8 {
+            Some(r) => {
+                let s = Self::clamp_to_char_boundary(&self.composer_text, r.start);
+                let e = Self::clamp_to_char_boundary(&self.composer_text, r.end);
+                if s <= e { s..e } else { e..s }
+            }
+            None => self
+                .composer_marked_range
+                .take()
+                .unwrap_or_else(|| self.composer_selection.clone()),
+        };
+        self.composer_marked_range = None;
+        self.push_composer_undo();
+        self.composer_text.replace_range(target.clone(), text);
+        let new_pos = target.start + text.len();
+        self.composer_selection = new_pos..new_pos;
+        self.composer_selection_reversed = false;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_replace_and_mark(
+        &mut self,
+        range_utf8: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_rel_utf8: Option<Range<usize>>,
+    ) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        let had_marked = self.composer_marked_range.is_some();
+        let target = match range_utf8 {
+            Some(r) => {
+                let s = Self::clamp_to_char_boundary(&self.composer_text, r.start);
+                let e = Self::clamp_to_char_boundary(&self.composer_text, r.end);
+                if s <= e { s..e } else { e..s }
+            }
+            None => self
+                .composer_marked_range
+                .take()
+                .unwrap_or_else(|| self.composer_selection.clone()),
+        };
+        if !had_marked {
+            self.push_composer_undo();
+        }
+        self.composer_text.replace_range(target.clone(), new_text);
+        let start = target.start;
+        let end = start + new_text.len();
+        self.composer_marked_range = (!new_text.is_empty()).then_some(start..end);
+        if let Some(rel) = new_selected_rel_utf8 {
+            let s = (start + rel.start).min(end);
+            let e = (start + rel.end).min(end);
+            self.composer_selection = if s <= e { s..e } else { e..s };
+        } else {
+            self.composer_selection = end..end;
+        }
+        self.composer_selection_reversed = false;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_unmark(&mut self) {
+        self.composer_marked_range = None;
+        self.normalize_composer_selection();
     }
 
     pub fn composer_insert(&mut self, text: &str) {
-        if self.composer_selected_all {
-            self.composer_text.clear();
-            self.composer_cursor = 0;
-            self.composer_selected_all = false;
-        }
-        self.clamp_composer_cursor();
-        self.composer_text.insert_str(self.composer_cursor, text);
-        self.composer_cursor += text.len();
+        self.composer_replace_range(None, text);
     }
 
     pub fn composer_backspace(&mut self) {
-        if self.composer_selected_all {
-            self.composer_text.clear();
-            self.composer_cursor = 0;
-            self.composer_selected_all = false;
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        if !self.composer_selection.is_empty() {
+            let sel = self.composer_selection.clone();
+            self.push_composer_undo();
+            self.composer_text.drain(sel.clone());
+            self.composer_selection = sel.start..sel.start;
+            self.composer_selection_reversed = false;
+            self.normalize_composer_selection();
             return;
         }
-        self.clamp_composer_cursor();
-        if self.composer_cursor == 0 {
+        let cursor = self.composer_selection.start;
+        if cursor == 0 {
             return;
         }
-        let prev = prev_char_boundary(&self.composer_text, self.composer_cursor);
-        self.composer_text.drain(prev..self.composer_cursor);
-        self.composer_cursor = prev;
+        let prev = prev_char_boundary(&self.composer_text, cursor);
+        self.push_composer_undo();
+        self.composer_text.drain(prev..cursor);
+        self.composer_selection = prev..prev;
+        self.normalize_composer_selection();
     }
 
     pub fn composer_delete_forward(&mut self) {
-        if self.composer_selected_all {
-            self.composer_text.clear();
-            self.composer_cursor = 0;
-            self.composer_selected_all = false;
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        if !self.composer_selection.is_empty() {
+            let sel = self.composer_selection.clone();
+            self.push_composer_undo();
+            self.composer_text.drain(sel.clone());
+            self.composer_selection = sel.start..sel.start;
+            self.composer_selection_reversed = false;
+            self.normalize_composer_selection();
             return;
         }
-        self.clamp_composer_cursor();
-        if self.composer_cursor >= self.composer_text.len() {
+        let cursor = self.composer_selection.end;
+        if cursor >= self.composer_text.len() {
             return;
         }
-        let next = next_char_boundary(&self.composer_text, self.composer_cursor);
-        self.composer_text.drain(self.composer_cursor..next);
+        let next = next_char_boundary(&self.composer_text, cursor);
+        self.push_composer_undo();
+        self.composer_text.drain(cursor..next);
+        self.normalize_composer_selection();
     }
 
     pub fn composer_delete_word_back(&mut self) {
-        if self.composer_selected_all {
-            self.composer_text.clear();
-            self.composer_cursor = 0;
-            self.composer_selected_all = false;
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        if !self.composer_selection.is_empty() {
+            self.composer_backspace();
             return;
         }
-        self.clamp_composer_cursor();
-        if self.composer_cursor == 0 {
+        let cursor = self.composer_selection.start;
+        if cursor == 0 {
             return;
         }
-        let mut pos = self.composer_cursor;
-        // Skip whitespace immediately left of cursor.
-        while pos > 0 {
-            let prev = prev_char_boundary(&self.composer_text, pos);
-            let ch = self.composer_text[prev..pos].chars().next().unwrap();
-            if ch.is_whitespace() {
-                pos = prev;
-            } else {
-                break;
-            }
+        let target = prev_word_boundary(&self.composer_text, cursor);
+        self.push_composer_undo();
+        self.composer_text.drain(target..cursor);
+        self.composer_selection = target..target;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_delete_word_forward(&mut self) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        if !self.composer_selection.is_empty() {
+            self.composer_delete_forward();
+            return;
         }
-        // Skip word characters left of cursor.
-        while pos > 0 {
-            let prev = prev_char_boundary(&self.composer_text, pos);
-            let ch = self.composer_text[prev..pos].chars().next().unwrap();
-            if !ch.is_whitespace() {
-                pos = prev;
-            } else {
-                break;
-            }
+        let cursor = self.composer_selection.end;
+        if cursor >= self.composer_text.len() {
+            return;
         }
-        self.composer_text.drain(pos..self.composer_cursor);
-        self.composer_cursor = pos;
+        let target = next_word_boundary(&self.composer_text, cursor);
+        self.push_composer_undo();
+        self.composer_text.drain(cursor..target);
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_delete_to_line_start(&mut self) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        if !self.composer_selection.is_empty() {
+            self.composer_backspace();
+            return;
+        }
+        let cursor = self.composer_selection.start;
+        if cursor == 0 {
+            return;
+        }
+        let line_start = line_start_offset(&self.composer_text, cursor);
+        let target = if line_start == cursor {
+            prev_char_boundary(&self.composer_text, cursor)
+        } else {
+            line_start
+        };
+        self.push_composer_undo();
+        self.composer_text.drain(target..cursor);
+        self.composer_selection = target..target;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_move_left_ext(&mut self, select: bool, by_word: bool) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        if !select && !self.composer_selection.is_empty() && !by_word {
+            let s = self.composer_selection.start;
+            self.composer_selection = s..s;
+            self.composer_selection_reversed = false;
+            self.normalize_composer_selection();
+            return;
+        }
+        let head = self.composer_selection_head();
+        let next = if by_word {
+            prev_word_boundary(&self.composer_text, head)
+        } else {
+            prev_char_boundary(&self.composer_text, head)
+        };
+        self.composer_move_to(next, select);
+    }
+
+    pub fn composer_move_right_ext(&mut self, select: bool, by_word: bool) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        if !select && !self.composer_selection.is_empty() && !by_word {
+            let e = self.composer_selection.end;
+            self.composer_selection = e..e;
+            self.composer_selection_reversed = false;
+            self.normalize_composer_selection();
+            return;
+        }
+        let head = self.composer_selection_head();
+        let next = if by_word {
+            next_word_boundary(&self.composer_text, head)
+        } else {
+            next_char_boundary(&self.composer_text, head)
+        };
+        self.composer_move_to(next, select);
     }
 
     pub fn composer_move_left(&mut self) {
-        if self.composer_selected_all {
-            self.composer_selected_all = false;
-            self.composer_cursor = 0;
-            return;
-        }
-        self.clamp_composer_cursor();
-        self.composer_cursor = prev_char_boundary(&self.composer_text, self.composer_cursor);
+        self.composer_move_left_ext(false, false);
     }
 
     pub fn composer_move_right(&mut self) {
-        if self.composer_selected_all {
-            self.composer_selected_all = false;
-            self.composer_cursor = self.composer_text.len();
-            return;
-        }
-        self.clamp_composer_cursor();
-        self.composer_cursor = next_char_boundary(&self.composer_text, self.composer_cursor);
+        self.composer_move_right_ext(false, false);
+    }
+
+    pub fn composer_move_line_start(&mut self, select: bool) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        let head = self.composer_selection_head();
+        let start = line_start_offset(&self.composer_text, head);
+        self.composer_move_to(start, select);
+    }
+
+    pub fn composer_move_line_end(&mut self, select: bool) {
+        self.normalize_composer_selection();
+        self.composer_preferred_x = None;
+        let head = self.composer_selection_head();
+        let end = line_end_offset(&self.composer_text, head);
+        self.composer_move_to(end, select);
     }
 
     pub fn composer_move_home(&mut self) {
-        self.composer_selected_all = false;
-        self.composer_cursor = 0;
+        self.composer_preferred_x = None;
+        self.composer_move_to(0, false);
     }
 
     pub fn composer_move_end(&mut self) {
-        self.composer_selected_all = false;
-        self.composer_cursor = self.composer_text.len();
+        self.composer_preferred_x = None;
+        let len = self.composer_text.len();
+        self.composer_move_to(len, false);
+    }
+
+    pub fn composer_move_doc_start(&mut self, select: bool) {
+        self.composer_preferred_x = None;
+        self.composer_move_to(0, select);
+    }
+
+    pub fn composer_move_doc_end(&mut self, select: bool) {
+        self.composer_preferred_x = None;
+        let len = self.composer_text.len();
+        self.composer_move_to(len, select);
     }
 
     pub fn composer_select_all(&mut self) {
-        if !self.composer_text.is_empty() {
-            self.composer_selected_all = true;
-            self.composer_cursor = self.composer_text.len();
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        let len = self.composer_text.len();
+        self.composer_selection = 0..len;
+        self.composer_selection_reversed = false;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_select_word_at(&mut self, offset: usize) {
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        let clamped = Self::clamp_to_char_boundary(&self.composer_text, offset);
+        let range = word_range_at(&self.composer_text, clamped);
+        self.composer_selection = range;
+        self.composer_selection_reversed = false;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_select_line_at(&mut self, offset: usize) {
+        self.composer_preferred_x = None;
+        self.composer_marked_range = None;
+        let clamped = Self::clamp_to_char_boundary(&self.composer_text, offset);
+        let start = line_start_offset(&self.composer_text, clamped);
+        let end = line_end_offset(&self.composer_text, clamped);
+        self.composer_selection = start..end;
+        self.composer_selection_reversed = false;
+        self.normalize_composer_selection();
+    }
+
+    pub fn composer_cut_selected(&mut self) -> Option<String> {
+        self.normalize_composer_selection();
+        if self.composer_selection.is_empty() {
+            return None;
         }
+        let sel = self.composer_selection.clone();
+        let cut = self.composer_text[sel.clone()].to_string();
+        self.push_composer_undo();
+        self.composer_text.drain(sel.clone());
+        self.composer_selection = sel.start..sel.start;
+        self.composer_selection_reversed = false;
+        self.composer_marked_range = None;
+        self.normalize_composer_selection();
+        Some(cut)
     }
 
     pub fn composer_clear(&mut self) -> String {
         self.composer_cursor = 0;
         self.composer_selected_all = false;
+        self.composer_selection = 0..0;
+        self.composer_selection_reversed = false;
+        self.composer_marked_range = None;
+        self.composer_selecting = false;
+        self.composer_scroll_y = 0.0;
+        self.composer_preferred_x = None;
+        self.composer_undo_stack.clear();
+        self.composer_redo_stack.clear();
         std::mem::take(&mut self.composer_text)
     }
 
@@ -2132,8 +2483,16 @@ impl WorkspaceState {
         self.composer_text = id
             .and_then(|sid| self.composer_drafts.get(&sid).cloned())
             .unwrap_or_default();
-        self.composer_cursor = self.composer_text.len();
-        self.composer_selected_all = false;
+        let len = self.composer_text.len();
+        self.composer_selection = len..len;
+        self.composer_selection_reversed = false;
+        self.composer_marked_range = None;
+        self.composer_selecting = false;
+        self.composer_scroll_y = 0.0;
+        self.composer_preferred_x = None;
+        self.composer_undo_stack.clear();
+        self.composer_redo_stack.clear();
+        self.normalize_composer_selection();
     }
 
     fn ensure_terminal_for_session(&mut self, id: SessionId) {
@@ -3256,6 +3615,162 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Word,
+    Cjk,
+    Punct,
+}
+
+fn classify_char(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Whitespace
+    } else if matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    ) {
+        CharClass::Cjk
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn prev_word_boundary(s: &str, mut pos: usize) -> usize {
+    pos = pos.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    // Skip any whitespace immediately left of cursor.
+    while pos > 0 {
+        let prev = prev_char_boundary(s, pos);
+        let ch = s[prev..pos].chars().next().unwrap();
+        if ch == '\n' || !ch.is_whitespace() {
+            break;
+        }
+        pos = prev;
+    }
+    if pos == 0 {
+        return 0;
+    }
+    let prev = prev_char_boundary(s, pos);
+    let ch = s[prev..pos].chars().next().unwrap();
+    if ch == '\n' {
+        return prev;
+    }
+    let target_class = classify_char(ch);
+    pos = prev;
+    while pos > 0 {
+        let p = prev_char_boundary(s, pos);
+        let c = s[p..pos].chars().next().unwrap();
+        if c == '\n' || classify_char(c) != target_class {
+            break;
+        }
+        pos = p;
+    }
+    pos
+}
+
+fn next_word_boundary(s: &str, mut pos: usize) -> usize {
+    pos = pos.min(s.len());
+    while pos < s.len() && !s.is_char_boundary(pos) {
+        pos += 1;
+    }
+    while pos < s.len() {
+        let next = next_char_boundary(s, pos);
+        let ch = s[pos..next].chars().next().unwrap();
+        if ch == '\n' || !ch.is_whitespace() {
+            break;
+        }
+        pos = next;
+    }
+    if pos >= s.len() {
+        return s.len();
+    }
+    let next = next_char_boundary(s, pos);
+    let ch = s[pos..next].chars().next().unwrap();
+    if ch == '\n' {
+        return next;
+    }
+    let target_class = classify_char(ch);
+    pos = next;
+    while pos < s.len() {
+        let n = next_char_boundary(s, pos);
+        let c = s[pos..n].chars().next().unwrap();
+        if c == '\n' || classify_char(c) != target_class {
+            break;
+        }
+        pos = n;
+    }
+    pos
+}
+
+fn word_range_at(s: &str, mut offset: usize) -> Range<usize> {
+    if s.is_empty() {
+        return 0..0;
+    }
+    offset = offset.min(s.len());
+    while offset > 0 && !s.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let pivot = if offset < s.len() {
+        offset
+    } else {
+        prev_char_boundary(s, offset)
+    };
+    let pivot_next = next_char_boundary(s, pivot);
+    let ch = s[pivot..pivot_next].chars().next().unwrap();
+    if ch == '\n' {
+        return pivot..pivot_next;
+    }
+    let cls = classify_char(ch);
+    let mut start = pivot;
+    while start > 0 {
+        let p = prev_char_boundary(s, start);
+        let c = s[p..start].chars().next().unwrap();
+        if c == '\n' || classify_char(c) != cls {
+            break;
+        }
+        start = p;
+    }
+    let mut end = pivot_next;
+    while end < s.len() {
+        let n = next_char_boundary(s, end);
+        let c = s[end..n].chars().next().unwrap();
+        if c == '\n' || classify_char(c) != cls {
+            break;
+        }
+        end = n;
+    }
+    start..end
+}
+
+fn line_start_offset(s: &str, mut offset: usize) -> usize {
+    offset = offset.min(s.len());
+    while offset > 0 && !s.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    s[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0)
+}
+
+fn line_end_offset(s: &str, mut offset: usize) -> usize {
+    offset = offset.min(s.len());
+    while offset > 0 && !s.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    s[offset..]
+        .find('\n')
+        .map(|rel| offset + rel)
+        .unwrap_or(s.len())
 }
 
 fn read_bounded_preview_text(path: &Path, max_bytes: u64, max_chars: usize) -> Option<String> {

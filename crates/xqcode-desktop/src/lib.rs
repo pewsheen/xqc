@@ -1,6 +1,8 @@
 pub mod app;
+pub mod composer_input;
 pub mod daemon_bridge;
 pub mod icons;
+pub mod markdown;
 pub mod state;
 pub mod terminal;
 pub mod theme;

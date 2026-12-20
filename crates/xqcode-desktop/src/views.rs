@@ -1,5 +1,7 @@
 use crate::app::{XqcodeApp, project_basename};
+use crate::composer_input::{ComposerTextElement, TextInputHandlerElement};
 use crate::icons;
+use crate::markdown;
 use crate::state::{
     CenterView, ContextMenuTarget, EffortLevel, ModelOption, PaneId, RightTab, SettingsTab,
     SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState, model_provider_group_label,
@@ -99,6 +101,13 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
 
     if app.state.command_palette_open {
         root = root.child(render_command_palette(app, cx));
+    }
+
+    if app.state.command_palette_open || app.state.renaming_session_id.is_some() {
+        root = root.child(TextInputHandlerElement::new(
+            cx.entity(),
+            app.focus_handle.clone(),
+        ));
     }
 
     root
@@ -7081,6 +7090,7 @@ fn render_gui_session_pane(
     } else {
         px(24.)
     };
+    let mono_font = app.resolved_terminal_font();
     let mut feed = div()
         .id(("chat-feed", pk))
         .flex_1()
@@ -7126,7 +7136,7 @@ fn render_gui_session_pane(
                     },
                 )
                 .children(blocks.into_iter().enumerate().map(|(idx, block)| match block {
-                    StreamBlock::Message(msg) => render_chat_message(msg, pk, idx, cx),
+                    StreamBlock::Message(msg) => render_chat_message(msg, &mono_font, pk, idx, cx),
                     StreamBlock::ToolGroup { id, items } => {
                         render_tool_group_accordion(app, pk, id, &items, idx, cx)
                     }
@@ -7162,6 +7172,7 @@ fn render_gui_session_pane(
                                 .when(!streaming_reply.is_empty(), |s| {
                                     s.child(render_assistant_markdown(
                                         &streaming_reply,
+                                        &mono_font,
                                         pk,
                                         999_999,
                                         cx,
@@ -7237,6 +7248,7 @@ fn render_gui_session_pane(
 
 fn render_chat_message(
     msg: &ChatMessage,
+    mono_font: &gpui::Font,
     pane_key: u64,
     idx: usize,
     cx: &mut Context<XqcodeApp>,
@@ -7261,11 +7273,17 @@ fn render_chat_message(
                     .text_size(px(13.5))
                     .line_height(relative(1.5))
                     .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(msg.content.clone()),
+                    .child(markdown::render_markdown(
+                        &msg.content,
+                        mono_font.clone(),
+                        pane_key.wrapping_add(0x5553_4552),
+                        idx,
+                        cx,
+                    )),
             )
             .into_any_element(),
         ChatRole::Assistant => {
-            render_assistant_markdown(&msg.content, pane_key, idx, cx).into_any_element()
+            render_assistant_markdown(&msg.content, mono_font, pane_key, idx, cx)
         }
         ChatRole::System => div()
             .w_full()
@@ -7277,7 +7295,13 @@ fn render_chat_message(
             .bg(rgb(theme::BG_SURFACE))
             .text_xs()
             .text_color(rgb(theme::TEXT_MUTED))
-            .child(msg.content.clone())
+            .child(markdown::render_markdown(
+                &msg.content,
+                mono_font.clone(),
+                pane_key.wrapping_add(0x5359_5354),
+                idx,
+                cx,
+            ))
             .into_any_element(),
         ChatRole::ApprovalRequest => div()
             .w_full()
@@ -7394,148 +7418,14 @@ fn render_tool_group_accordion(
     group.into_any_element()
 }
 
-enum MarkdownSegment {
-    Prose(String),
-    CodeBlock { lang: String, code: String },
-}
-
-fn parse_markdown_segments(text: &str) -> Vec<MarkdownSegment> {
-    let mut segments = Vec::new();
-    let mut prose_buf = String::new();
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_buf = String::new();
-
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            if !in_code {
-                if !prose_buf.trim().is_empty() {
-                    segments.push(MarkdownSegment::Prose(prose_buf.trim_end().to_string()));
-                    prose_buf.clear();
-                }
-                in_code = true;
-                code_lang = rest.trim().to_string();
-                code_buf.clear();
-            } else {
-                segments.push(MarkdownSegment::CodeBlock {
-                    lang: std::mem::take(&mut code_lang),
-                    code: code_buf.trim_end().to_string(),
-                });
-                code_buf.clear();
-                in_code = false;
-            }
-        } else if in_code {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-        } else {
-            prose_buf.push_str(line);
-            prose_buf.push('\n');
-        }
-    }
-
-    if in_code && !code_buf.trim().is_empty() {
-        segments.push(MarkdownSegment::CodeBlock {
-            lang: code_lang,
-            code: code_buf.trim_end().to_string(),
-        });
-    } else if !prose_buf.trim().is_empty() {
-        segments.push(MarkdownSegment::Prose(prose_buf.trim_end().to_string()));
-    }
-
-    segments
-}
-
 fn render_assistant_markdown(
     content: &str,
+    mono_font: &gpui::Font,
     pane_key: u64,
     msg_idx: usize,
     cx: &mut Context<XqcodeApp>,
-) -> impl IntoElement {
-    let segments = parse_markdown_segments(content);
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap_2p5()
-        .children(segments.into_iter().enumerate().map(|(s_idx, seg)| {
-            match seg {
-                MarkdownSegment::Prose(text) => div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .text_size(px(13.5))
-                    .line_height(relative(1.55))
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(text)
-                    .into_any_element(),
-                MarkdownSegment::CodeBlock { lang, code } => {
-                    let code_for_copy = code.clone();
-                    let header_label = if lang.is_empty() {
-                        "code".to_string()
-                    } else {
-                        lang
-                    };
-                    div()
-                        .w_full()
-                        .rounded(px(8.))
-                        .bg(rgb(theme::BG_CHROME))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_HAIRLINE))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .h(px(28.))
-                                .px_3()
-                                .border_b_1()
-                                .border_color(rgb(theme::BORDER_HAIRLINE))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .child(header_label),
-                                )
-                                .child(
-                                    div()
-                                        .id((
-                                            "copy-code",
-                                            pane_key.wrapping_add((msg_idx * 100 + s_idx) as u64),
-                                        ))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .text_size(px(11.))
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .hover(|s| {
-                                            s.bg(rgb(theme::BG_SURFACE))
-                                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.copy_text(code_for_copy.clone(), "code block", cx);
-                                        }))
-                                        .child("Copy"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_3()
-                                .py_2p5()
-                                .text_size(px(12.))
-                                .line_height(relative(1.45))
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(code),
-                        )
-                        .into_any_element()
-                }
-            }
-        }))
+) -> AnyElement {
+    markdown::render_markdown(content, mono_font.clone(), pane_key, msg_idx, cx)
 }
 
 // ---------------------------------------------------------------------------
@@ -7629,7 +7519,6 @@ fn render_composer_card(
     }
 
     let text = &app.state.composer_text;
-    let cursor = app.state.composer_cursor.min(text.len());
     let has_text = !text.trim().is_empty();
 
     let telemetry_note = session.and_then(|s| {
@@ -7645,22 +7534,38 @@ fn render_composer_card(
         }
     });
 
-    let (before, after) = if text.is_char_boundary(cursor) {
-        (&text[..cursor], &text[cursor..])
-    } else {
-        (text.as_str(), "")
-    };
     let party_on = session.is_some_and(|s| s.party_mode);
     let recording = app.state.voice_status.recording;
+    let placeholder = match session.map(|s| s.role) {
+        _ if party_on => PARTY_COMPOSER_PLACEHOLDER,
+        Some(SessionRole::Assistant) => {
+            "Ask Shepherd to create projects, orchestrate threads, broadcast to all agents, or recall shared memory…"
+        }
+        Some(SessionRole::Orchestrator) => {
+            "Direct the orchestrator, delegate tasks, or say \"emergency meeting\"…"
+        }
+        Some(SessionRole::Meeting) => "Ask status, blockers, or reassign tasks across the swarm…",
+        _ if session.is_none() && app.state.launch_as_orchestrator => {
+            "Describe a mission for the root orchestrator and its parallel child swarm…"
+        }
+        _ => "Describe a task or ask a question…",
+    };
+    let placeholder_color = if party_on {
+        rgb(theme::party_shimmer_color(app.anim_frame, 0)).into()
+    } else {
+        rgb(theme::TEXT_MUTED).into()
+    };
 
     div()
         .id(("composer-wrapper", pk))
         .w_full()
+        .min_w(px(0.))
         .relative()
         .child(
             div()
                 .id(("composer-card", pk))
                 .w_full()
+                .min_w(px(0.))
                 .rounded(px(12.))
                 .bg(rgb(theme::BG_ELEVATED))
                 .border_1()
@@ -7678,80 +7583,36 @@ fn render_composer_card(
                 .flex_col()
                 .gap_2p5()
                 .child(
-                    // Input field with visible cursor caret
+                    // Native CJK IME + multiline wrapping + mouse/keyboard selectable text input
                     div()
                         .id(("composer-input", pk))
-                        .min_h(px(46.))
-                        .max_h(px(160.))
-                        .overflow_y_scroll()
-                        .text_size(px(13.5))
-                        .line_height(relative(1.45))
-                        .child(if text.is_empty() {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .w(px(1.5))
-                                        .h(px(16.))
-                                        .bg(rgb(theme::ACCENT_BLUE))
-                                        .mr(px(1.)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .when(party_on, |el| {
-                                            el.text_color(rgb(theme::party_shimmer_color(
-                                                app.anim_frame,
-                                                0,
-                                            )))
-                                        })
-                                        .child(match session.map(|s| s.role) {
-                                            _ if party_on => PARTY_COMPOSER_PLACEHOLDER,
-                                            Some(SessionRole::Assistant) => {
-                                                "Ask Shepherd to create projects, orchestrate threads, broadcast to all agents, or recall shared memory…"
-                                            }
-                                            Some(SessionRole::Orchestrator) => {
-                                                "Direct the orchestrator, delegate tasks, or say \"emergency meeting\"…"
-                                            }
-                                            Some(SessionRole::Meeting) => {
-                                                "Ask status, blockers, or reassign tasks across the swarm…"
-                                            }
-                                            _ if session.is_none()
-                                                && app.state.launch_as_orchestrator =>
-                                            {
-                                                "Describe a mission for the root orchestrator and its parallel child swarm…"
-                                            }
-                                            _ => "Describe a task or ask a question…",
-                                        }),
-                                )
-                                .into_any_element()
-                        } else if app.state.composer_selected_all {
-                            div()
-                                .px_1()
-                                .rounded(px(3.))
-                                .bg(rgba(0x4c8bf540))
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(text.clone())
-                                .into_any_element()
-                        } else {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .when(!before.is_empty(), |el| el.child(before.to_string()))
-                                .child(
-                                    div()
-                                        .w(px(1.5))
-                                        .h(px(16.))
-                                        .bg(rgb(theme::ACCENT_BLUE)),
-                                )
-                                .when(!after.is_empty(), |el| el.child(after.to_string()))
-                                .into_any_element()
-                        }),
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .cursor_text()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev, window, cx| {
+                                this.on_composer_mouse_down(pane_id, ev, window, cx);
+                            }),
+                        )
+                        .on_scroll(cx.listener(|this, ev, _window, cx| {
+                            this.on_composer_scroll_wheel(ev, cx);
+                        }))
+                        .child(ComposerTextElement::new(
+                            cx.entity(),
+                            app.focus_handle.clone(),
+                            app.composer_layout.clone(),
+                            text.clone(),
+                            placeholder.to_string(),
+                            placeholder_color,
+                            app.state.composer_selection.clone(),
+                            app.state.composer_selection_reversed,
+                            app.state.composer_marked_range.clone(),
+                            app.composer_layout.borrow().scroll_y,
+                            app.composer_auto_scroll,
+                            is_focused,
+                        )),
                 )
                 .child(
                     // Quiet bottom control bar: Model & Effort popover button + Send
@@ -7793,18 +7654,13 @@ fn render_composer_card(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_model_menu(cx);
                                 }))
-                                .child(
-                                    div()
-                                        .w(px(6.))
-                                        .h(px(6.))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(rgb(if installed {
-                                            theme::provider_color(active_agent)
-                                        } else {
-                                            theme::STATUS_IDLE
-                                        })),
-                                )
+                                .child(div().w(px(6.)).h(px(6.)).flex_shrink_0().rounded_full().bg(
+                                    rgb(if installed {
+                                        theme::provider_color(active_agent)
+                                    } else {
+                                        theme::STATUS_IDLE
+                                    }),
+                                ))
                                 .child(
                                     div()
                                         .min_w(px(0.))
