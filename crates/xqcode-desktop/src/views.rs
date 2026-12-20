@@ -3,11 +3,11 @@ use crate::composer_input::{ComposerTextElement, TextInputHandlerElement};
 use crate::icons;
 use crate::markdown;
 use crate::state::{
-    CenterView, ContextMenuTarget, EffortLevel, ModelOption, PaneId, RightTab, SettingsTab,
-    SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState, model_provider_group_label,
-    quota_countdown_secs,
+    CenterView, ContextMenuTarget, EffortLevel, ModelOption, PaneId, ProjectEntry, RightTab,
+    SettingsTab, SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState,
+    model_provider_group_label, quota_countdown_secs,
 };
-use crate::theme::{self, CursorStyle, ModelGroupBy};
+use crate::theme::{self, CursorStyle, ModelGroupBy, ProjectGroup};
 use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, Context, FontStyle, FontWeight, MouseButton, SharedString, StyledText, canvas,
@@ -103,7 +103,7 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
         root = root.child(render_command_palette(app, cx));
     }
 
-    if app.state.command_palette_open || app.state.renaming_session_id.is_some() {
+    if app.state.command_palette_open || app.state.is_renaming() {
         root = root.child(TextInputHandlerElement::new(
             cx.entity(),
             app.focus_handle.clone(),
@@ -380,6 +380,14 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 .when(multi_pane, |el| {
                     el.child(render_sidebar_split_group_card(app, &split_entries, cx))
                 })
+                .when(!state.thread_groups.is_empty(), |el| {
+                    el.child(render_sidebar_thread_groups_section(
+                        app,
+                        selected_id,
+                        &split_grouped_ids,
+                        cx,
+                    ))
+                })
                 .child(
                     div()
                         .px_1p5()
@@ -416,215 +424,49 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                 .child("+"),
                         ),
                 )
-                .children(state.projects.iter().enumerate().map(|(p_idx, proj)| {
-                    let is_active_proj = proj.path == *active_ws;
-                    let proj_path_select = proj.path.clone();
-                    let proj_path_toggle = proj.path.clone();
-                    let proj_path_new = proj.path.clone();
-                    let proj_path_ctx = proj.path.clone();
-                    let all_root_sessions = state.root_sessions_for_project(&proj.path);
-                    let had_any_sessions = !all_root_sessions.is_empty();
-                    let root_sessions: Vec<&SessionInfo> = all_root_sessions
-                        .into_iter()
-                        .filter(|s| !split_grouped_ids.contains(&s.id))
-                        .collect();
-                    let initial = proj
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.to_ascii_uppercase().to_string())
-                        .unwrap_or_else(|| "P".to_string());
-                    let badge_bg = theme::project_avatar_color(&proj.name);
+                .children({
+                    let custom_grouped_ids = state.grouped_session_ids();
+                    let grouped_project_paths = state.grouped_project_paths();
+                    let mut project_blocks: Vec<AnyElement> = Vec::new();
 
-                    let mut section = div().flex().flex_col().gap_0p5().child(
-                        div()
-                            .id(("proj-row", p_idx))
-                            .h(px(30.))
-                            .px_1p5()
-                            .rounded(px(6.))
-                            .bg(
-                                if is_active_proj && selected_id.is_none() && is_new_agent_view {
-                                    rgb(theme::BG_SURFACE)
-                                } else {
-                                    rgba(0x00000000)
-                                },
-                            )
-                            .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev, _, cx| {
-                                    this.open_context_menu(
-                                        ev,
-                                        ContextMenuTarget::Project(proj_path_ctx.clone()),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        // Normal-sized crisp chevron (14px)
-                                        div()
-                                            .id(("proj-chev", p_idx))
-                                            .w(px(18.))
-                                            .h(px(20.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(14.))
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .hover(|s| {
-                                                s.bg(rgb(theme::BG_ELEVATED))
-                                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_project_collapsed(
-                                                    proj_path_toggle.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(if proj.collapsed { "▸" } else { "▾" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(19.))
-                                            .h(px(19.))
-                                            .rounded(px(5.))
-                                            .bg(rgb(badge_bg))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(initial),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("proj-name", p_idx))
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .text_size(px(13.))
-                                            .font_weight(if is_active_proj {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if is_active_proj {
-                                                rgb(theme::TEXT_PRIMARY)
-                                            } else {
-                                                rgb(theme::TEXT_SECONDARY)
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select_project(proj_path_select.clone(), cx);
-                                            }))
-                                            .child(proj.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                // `+` creates a new agent (Chat or Terminal) pre-attached to this project
-                                div()
-                                    .id(("proj-new", p_idx))
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(13.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .hover(|s| {
-                                        s.bg(rgb(theme::BG_ELEVATED))
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_new_thread_in_project(proj_path_new.clone(), cx);
-                                    }))
-                                    .child("+"),
-                            ),
-                    );
-
-                    if !proj.collapsed {
-                        if root_sessions.is_empty() {
-                            section = section.child(
-                                div()
-                                    .pl(px(28.))
-                                    .pr_2()
-                                    .py_0p5()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(if had_any_sessions && multi_pane {
-                                        "In Split View"
-                                    } else {
-                                        "No threads yet"
-                                    }),
-                            );
-                        } else {
-                            for (s_idx, root_sess) in root_sessions.into_iter().enumerate() {
-                                let children: Vec<&SessionInfo> = state
-                                    .child_sessions_of(root_sess.id)
-                                    .into_iter()
-                                    .filter(|c| !split_grouped_ids.contains(&c.id))
-                                    .collect();
-                                let child_count = children.len();
-                                let is_collapsed = state.is_parent_collapsed(root_sess.id);
-                                let base_idx = p_idx * 10_000 + s_idx * 100;
-                                section = section.child(render_sidebar_thread_row(
-                                    app,
-                                    root_sess,
-                                    selected_id == Some(root_sess.id),
-                                    base_idx,
-                                    false,
-                                    child_count,
-                                    is_collapsed,
-                                    cx,
-                                ));
-                                if child_count > 0 && !is_collapsed {
-                                    let mut child_group = div()
-                                        .ml(px(30.))
-                                        .pl(px(8.))
-                                        .border_l_1()
-                                        .border_color(rgb(theme::BORDER_HAIRLINE))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5();
-                                    for (c_idx, child_sess) in children.into_iter().enumerate() {
-                                        child_group = child_group.child(render_sidebar_thread_row(
-                                            app,
-                                            child_sess,
-                                            selected_id == Some(child_sess.id),
-                                            base_idx + c_idx + 1,
-                                            true,
-                                            0,
-                                            false,
-                                            cx,
-                                        ));
-                                    }
-                                    section = section.child(child_group);
-                                }
-                            }
-                        }
+                    for (pg_idx, pgroup) in state.project_groups.iter().enumerate() {
+                        project_blocks.push(render_sidebar_project_group_card(
+                            app,
+                            pgroup,
+                            pg_idx,
+                            active_ws,
+                            selected_id,
+                            is_new_agent_view,
+                            multi_pane,
+                            &split_grouped_ids,
+                            &custom_grouped_ids,
+                            cx,
+                        ));
                     }
 
-                    section
-                }))
+                    for (p_idx, proj) in state.projects.iter().enumerate() {
+                        let norm = proj.path.trim_end_matches('/').to_string();
+                        if grouped_project_paths.contains(&norm)
+                            || grouped_project_paths.contains(&proj.path)
+                        {
+                            continue;
+                        }
+                        project_blocks.push(render_sidebar_project_section(
+                            app,
+                            proj,
+                            p_idx,
+                            active_ws,
+                            selected_id,
+                            is_new_agent_view,
+                            multi_pane,
+                            &split_grouped_ids,
+                            &custom_grouped_ids,
+                            false,
+                            cx,
+                        ));
+                    }
+                    project_blocks
+                })
                 .child(render_orphan_sessions_section(app, selected_id, cx))
                 .child(
                     div()
@@ -648,6 +490,9 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         .child("+ Open folder…"),
                 ),
         )
+        .when(state.has_multi_selection(), |el| {
+            el.child(render_sidebar_multi_select_bar(app, cx))
+        })
         .child(
             // 42px Footer Strip: daemon status, Mega Mode pill, Settings icon, Cmd+K
             div()
@@ -770,6 +615,878 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         ),
                 ),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_project_section(
+    app: &XqcodeApp,
+    proj: &ProjectEntry,
+    p_idx: usize,
+    active_ws: &str,
+    selected_id: Option<Uuid>,
+    is_new_agent_view: bool,
+    multi_pane: bool,
+    split_grouped_ids: &std::collections::HashSet<Uuid>,
+    custom_grouped_ids: &std::collections::HashSet<Uuid>,
+    indented: bool,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let state = &app.state;
+    let is_active_proj = proj.path == active_ws;
+    let is_multi_selected = state.multi_selected_projects.contains(&proj.path);
+    let proj_path_select = proj.path.clone();
+    let proj_path_row_click = proj.path.clone();
+    let proj_path_toggle = proj.path.clone();
+    let proj_path_new = proj.path.clone();
+    let proj_path_ctx = proj.path.clone();
+    let all_root_sessions = state.root_sessions_for_project(&proj.path);
+    let had_any_sessions = !all_root_sessions.is_empty();
+    let root_sessions: Vec<&SessionInfo> = all_root_sessions
+        .into_iter()
+        .filter(|s| !split_grouped_ids.contains(&s.id) && !custom_grouped_ids.contains(&s.id))
+        .collect();
+    let initial = proj
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "P".to_string());
+    let badge_bg = theme::project_avatar_color(&proj.name);
+
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .when(indented, |el| el.pl_2())
+        .child(
+            div()
+                .id(("proj-row", p_idx))
+                .h(px(30.))
+                .px_1p5()
+                .rounded(px(6.))
+                .bg(if is_multi_selected {
+                    rgba(0x4c8bf526)
+                } else if is_active_proj && selected_id.is_none() && is_new_agent_view {
+                    rgb(theme::BG_SURFACE)
+                } else {
+                    rgba(0x00000000)
+                })
+                .when(is_multi_selected, |el| {
+                    el.border_1().border_color(rgb(theme::BORDER_FOCUS))
+                })
+                .when(!is_multi_selected, |el| {
+                    el.hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                    this.handle_sidebar_project_click(
+                        proj_path_row_click.clone(),
+                        ev.modifiers(),
+                        cx,
+                    );
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev, _, cx| {
+                        this.on_sidebar_project_right_click(proj_path_ctx.clone(), ev, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .when(is_multi_selected, |el| {
+                            el.child(
+                                div()
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .rounded(px(4.))
+                                    .flex_shrink_0()
+                                    .bg(rgb(theme::ACCENT_BLUE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::BTN_PRIMARY_FG))
+                                    .child("✓"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("proj-chev", p_idx))
+                                .w(px(18.))
+                                .h(px(20.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_ELEVATED))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_project_collapsed(proj_path_toggle.clone(), cx);
+                                }))
+                                .child(if proj.collapsed { "▸" } else { "▾" }),
+                        )
+                        .child(
+                            div()
+                                .w(px(19.))
+                                .h(px(19.))
+                                .rounded(px(5.))
+                                .bg(rgb(badge_bg))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(initial),
+                        )
+                        .child(
+                            div()
+                                .id(("proj-name", p_idx))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(if is_active_proj || is_multi_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_active_proj || is_multi_selected {
+                                    rgb(theme::TEXT_PRIMARY)
+                                } else {
+                                    rgb(theme::TEXT_SECONDARY)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.handle_sidebar_project_click(
+                                        proj_path_select.clone(),
+                                        ev.modifiers(),
+                                        cx,
+                                    );
+                                }))
+                                .child(proj.name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("proj-new", p_idx))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .hover(|s| {
+                            s.bg(rgb(theme::BG_ELEVATED))
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.start_new_thread_in_project(proj_path_new.clone(), cx);
+                        }))
+                        .child("+"),
+                ),
+        );
+
+    if !proj.collapsed {
+        if root_sessions.is_empty() {
+            section = section.child(
+                div()
+                    .pl(px(28.))
+                    .pr_2()
+                    .py_0p5()
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(if had_any_sessions && multi_pane {
+                        "In Split View"
+                    } else if had_any_sessions {
+                        "In Group"
+                    } else {
+                        "No threads yet"
+                    }),
+            );
+        } else {
+            for (s_idx, root_sess) in root_sessions.into_iter().enumerate() {
+                let children: Vec<&SessionInfo> = state
+                    .child_sessions_of(root_sess.id)
+                    .into_iter()
+                    .filter(|c| {
+                        !split_grouped_ids.contains(&c.id) && !custom_grouped_ids.contains(&c.id)
+                    })
+                    .collect();
+                let child_count = children.len();
+                let is_collapsed = state.is_parent_collapsed(root_sess.id);
+                let base_idx = p_idx * 10_000 + s_idx * 100;
+                section = section.child(render_sidebar_thread_row(
+                    app,
+                    root_sess,
+                    selected_id == Some(root_sess.id),
+                    base_idx,
+                    false,
+                    child_count,
+                    is_collapsed,
+                    cx,
+                ));
+                if child_count > 0 && !is_collapsed {
+                    let mut child_group = div()
+                        .ml(px(30.))
+                        .pl(px(8.))
+                        .border_l_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5();
+                    for (c_idx, child_sess) in children.into_iter().enumerate() {
+                        child_group = child_group.child(render_sidebar_thread_row(
+                            app,
+                            child_sess,
+                            selected_id == Some(child_sess.id),
+                            base_idx + c_idx + 1,
+                            true,
+                            0,
+                            false,
+                            cx,
+                        ));
+                    }
+                    section = section.child(child_group);
+                }
+            }
+        }
+    }
+
+    section.into_any_element()
+}
+
+fn render_sidebar_thread_groups_section(
+    app: &XqcodeApp,
+    selected_id: Option<Uuid>,
+    split_grouped_ids: &std::collections::HashSet<Uuid>,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let state = &app.state;
+    let mut container = div().flex().flex_col().gap_1p5().child(
+        div()
+            .px_1p5()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::TEXT_MUTED))
+            .child("GROUPS"),
+    );
+
+    for (g_idx, group) in state.thread_groups.iter().enumerate() {
+        let members: Vec<&SessionInfo> = group
+            .session_ids
+            .iter()
+            .filter_map(|raw| Uuid::parse_str(raw).ok())
+            .filter(|sid| !split_grouped_ids.contains(sid))
+            .filter_map(|sid| state.session_by_id(sid))
+            .collect();
+        let total_live = state.thread_group_session_ids(&group.id).len();
+        let is_renaming = state.renaming_group_id.as_deref() == Some(group.id.as_str());
+        let rename_draft = state.rename_draft.clone();
+        let gid_toggle = group.id.clone();
+        let gid_ctx = group.id.clone();
+        let gid_rename = group.id.clone();
+        let gid_split = group.id.clone();
+
+        let mut card = div()
+            .id(("thread-group-card", g_idx))
+            .w_full()
+            .p_1()
+            .rounded(px(8.))
+            .bg(rgb(theme::BG_SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER_HAIRLINE))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .id(("thread-group-hdr", g_idx))
+                    .h(px(26.))
+                    .px_1p5()
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            if ev.click_count >= 2 {
+                                window.focus(&this.focus_handle, cx);
+                                this.start_rename_group(gid_rename.clone(), cx);
+                            }
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.renaming_group_id.as_deref() == Some(gid_toggle.as_str()) {
+                            return;
+                        }
+                        this.toggle_thread_group_collapsed(gid_toggle.clone(), cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev, _, cx| {
+                            this.open_context_menu(
+                                ev,
+                                ContextMenuTarget::ThreadGroup(gid_ctx.clone()),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(if group.collapsed { "▸" } else { "▾" }),
+                            )
+                            .child(if is_renaming {
+                                render_inline_rename_field(&rename_draft)
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(group.name.clone())
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("thread-group-split", g_idx))
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::BG_ELEVATED))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(theme::BG_CANVAS))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let sids = this.state.thread_group_session_ids(&gid_split);
+                                        this.open_sessions_in_split_group(sids, cx);
+                                    }))
+                                    .child("Split"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::BG_CHROME))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(format!("{total_live}")),
+                            ),
+                    ),
+            );
+
+        if !group.collapsed {
+            if members.is_empty() {
+                card = card.child(
+                    div()
+                        .pl(px(22.))
+                        .py_0p5()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("In Split View"),
+                );
+            } else {
+                for (m_idx, sess) in members.into_iter().enumerate() {
+                    card = card.child(render_sidebar_thread_row(
+                        app,
+                        sess,
+                        selected_id == Some(sess.id),
+                        700_000 + g_idx * 1000 + m_idx,
+                        true,
+                        0,
+                        false,
+                        cx,
+                    ));
+                }
+            }
+        }
+        container = container.child(card);
+    }
+
+    container.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_project_group_card(
+    app: &XqcodeApp,
+    group: &ProjectGroup,
+    pg_idx: usize,
+    active_ws: &str,
+    selected_id: Option<Uuid>,
+    is_new_agent_view: bool,
+    multi_pane: bool,
+    split_grouped_ids: &std::collections::HashSet<Uuid>,
+    custom_grouped_ids: &std::collections::HashSet<Uuid>,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let state = &app.state;
+    let is_renaming = state.renaming_group_id.as_deref() == Some(group.id.as_str());
+    let rename_draft = state.rename_draft.clone();
+    let gid_toggle = group.id.clone();
+    let gid_ctx = group.id.clone();
+    let gid_rename = group.id.clone();
+
+    let member_projects: Vec<(usize, &ProjectEntry)> = group
+        .project_paths
+        .iter()
+        .filter_map(|p| {
+            let norm = p.trim_end_matches('/');
+            state
+                .projects
+                .iter()
+                .enumerate()
+                .find(|(_, pr)| pr.path.trim_end_matches('/') == norm)
+        })
+        .collect();
+    let member_count = member_projects.len();
+
+    let mut card = div()
+        .id(("project-group-card", pg_idx))
+        .w_full()
+        .p_1()
+        .rounded(px(8.))
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(rgb(theme::BORDER_HAIRLINE))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .id(("project-group-hdr", pg_idx))
+                .h(px(26.))
+                .px_1p5()
+                .rounded(px(5.))
+                .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        if ev.click_count >= 2 {
+                            window.focus(&this.focus_handle, cx);
+                            this.start_rename_group(gid_rename.clone(), cx);
+                        }
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.state.renaming_group_id.as_deref() == Some(gid_toggle.as_str()) {
+                        return;
+                    }
+                    this.toggle_project_group_collapsed(gid_toggle.clone(), cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev, _, cx| {
+                        this.open_context_menu(
+                            ev,
+                            ContextMenuTarget::ProjectGroup(gid_ctx.clone()),
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child(if group.collapsed { "▸" } else { "▾" }),
+                        )
+                        .child(if is_renaming {
+                            render_inline_rename_field(&rename_draft)
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(group.name.clone())
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme::BG_CHROME))
+                        .text_size(px(9.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(format!("{member_count}")),
+                ),
+        );
+
+    if !group.collapsed {
+        for (p_idx, proj) in member_projects {
+            card = card.child(render_sidebar_project_section(
+                app,
+                proj,
+                p_idx,
+                active_ws,
+                selected_id,
+                is_new_agent_view,
+                multi_pane,
+                split_grouped_ids,
+                custom_grouped_ids,
+                true,
+                cx,
+            ));
+        }
+    }
+
+    card.into_any_element()
+}
+
+fn render_sidebar_multi_select_bar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> AnyElement {
+    let thread_count = app.state.multi_selected_sessions.len();
+    let project_count = app.state.multi_selected_projects.len();
+
+    if thread_count > 0 {
+        let label = if thread_count == 1 {
+            "1 thread selected".to_string()
+        } else {
+            format!("{thread_count} threads selected")
+        };
+        let sids_split = app.state.multi_selected_sessions_ordered();
+        let sids_remove = sids_split.clone();
+        return div()
+            .id("sidebar-multi-select-bar")
+            .px_2p5()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_FOCUS))
+            .bg(rgb(theme::BG_SURFACE))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id("btn-multi-clear")
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .hover(|s| {
+                                s.bg(rgb(theme::BG_ELEVATED))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_multi_selection(cx);
+                            }))
+                            .child("Clear"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("btn-multi-group-threads")
+                            .flex_1()
+                            .h(px(24.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .hover(|s| s.border_color(rgb(theme::BORDER_FOCUS)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.group_selected_sessions(cx);
+                            }))
+                            .child("Group"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-multi-split-threads")
+                            .flex_1()
+                            .h(px(24.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .hover(|s| s.border_color(rgb(theme::BORDER_FOCUS)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_sessions_in_split_group(sids_split.clone(), cx);
+                            }))
+                            .child("Split"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-multi-remove-threads")
+                            .flex_1()
+                            .h(px(24.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::DIFF_DEL_BG))
+                            .border_1()
+                            .border_color(rgb(theme::STATUS_ERROR))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::STATUS_ERROR))
+                            .hover(|s| s.bg(rgba(0xf8717133)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_sessions_batch(sids_remove.clone(), cx);
+                            }))
+                            .child("Remove"),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    if project_count > 0 {
+        let label = if project_count == 1 {
+            "1 project selected".to_string()
+        } else {
+            format!("{project_count} projects selected")
+        };
+        let selected_paths = app.state.multi_selected_projects_ordered();
+        let any_expanded = app
+            .state
+            .projects
+            .iter()
+            .any(|p| app.state.multi_selected_projects.contains(&p.path) && !p.collapsed);
+        let collapse_target = any_expanded;
+        let paths_toggle = selected_paths.clone();
+        let paths_remove = selected_paths;
+        return div()
+            .id("sidebar-multi-select-bar")
+            .px_2p5()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_FOCUS))
+            .bg(rgb(theme::BG_SURFACE))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id("btn-multi-clear")
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .hover(|s| {
+                                s.bg(rgb(theme::BG_ELEVATED))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_multi_selection(cx);
+                            }))
+                            .child("Clear"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("btn-multi-group-projects")
+                            .flex_1()
+                            .h(px(24.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .hover(|s| s.border_color(rgb(theme::BORDER_FOCUS)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.group_selected_projects(cx);
+                            }))
+                            .child("Group"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-multi-toggle-projects")
+                            .flex_1()
+                            .h(px(24.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .hover(|s| s.border_color(rgb(theme::BORDER_FOCUS)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_projects_collapsed_batch(
+                                    paths_toggle.clone(),
+                                    collapse_target,
+                                    cx,
+                                );
+                            }))
+                            .child(if collapse_target {
+                                "Collapse"
+                            } else {
+                                "Expand"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-multi-remove-projects")
+                            .flex_1()
+                            .h(px(24.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::DIFF_DEL_BG))
+                            .border_1()
+                            .border_color(rgb(theme::STATUS_ERROR))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::STATUS_ERROR))
+                            .hover(|s| s.bg(rgba(0xf8717133)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_projects_batch(paths_remove.clone(), cx);
+                            }))
+                            .child("Remove"),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    div().into_any_element()
 }
 
 fn render_sidebar_split_group_card(
@@ -1086,12 +1803,14 @@ fn render_orphan_sessions_section(
     let known_paths: std::collections::HashSet<&str> =
         app.state.projects.iter().map(|p| p.path.as_str()).collect();
     let split_grouped_ids = app.state.split_grouped_session_ids();
+    let custom_grouped_ids = app.state.grouped_session_ids();
     let orphans: Vec<&SessionInfo> = app
         .state
         .sessions
         .iter()
         .filter(|s| s.role != SessionRole::Assistant)
         .filter(|s| !split_grouped_ids.contains(&s.id))
+        .filter(|s| !custom_grouped_ids.contains(&s.id))
         .filter(|s| !known_paths.contains(s.workspace_path.as_str()))
         .collect();
 
@@ -1229,6 +1948,7 @@ fn render_sidebar_thread_row(
     let sid_kill = sess.id;
     let sid_ctx = sess.id;
     let sid_toggle = sess.id;
+    let is_multi_selected = app.state.multi_selected_sessions.contains(&sid);
     let is_renaming = app.state.renaming_session_id == Some(sid);
     let rename_draft = app.state.rename_draft.clone();
     let is_drag_source =
@@ -1272,12 +1992,17 @@ fn render_sidebar_thread_row(
         .pr_2()
         .pl(left_pad)
         .rounded(px(6.))
-        .bg(if is_selected {
+        .bg(if is_multi_selected {
+            rgba(0x4c8bf526)
+        } else if is_selected {
             rgb(theme::BG_ELEVATED)
         } else {
             rgba(0x00000000)
         })
-        .when(!is_selected, |el| {
+        .when(is_multi_selected, |el| {
+            el.border_1().border_color(rgb(theme::BORDER_FOCUS))
+        })
+        .when(!is_selected && !is_multi_selected, |el| {
             el.hover(|s| s.bg(rgb(theme::BG_SURFACE)))
         })
         .when(is_drag_source, |el| el.opacity(0.55))
@@ -1310,16 +2035,13 @@ fn render_sidebar_thread_row(
                 this.on_sidebar_thread_mouse_move(sid, ev, cx);
             }))
         })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if this.state.renaming_session_id == Some(sid) {
-                return;
-            }
-            this.select_session(sid, cx);
+        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+            this.handle_sidebar_thread_click(sid, ev.modifiers(), cx);
         }))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev, _, cx| {
-                this.open_context_menu(ev, ContextMenuTarget::Thread(sid_ctx), cx);
+                this.on_sidebar_thread_right_click(sid_ctx, ev, cx);
             }),
         )
         .child(
@@ -1330,6 +2052,23 @@ fn render_sidebar_thread_row(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .when(is_multi_selected, |el| {
+                    el.child(
+                        div()
+                            .w(px(14.))
+                            .h(px(14.))
+                            .rounded(px(4.))
+                            .flex_shrink_0()
+                            .bg(rgb(theme::ACCENT_BLUE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::BTN_PRIMARY_FG))
+                            .child("✓"),
+                    )
+                })
                 .when(has_children, |el| {
                     el.child(
                         div()
@@ -1604,6 +2343,24 @@ fn render_sidebar_context_menu(
                     }),
                 ),
                 context_menu_item(
+                    "ctx-thread-multiselect",
+                    if app.state.multi_selected_sessions.contains(&sid) {
+                        "Remove from Selection"
+                    } else {
+                        "Add to Selection (⌘-Click)"
+                    },
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.state.multi_selected_sessions.contains(&sid) {
+                            this.state.toggle_multi_select_session(sid);
+                            this.state.close_popovers();
+                            cx.notify();
+                        } else {
+                            this.add_thread_to_multi_select(sid, cx);
+                        }
+                    }),
+                ),
+                context_menu_item(
                     "ctx-open-split-right",
                     "Open in Split Right",
                     false,
@@ -1767,8 +2524,148 @@ fn render_sidebar_context_menu(
             ));
             list
         }
+        ContextMenuTarget::MultiThreads(sids) => {
+            let sids = sids.clone();
+            let count = sids.len();
+            let split_count = count.min(4);
+            vec![
+                context_menu_item(
+                    "ctx-multi-threads-group",
+                    format!("Group {count} Threads"),
+                    false,
+                    {
+                        let ids = sids.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.group_sessions(ids.clone(), cx);
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-multi-threads-split",
+                    format!("Open {split_count} in Split View"),
+                    false,
+                    {
+                        let ids = sids.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_sessions_in_split_group(ids.clone(), cx);
+                        })
+                    },
+                ),
+                context_menu_divider(),
+                context_menu_item(
+                    "ctx-multi-threads-party-on",
+                    format!("Enable Party Mode ({count})"),
+                    false,
+                    {
+                        let ids = sids.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_sessions_party_mode_batch(ids.clone(), true, cx);
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-multi-threads-party-off",
+                    format!("Disable Party Mode ({count})"),
+                    false,
+                    {
+                        let ids = sids.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_sessions_party_mode_batch(ids.clone(), false, cx);
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-multi-threads-km-ofa",
+                    format!("Knowledge: One-for-All ({count})"),
+                    false,
+                    {
+                        let ids = sids.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_sessions_knowledge_mode_batch(
+                                ids.clone(),
+                                KnowledgeMode::OneForAll,
+                                cx,
+                            );
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-multi-threads-km-own",
+                    format!("Knowledge: Own ({count})"),
+                    false,
+                    {
+                        let ids = sids.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_sessions_knowledge_mode_batch(
+                                ids.clone(),
+                                KnowledgeMode::Own,
+                                cx,
+                            );
+                        })
+                    },
+                ),
+                context_menu_divider(),
+                context_menu_item(
+                    "ctx-multi-threads-clear",
+                    "Clear Selection (Esc)",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_popovers();
+                        this.clear_multi_selection(cx);
+                    }),
+                ),
+                context_menu_item(
+                    "ctx-multi-threads-remove",
+                    format!("Close & Remove {count} Threads"),
+                    true,
+                    {
+                        let ids = sids.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_sessions_batch(ids.clone(), cx);
+                        })
+                    },
+                ),
+            ]
+        }
+        ContextMenuTarget::ThreadGroup(group_id) => {
+            let gid = group_id.clone();
+            vec![
+                context_menu_item("ctx-tgroup-split", "Open All in Split View", false, {
+                    let g = gid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        let sids = this.state.thread_group_session_ids(&g);
+                        this.open_sessions_in_split_group(sids, cx);
+                    })
+                }),
+                context_menu_item("ctx-tgroup-rename", "Rename Group…", false, {
+                    let g = gid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.start_rename_group(g.clone(), cx);
+                    })
+                }),
+                context_menu_item("ctx-tgroup-ungroup", "Ungroup Threads", false, {
+                    let g = gid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.ungroup_thread_group(g.clone(), cx);
+                    })
+                }),
+                context_menu_divider(),
+                context_menu_item(
+                    "ctx-tgroup-close-all",
+                    "Close All Threads in Group",
+                    true,
+                    {
+                        let g = gid.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_thread_group_sessions(g.clone(), cx);
+                        })
+                    },
+                ),
+            ]
+        }
         ContextMenuTarget::Project(path) => {
             let path = path.clone();
+            let is_selected_multi = app.state.multi_selected_projects.contains(&path);
             vec![
                 context_menu_item("ctx-proj-new-agent", "New Agent in Project", false, {
                     let p = path.clone();
@@ -1776,6 +2673,27 @@ fn render_sidebar_context_menu(
                         this.open_new_agent(Some(p.clone()), SessionMode::Gui, cx);
                     })
                 }),
+                context_menu_item(
+                    "ctx-proj-multiselect",
+                    if is_selected_multi {
+                        "Remove from Selection"
+                    } else {
+                        "Add to Selection (⌘-Click)"
+                    },
+                    false,
+                    {
+                        let p = path.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            if this.state.multi_selected_projects.contains(&p) {
+                                this.state.toggle_multi_select_project(&p);
+                                this.state.close_popovers();
+                                cx.notify();
+                            } else {
+                                this.add_project_to_multi_select(p.clone(), cx);
+                            }
+                        })
+                    },
+                ),
                 context_menu_item("ctx-proj-new-swarm", "New Orchestrator Swarm", false, {
                     let p = path.clone();
                     cx.listener(move |this, _, _, cx| {
@@ -1821,6 +2739,133 @@ fn render_sidebar_context_menu(
                         this.remove_project_from_sidebar(p.clone(), cx);
                     })
                 }),
+            ]
+        }
+        ContextMenuTarget::MultiProjects(paths) => {
+            let paths = paths.clone();
+            let count = paths.len();
+            vec![
+                context_menu_item(
+                    "ctx-multi-proj-group",
+                    format!("Group {count} Projects"),
+                    false,
+                    {
+                        let ps = paths.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.group_projects(ps.clone(), cx);
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-multi-proj-collapse",
+                    format!("Collapse {count} Projects"),
+                    false,
+                    {
+                        let ps = paths.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_projects_collapsed_batch(ps.clone(), true, cx);
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-multi-proj-expand",
+                    format!("Expand {count} Projects"),
+                    false,
+                    {
+                        let ps = paths.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_projects_collapsed_batch(ps.clone(), false, cx);
+                        })
+                    },
+                ),
+                context_menu_divider(),
+                context_menu_item(
+                    "ctx-multi-proj-close-threads",
+                    format!("Close All Threads in {count} Projects"),
+                    false,
+                    {
+                        let ps = paths.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_threads_in_projects_batch(ps.clone(), cx);
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-multi-proj-clear",
+                    "Clear Selection (Esc)",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_popovers();
+                        this.clear_multi_selection(cx);
+                    }),
+                ),
+                context_menu_divider(),
+                context_menu_item(
+                    "ctx-multi-proj-remove",
+                    format!("Remove {count} Projects from Sidebar"),
+                    true,
+                    {
+                        let ps = paths.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_projects_batch(ps.clone(), cx);
+                        })
+                    },
+                ),
+            ]
+        }
+        ContextMenuTarget::ProjectGroup(group_id) => {
+            let gid = group_id.clone();
+            vec![
+                context_menu_item("ctx-pgroup-rename", "Rename Group…", false, {
+                    let g = gid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.start_rename_group(g.clone(), cx);
+                    })
+                }),
+                context_menu_item("ctx-pgroup-expand-all", "Expand All Projects", false, {
+                    let g = gid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        let ps = this.state.project_group_paths(&g);
+                        this.set_projects_collapsed_batch(ps, false, cx);
+                    })
+                }),
+                context_menu_item("ctx-pgroup-collapse-all", "Collapse All Projects", false, {
+                    let g = gid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        let ps = this.state.project_group_paths(&g);
+                        this.set_projects_collapsed_batch(ps, true, cx);
+                    })
+                }),
+                context_menu_item("ctx-pgroup-ungroup", "Ungroup Projects", false, {
+                    let g = gid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.ungroup_project_group(g.clone(), cx);
+                    })
+                }),
+                context_menu_divider(),
+                context_menu_item(
+                    "ctx-pgroup-close-threads",
+                    "Close All Threads in Group",
+                    false,
+                    {
+                        let g = gid.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            let ps = this.state.project_group_paths(&g);
+                            this.close_threads_in_projects_batch(ps, cx);
+                        })
+                    },
+                ),
+                context_menu_item(
+                    "ctx-pgroup-remove-all",
+                    "Remove All Projects from Sidebar",
+                    true,
+                    {
+                        let g = gid.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_project_group_projects(g.clone(), cx);
+                        })
+                    },
+                ),
             ]
         }
         ContextMenuTarget::Terminal(sid) => {
@@ -2038,10 +3083,11 @@ fn render_sidebar_context_menu(
 
 fn context_menu_item(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     destructive: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let label = label.into();
     div()
         .id(id)
         .h(px(28.))
@@ -6148,14 +7194,14 @@ fn render_settings_models_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> i
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::TEXT_MUTED))
-                                        .child("AVAILABLE MODELS VISIBILITY"),
+                                        .child("AVAILABLE MODELS"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.))
                                         .text_color(rgb(theme::TEXT_SECONDARY))
                                         .child(format!(
-                                            "{visible_count} visible · {hidden_count} hidden"
+                                            "{visible_count} enabled · {hidden_count} disabled"
                                         )),
                                 ),
                         )
@@ -6182,9 +7228,15 @@ fn render_settings_models_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> i
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.unhide_all_models(cx);
                                     }))
-                                    .child("Show all"),
+                                    .child("Enable all"),
                             )
                         }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Disabled models are hidden from menus and blocked everywhere — including Swarms, Orchestrator, and Auto-Failover."),
                 )
                 .child(
                     div()
@@ -6294,9 +7346,9 @@ fn render_settings_models_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> i
                                                                     .bg(rgb(theme::BG_ELEVATED))
                                                                     .text_size(px(9.5))
                                                                     .text_color(rgb(
-                                                                        theme::TEXT_MUTED,
+                                                                        theme::STATUS_ERROR,
                                                                     ))
-                                                                    .child("Hidden"),
+                                                                    .child("Disabled"),
                                                             )
                                                         }),
                                                 )

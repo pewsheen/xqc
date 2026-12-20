@@ -826,7 +826,7 @@ impl EntityInputHandler for XqcodeApp {
                 reversed: false,
             });
         }
-        if self.state.renaming_session_id.is_some() {
+        if self.state.is_renaming() {
             let end = offset_to_utf16(&self.state.rename_draft, self.state.rename_draft.len());
             return Some(UTF16Selection {
                 range: end..end,
@@ -851,7 +851,7 @@ impl EntityInputHandler for XqcodeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.state.command_palette_open || self.state.renaming_session_id.is_some() {
+        if self.state.command_palette_open || self.state.is_renaming() {
             return self
                 .aux_marked_range
                 .clone()
@@ -896,7 +896,7 @@ impl EntityInputHandler for XqcodeApp {
             return;
         }
 
-        if self.state.renaming_session_id.is_some() {
+        if self.state.is_renaming() {
             let target = match range_utf16 {
                 Some(r) => range_from_utf16(&self.state.rename_draft, r),
                 None => self.aux_marked_range.take().unwrap_or_else(|| {
@@ -947,7 +947,7 @@ impl EntityInputHandler for XqcodeApp {
             return;
         }
 
-        if self.state.renaming_session_id.is_some() {
+        if self.state.is_renaming() {
             let target = match range_utf16 {
                 Some(r) => range_from_utf16(&self.state.rename_draft, r),
                 None => self.aux_marked_range.take().unwrap_or_else(|| {
@@ -983,7 +983,7 @@ impl EntityInputHandler for XqcodeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        if self.state.command_palette_open || self.state.renaming_session_id.is_some() {
+        if self.state.command_palette_open || self.state.is_renaming() {
             return Some(Bounds::new(
                 element_bounds.origin,
                 size(px(2.), px(COMPOSER_LINE_HEIGHT)),

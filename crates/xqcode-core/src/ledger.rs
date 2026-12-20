@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use xqcode_proto::{
-    ArtifactRef, ChatMessage, MemoryEntry, OneForAllConfig, PairedDevice, ProjectRecord,
-    ProviderUsageLimitsConfig, RemoteHostConfig, ReplaySeed, SessionId, SessionInfo, SwarmId,
-    SwarmRun,
+    ArtifactRef, ChatMessage, MemoryEntry, ModelPolicyConfig, OneForAllConfig, PairedDevice,
+    ProjectRecord, ProviderUsageLimitsConfig, RemoteHostConfig, ReplaySeed, SessionId, SessionInfo,
+    SwarmId, SwarmRun,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -775,6 +775,39 @@ impl Ledger {
         conn.execute(
             "INSERT INTO kv_settings (key, value_json, updated_at)
              VALUES ('usage_limits_config', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at",
+            params![value_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_model_policy_config(&self) -> CoreResult<Option<ModelPolicyConfig>> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'model_policy_config'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str::<ModelPolicyConfig>(&json)
+                .map(|cfg| cfg.sanitized())
+                .ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_model_policy_config(&self, config: &ModelPolicyConfig) -> CoreResult<()> {
+        let sanitized = config.sanitized();
+        let value_json = serde_json::to_string(&sanitized)?;
+        let updated_at = fmt_ts(Utc::now());
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at)
+             VALUES ('model_policy_config', ?1, ?2)
              ON CONFLICT(key) DO UPDATE SET
                 value_json = excluded.value_json,
                 updated_at = excluded.updated_at",

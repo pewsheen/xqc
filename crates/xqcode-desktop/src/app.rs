@@ -367,6 +367,7 @@ impl XqcodeApp {
 
         let mut should_scroll_chat = false;
         let mut should_refresh_git = false;
+        let mut should_sync_model_policy = false;
         let mut created_session_for_prompt: Option<SessionId> = None;
         let mut newly_selected_session: Option<(SessionId, SessionMode)> = None;
 
@@ -374,6 +375,11 @@ impl XqcodeApp {
             match &note {
                 BridgeNotification::ConnectionChanged(true) => {
                     self.bridge.request_refresh_all(&self.state.workspace_path);
+                    should_sync_model_policy = true;
+                }
+                BridgeNotification::ProvidersLoaded(_)
+                | BridgeNotification::DaemonStatusLoaded(_) => {
+                    should_sync_model_policy = true;
                 }
                 BridgeNotification::SessionLoaded(sess) => {
                     if self.pending_initial_prompt.is_some() && sess.mode == SessionMode::Gui {
@@ -454,6 +460,10 @@ impl XqcodeApp {
                     }
                 }
             }
+        }
+
+        if should_sync_model_policy && self.state.daemon_connected {
+            self.sync_model_policy_to_daemon();
         }
 
         if should_refresh_git && self.state.daemon_connected {
@@ -648,7 +658,20 @@ impl XqcodeApp {
         }
     }
 
+    pub fn start_rename_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        if self.state.start_rename_group(group_id) {
+            cx.notify();
+        }
+    }
+
     pub fn commit_rename_session(&mut self, cx: &mut Context<Self>) {
+        if self.state.renaming_group_id.is_some() {
+            if self.state.commit_rename_group().is_some() {
+                self.persist_terminal_prefs();
+            }
+            cx.notify();
+            return;
+        }
         if let Some((sid, label)) = self.state.commit_rename_session() {
             self.bridge.rename_session(sid, label);
         }
@@ -658,6 +681,319 @@ impl XqcodeApp {
     pub fn cancel_rename_session(&mut self, cx: &mut Context<Self>) {
         self.state.cancel_rename_session();
         cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Sidebar Multi-Select & Batch Actions (Agents/Threads + Projects)
+    // -------------------------------------------------------------------------
+
+    pub fn clear_multi_selection(&mut self, cx: &mut Context<Self>) {
+        if self.state.has_multi_selection() {
+            self.state.clear_multi_selection();
+            cx.notify();
+        }
+    }
+
+    pub fn handle_sidebar_thread_click(
+        &mut self,
+        sid: SessionId,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.renaming_session_id == Some(sid) {
+            return;
+        }
+        if modifiers.platform {
+            self.state.toggle_multi_select_session(sid);
+            cx.notify();
+            return;
+        }
+        if modifiers.shift {
+            self.state.range_select_session(sid);
+            cx.notify();
+            return;
+        }
+        self.state.clear_multi_selection();
+        self.state.last_clicked_session_id = Some(sid);
+        self.select_session(sid, cx);
+    }
+
+    pub fn handle_sidebar_project_click(
+        &mut self,
+        path: String,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if modifiers.platform {
+            self.state.toggle_multi_select_project(&path);
+            cx.notify();
+            return;
+        }
+        if modifiers.shift {
+            self.state.range_select_project(&path);
+            cx.notify();
+            return;
+        }
+        self.state.clear_multi_selection();
+        self.state.last_clicked_project_path = Some(path.clone());
+        self.select_project(path, cx);
+    }
+
+    pub fn on_sidebar_thread_right_click(
+        &mut self,
+        sid: SessionId,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.multi_selected_sessions.contains(&sid)
+            && self.state.multi_selected_sessions.len() >= 2
+        {
+            let selected = self.state.multi_selected_sessions_ordered();
+            self.open_context_menu(event, ContextMenuTarget::MultiThreads(selected), cx);
+        } else {
+            self.open_context_menu(event, ContextMenuTarget::Thread(sid), cx);
+        }
+    }
+
+    pub fn on_sidebar_project_right_click(
+        &mut self,
+        path: String,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.multi_selected_projects.contains(&path)
+            && self.state.multi_selected_projects.len() >= 2
+        {
+            let selected = self.state.multi_selected_projects_ordered();
+            self.open_context_menu(event, ContextMenuTarget::MultiProjects(selected), cx);
+        } else {
+            self.open_context_menu(event, ContextMenuTarget::Project(path), cx);
+        }
+    }
+
+    pub fn add_thread_to_multi_select(&mut self, sid: SessionId, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        self.state.add_session_to_multi_select(sid);
+        cx.notify();
+    }
+
+    pub fn add_project_to_multi_select(&mut self, path: String, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        self.state.add_project_to_multi_select(&path);
+        cx.notify();
+    }
+
+    pub fn group_sessions(&mut self, sids: Vec<SessionId>, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if let Some(group) = self.state.create_thread_group(None, sids) {
+            self.persist_terminal_prefs();
+            self.state.status_banner = Some(format!(
+                "Grouped {} threads into \"{}\".",
+                group.session_ids.len(),
+                group.name
+            ));
+            cx.notify();
+        }
+    }
+
+    pub fn group_selected_sessions(&mut self, cx: &mut Context<Self>) {
+        let sids = self.state.multi_selected_sessions_ordered();
+        self.group_sessions(sids, cx);
+    }
+
+    pub fn toggle_thread_group_collapsed(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.state.toggle_thread_group_collapsed(&group_id);
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn ungroup_thread_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if self.state.ungroup_threads(&group_id) {
+            self.persist_terminal_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn open_sessions_in_split_group(&mut self, sids: Vec<SessionId>, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let opened = self.state.open_sessions_in_split_group(&sids);
+        if opened > 0 {
+            self.state.clear_multi_selection();
+            self.sync_pane_resources();
+            self.last_pane_terminal_sizes.clear();
+            self.sync_focused_session_with_daemon();
+            self.state.status_banner = Some(format!("Opened {opened} threads in Split View."));
+            cx.notify();
+        }
+    }
+
+    pub fn remove_sessions_batch(&mut self, sids: Vec<SessionId>, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let mut removed = 0usize;
+        for sid in sids {
+            if self
+                .state
+                .session_by_id(sid)
+                .is_some_and(|s| s.role != SessionRole::Assistant)
+            {
+                self.bridge.kill_session(sid);
+                self.state.remove_session(sid);
+                removed += 1;
+            }
+        }
+        self.state.multi_selected_sessions.clear();
+        if removed > 0 {
+            self.persist_terminal_prefs();
+            self.state.status_banner = Some(format!("Closed {removed} threads."));
+        }
+        cx.notify();
+    }
+
+    pub fn set_sessions_party_mode_batch(
+        &mut self,
+        sids: Vec<SessionId>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
+        let mut updated = 0usize;
+        for sid in sids {
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == sid && s.mode == SessionMode::Gui)
+            {
+                sess.party_mode = enabled;
+                self.bridge.set_session_party_mode(sid, enabled);
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            self.state.status_banner = Some(format!(
+                "Party Mode {} for {updated} threads.",
+                if enabled { "ON" } else { "OFF" }
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn set_sessions_knowledge_mode_batch(
+        &mut self,
+        sids: Vec<SessionId>,
+        mode: KnowledgeMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
+        let mut updated = 0usize;
+        for sid in sids {
+            if let Some(sess) = self
+                .state
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == sid && s.mode == SessionMode::Gui)
+            {
+                sess.knowledge_mode = mode;
+                self.bridge.set_session_knowledge_mode(sid, mode);
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            let label = match mode {
+                KnowledgeMode::OneForAll => "One-for-All",
+                KnowledgeMode::Own => "Own",
+            };
+            self.state.status_banner = Some(format!(
+                "Set knowledge mode to {label} for {updated} threads."
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn close_thread_group_sessions(&mut self, group_id: String, cx: &mut Context<Self>) {
+        let sids = self.state.thread_group_session_ids(&group_id);
+        self.state.ungroup_threads(&group_id);
+        self.remove_sessions_batch(sids, cx);
+    }
+
+    pub fn group_projects(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if let Some(group) = self.state.create_project_group(None, paths) {
+            self.persist_terminal_prefs();
+            self.state.status_banner = Some(format!(
+                "Grouped {} projects into \"{}\".",
+                group.project_paths.len(),
+                group.name
+            ));
+            cx.notify();
+        }
+    }
+
+    pub fn group_selected_projects(&mut self, cx: &mut Context<Self>) {
+        let paths = self.state.multi_selected_projects_ordered();
+        self.group_projects(paths, cx);
+    }
+
+    pub fn toggle_project_group_collapsed(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.state.toggle_project_group_collapsed(&group_id);
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn ungroup_project_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        if self.state.ungroup_projects(&group_id) {
+            self.persist_terminal_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn set_projects_collapsed_batch(
+        &mut self,
+        paths: Vec<String>,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
+        let target_set: std::collections::HashSet<String> = paths.into_iter().collect();
+        for proj in &mut self.state.projects {
+            if target_set.contains(&proj.path) {
+                proj.collapsed = collapsed;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_threads_in_projects_batch(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let mut sids = Vec::new();
+        for p in &paths {
+            for s in self.state.sessions_for_project(p) {
+                sids.push(s.id);
+            }
+        }
+        self.remove_sessions_batch(sids, cx);
+    }
+
+    pub fn remove_projects_batch(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let count = paths.len();
+        for p in paths {
+            self.state.remove_project(&p);
+            self.bridge.remove_project(p);
+        }
+        self.state.multi_selected_projects.clear();
+        if count > 0 {
+            self.persist_terminal_prefs();
+            self.state.status_banner = Some(format!("Removed {count} projects from sidebar."));
+        }
+        cx.notify();
+    }
+
+    pub fn remove_project_group_projects(&mut self, group_id: String, cx: &mut Context<Self>) {
+        let paths = self.state.project_group_paths(&group_id);
+        self.state.ungroup_projects(&group_id);
+        self.remove_projects_batch(paths, cx);
     }
 
     pub fn move_session_order(&mut self, sid: SessionId, delta: isize, cx: &mut Context<Self>) {
@@ -688,6 +1024,11 @@ impl XqcodeApp {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if event.modifiers.platform || event.modifiers.shift {
+            self.dragging_sidebar_session = None;
+            self.drag_over_sidebar_session = None;
+            return;
+        }
         if event.click_count >= 2 {
             self.dragging_sidebar_session = None;
             self.drag_over_sidebar_session = None;
@@ -966,6 +1307,11 @@ impl XqcodeApp {
         cx.notify();
     }
 
+    pub fn sync_model_policy_to_daemon(&self) {
+        self.bridge
+            .set_model_policy(self.state.model_policy_config());
+    }
+
     fn sync_active_gui_session_model(&mut self) {
         let Some(sid) = self
             .state
@@ -976,6 +1322,13 @@ impl XqcodeApp {
             return;
         };
         let provider = self.state.selected_provider;
+        if self.state.is_provider_completely_disabled(provider)
+            || self
+                .state
+                .is_model_hidden(provider, &self.state.selected_model_id)
+        {
+            return;
+        }
         let effective_model = self.state.resolve_model_arg();
         if let Some(sess) = self.state.sessions.iter_mut().find(|s| s.id == sid) {
             sess.agent = provider;
@@ -986,8 +1339,18 @@ impl XqcodeApp {
     }
 
     pub fn select_model(&mut self, provider: AgentKind, model_id: String, cx: &mut Context<Self>) {
+        if self.state.is_model_hidden(provider, &model_id) {
+            self.state.status_banner = Some(format!(
+                "Model `{model_id}` on {} is disabled in Settings → Models.",
+                provider.display_name()
+            ));
+            self.state.model_menu_open = false;
+            cx.notify();
+            return;
+        }
         self.state.select_model(provider, model_id);
         self.sync_active_gui_session_model();
+        self.sync_model_policy_to_daemon();
         self.persist_terminal_prefs();
         cx.notify();
     }
@@ -999,12 +1362,14 @@ impl XqcodeApp {
         cx: &mut Context<Self>,
     ) {
         self.state.toggle_model_hidden(provider, &model_id);
+        self.sync_model_policy_to_daemon();
         self.persist_terminal_prefs();
         cx.notify();
     }
 
     pub fn unhide_all_models(&mut self, cx: &mut Context<Self>) {
         self.state.unhide_all_models();
+        self.sync_model_policy_to_daemon();
         self.persist_terminal_prefs();
         cx.notify();
     }
@@ -1060,7 +1425,15 @@ impl XqcodeApp {
         }
         let ws = self.active_workspace_dir();
         let agent = self.preferred_gui_agent();
-        let model = self.state.resolve_model_arg();
+        if self.state.is_provider_completely_disabled(agent) {
+            self.state.status_banner = Some(
+                "Cannot open Shepherd: all models are disabled in Settings → Models.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let model = self.state.resolve_model_arg_for_provider(agent);
+        self.sync_model_policy_to_daemon();
         self.bridge
             .get_or_create_assistant(Some(ws), Some(agent), model);
         if !self.state.daemon_connected {
@@ -1417,6 +1790,16 @@ impl XqcodeApp {
         } else {
             agent
         };
+        if effective_agent != AgentKind::Shell
+            && self.state.is_provider_completely_disabled(effective_agent)
+        {
+            self.state.status_banner = Some(format!(
+                "All models for {} are disabled in Settings → Models. Enable a model first.",
+                effective_agent.display_name()
+            ));
+            cx.notify();
+            return;
+        }
         let (cols, rows) = self.last_terminal_size;
         let label = match mode {
             SessionMode::Terminal => Some(if effective_agent == AgentKind::Shell {
@@ -1432,10 +1815,8 @@ impl XqcodeApp {
         };
         let model = if effective_agent == AgentKind::Shell {
             None
-        } else if effective_agent == self.state.selected_provider {
-            self.state.resolve_model_arg()
         } else {
-            None
+            self.state.resolve_model_arg_for_provider(effective_agent)
         };
 
         self.bridge.create_session_with_model(
@@ -1489,6 +1870,17 @@ impl XqcodeApp {
         } else {
             // Codex/Claude flow: submitting from the New Thread view creates a real session and immediately sends the prompt.
             let agent = self.preferred_gui_agent();
+            if self.state.is_provider_completely_disabled(agent)
+                || self.state.visible_models().is_empty()
+            {
+                self.state.status_banner = Some(
+                    "All models are disabled in Settings → Models. Enable at least one model to start a chat."
+                        .to_string(),
+                );
+                self.state.composer_insert(&trimmed);
+                cx.notify();
+                return;
+            }
             if !self.is_provider_installed(agent) && !self.state.providers.is_empty() {
                 self.state.status_banner = Some(format!(
                     "{} CLI is not installed on PATH. Pick an installed provider or open a Terminal (⌘T).",
@@ -1500,7 +1892,7 @@ impl XqcodeApp {
             }
             let title = summarize_thread_title(&trimmed);
             let workspace = self.state.resolved_new_agent_workspace();
-            let model = self.state.resolve_model_arg();
+            let model = self.state.resolve_model_arg_for_provider(agent);
             let (cols, rows) = self.last_terminal_size;
             self.pending_initial_prompt = Some(trimmed);
             self.bridge.create_session_with_model(
@@ -1538,19 +1930,25 @@ impl XqcodeApp {
             .state
             .providers
             .iter()
-            .filter(|p| p.installed && p.agent != session.agent)
+            .filter(|p| {
+                p.installed
+                    && p.agent != session.agent
+                    && !self.state.is_provider_completely_disabled(p.agent)
+            })
             .map(|p| p.agent)
             .collect();
         let Some(&target) = installed.first() else {
-            self.state.status_banner =
-                Some("No other installed coding provider available for handoff.".to_string());
+            self.state.status_banner = Some(
+                "No other installed & enabled coding provider available for handoff.".to_string(),
+            );
             cx.notify();
             return;
         };
+        let target_model = self.state.resolve_model_arg_for_provider(target);
         self.bridge.handoff_session(
             session.id,
             target,
-            None,
+            target_model,
             Some("Switched provider from xQcode desktop".to_string()),
         );
         cx.notify();
@@ -1576,13 +1974,27 @@ impl XqcodeApp {
         cx: &mut Context<Self>,
     ) {
         self.state.close_popovers();
+        self.sync_model_policy_to_daemon();
         let root_agent = self.preferred_gui_agent();
-        let root_model = self.state.resolve_model_arg();
+        if self.state.visible_models().is_empty()
+            || self.state.is_provider_completely_disabled(root_agent)
+        {
+            self.state.status_banner = Some(
+                "Cannot launch swarm: all models are disabled in Settings → Models.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let root_model = self.state.resolve_model_arg_for_provider(root_agent);
         let installed: Vec<AgentKind> = self
             .state
             .providers
             .iter()
-            .filter(|p| p.installed && p.agent != AgentKind::Shell)
+            .filter(|p| {
+                p.installed
+                    && p.agent != AgentKind::Shell
+                    && !self.state.is_provider_completely_disabled(p.agent)
+            })
             .map(|p| p.agent)
             .collect();
 
@@ -1635,11 +2047,14 @@ impl XqcodeApp {
         };
         let child_index = self.state.child_sessions_of(orchestrator_id).len() + 1;
         let agent = self.preferred_gui_agent();
-        let model = if agent == self.state.selected_provider {
-            self.state.resolve_model_arg()
-        } else {
-            None
-        };
+        if self.state.is_provider_completely_disabled(agent) {
+            self.state.status_banner = Some(
+                "Cannot spawn worker: all models are disabled in Settings → Models.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let model = self.state.resolve_model_arg_for_provider(agent);
         let label = format!("worker-{child_index} ({})", agent.as_str());
         self.bridge.create_child_session(
             orchestrator_id,
@@ -1657,12 +2072,12 @@ impl XqcodeApp {
             .state
             .providers
             .iter()
-            .filter(|p| p.installed)
+            .filter(|p| p.installed && !self.state.is_provider_completely_disabled(p.agent))
             .map(|p| p.agent)
             .collect();
         if installed.is_empty() {
             self.state.status_banner = Some(
-                "No installed coding CLIs detected (install agy, claude, codex, pi, or opencode)."
+                "No installed & enabled coding CLIs available (check Settings → Models)."
                     .to_string(),
             );
             cx.notify();
@@ -2367,7 +2782,7 @@ impl XqcodeApp {
 
     pub fn is_composer_input_active(&self) -> bool {
         if self.state.command_palette_open
-            || self.state.renaming_session_id.is_some()
+            || self.state.is_renaming()
             || self.state.center_view == CenterView::Settings
         {
             return false;
@@ -2388,14 +2803,14 @@ impl XqcodeApp {
 
     pub fn is_any_text_input_active(&self) -> bool {
         self.state.command_palette_open
-            || self.state.renaming_session_id.is_some()
+            || self.state.is_renaming()
             || self.is_composer_input_active()
     }
 
     pub fn active_input_text(&self) -> Option<&str> {
         if self.state.command_palette_open {
             Some(&self.state.command_palette_query)
-        } else if self.state.renaming_session_id.is_some() {
+        } else if self.state.is_renaming() {
             Some(&self.state.rename_draft)
         } else if self.is_composer_input_active() {
             Some(&self.state.composer_text)
@@ -2606,8 +3021,8 @@ impl XqcodeApp {
         let mods = event.keystroke.modifiers;
         self.touch_composer_caret();
 
-        // Inline thread rename takes strict priority over composer, terminal, and shortcuts.
-        if self.state.renaming_session_id.is_some() {
+        // Inline thread/group rename takes strict priority over composer, terminal, and shortcuts.
+        if self.state.is_renaming() {
             if mods.platform {
                 match key_lower.as_str() {
                     "v" => {
@@ -3068,6 +3483,8 @@ impl XqcodeApp {
                     || self.state.project_menu_open
                 {
                     self.state.close_popovers();
+                } else if self.state.has_multi_selection() {
+                    self.state.clear_multi_selection();
                 } else if self.state.center_view == CenterView::Settings {
                     self.state.close_settings();
                 } else {
@@ -3199,7 +3616,11 @@ impl XqcodeApp {
     }
 
     pub fn preferred_gui_agent(&self) -> AgentKind {
-        if self.state.selected_provider != AgentKind::Shell {
+        if self.state.selected_provider != AgentKind::Shell
+            && !self
+                .state
+                .is_provider_completely_disabled(self.state.selected_provider)
+        {
             return self.state.selected_provider;
         }
         for candidate in [
@@ -3209,7 +3630,20 @@ impl XqcodeApp {
             AgentKind::Pi,
             AgentKind::OpenCode,
         ] {
-            if self.is_provider_installed(candidate) {
+            if self.is_provider_installed(candidate)
+                && !self.state.is_provider_completely_disabled(candidate)
+            {
+                return candidate;
+            }
+        }
+        for candidate in [
+            AgentKind::Agy,
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::OpenCode,
+        ] {
+            if !self.state.is_provider_completely_disabled(candidate) {
                 return candidate;
             }
         }
@@ -5537,5 +5971,196 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
                 "dragging chat scrollbar must scroll chat feed"
             );
         });
+    }
+
+    #[gpui::test]
+    fn gpui_multi_select_threads_projects_and_disabled_model_policy_sync(cx: &mut TestAppContext) {
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                "/tmp/proj-1".into(),
+                false,
+                window,
+                cx,
+            );
+            app.state.daemon_connected = true;
+            app.state.projects = vec![
+                crate::state::ProjectEntry::from_path("/tmp/proj-1"),
+                crate::state::ProjectEntry::from_path("/tmp/proj-2"),
+                crate::state::ProjectEntry::from_path("/tmp/proj-3"),
+            ];
+            let s1 = make_session("/tmp/proj-1", SessionMode::Gui, AgentKind::Agy, "Worker 1");
+            let s2 = make_session(
+                "/tmp/proj-1",
+                SessionMode::Gui,
+                AgentKind::Claude,
+                "Worker 2",
+            );
+            let s3 = make_session(
+                "/tmp/proj-1",
+                SessionMode::Gui,
+                AgentKind::Codex,
+                "Worker 3",
+            );
+            app.state
+                .apply_bridge_notification(BridgeNotification::SessionsLoaded(vec![s1, s2, s3]));
+            app.state
+                .apply_bridge_notification(BridgeNotification::ProvidersLoaded(vec![
+                    xqcode_proto::ProviderStatus {
+                        agent: AgentKind::Agy,
+                        binary_name: "agy".into(),
+                        installed: true,
+                        binary_path: Some("/usr/local/bin/agy".into()),
+                        version: Some("1.0".into()),
+                        models: Vec::new(),
+                    },
+                    xqcode_proto::ProviderStatus {
+                        agent: AgentKind::Claude,
+                        binary_name: "claude".into(),
+                        installed: true,
+                        binary_path: Some("/usr/local/bin/claude".into()),
+                        version: Some("1.0".into()),
+                        models: Vec::new(),
+                    },
+                ]));
+            app
+        });
+
+        let (id1, id2, id3) = app.read_with(vcx, |app, _| {
+            (
+                app.state.sessions[0].id,
+                app.state.sessions[1].id,
+                app.state.sessions[2].id,
+            )
+        });
+
+        // 1) Multi-select threads via Cmd-click + Shift-click, render batch bar + MultiThreads menu,
+        //    group them, open in split view, batch toggle party mode, and batch remove!
+        app.update(vcx, |app, cx| {
+            let cmd = gpui::Modifiers {
+                platform: true,
+                ..Default::default()
+            };
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            app.handle_sidebar_thread_click(id1, cmd, cx);
+            app.handle_sidebar_thread_click(id3, shift, cx);
+            assert_eq!(app.state.multi_selected_sessions.len(), 3);
+            app.state.open_context_menu(
+                100.0,
+                200.0,
+                ContextMenuTarget::MultiThreads(app.state.multi_selected_sessions_ordered()),
+            );
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.group_selected_sessions(cx);
+            assert_eq!(app.state.thread_groups.len(), 1);
+            assert!(app.state.multi_selected_sessions.is_empty());
+            let gid = app.state.thread_groups[0].id.clone();
+            app.state
+                .open_context_menu(100.0, 200.0, ContextMenuTarget::ThreadGroup(gid));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.open_sessions_in_split_group(vec![id1, id2], cx);
+            assert_eq!(app.state.pane_count(), 2);
+            app.set_sessions_party_mode_batch(vec![id1, id2], true, cx);
+            assert!(app.state.session_by_id(id1).unwrap().party_mode);
+            assert!(app.state.session_by_id(id2).unwrap().party_mode);
+            app.remove_sessions_batch(vec![id1, id2], cx);
+            assert!(app.state.session_by_id(id1).is_none());
+            assert!(app.state.session_by_id(id2).is_none());
+            assert!(app.state.session_by_id(id3).is_some());
+        });
+        vcx.refresh().unwrap();
+
+        // 2) Multi-select projects via Cmd-click + Shift-click, render batch bar + MultiProjects menu,
+        //    group into ProjectGroup, collapse batch, and batch remove!
+        app.update(vcx, |app, cx| {
+            let cmd = gpui::Modifiers {
+                platform: true,
+                ..Default::default()
+            };
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            app.handle_sidebar_project_click("/tmp/proj-1".into(), cmd, cx);
+            app.handle_sidebar_project_click("/tmp/proj-2".into(), shift, cx);
+            assert_eq!(app.state.multi_selected_projects.len(), 2);
+            app.state.open_context_menu(
+                100.0,
+                260.0,
+                ContextMenuTarget::MultiProjects(app.state.multi_selected_projects_ordered()),
+            );
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.group_selected_projects(cx);
+            assert_eq!(app.state.project_groups.len(), 1);
+            assert!(app.state.multi_selected_projects.is_empty());
+            let pgid = app.state.project_groups[0].id.clone();
+            app.state
+                .open_context_menu(100.0, 260.0, ContextMenuTarget::ProjectGroup(pgid));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.remove_projects_batch(vec!["/tmp/proj-2".into(), "/tmp/proj-3".into()], cx);
+            assert_eq!(app.state.projects.len(), 1);
+            assert_eq!(app.state.projects[0].path, "/tmp/proj-1");
+        });
+        vcx.refresh().unwrap();
+
+        // 3) Disabling all models of Agy syncs SetModelPolicy to daemon AND forces Swarm launch
+        //    to ONLY use enabled providers (Claude) and NEVER Agy!
+        let _ = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        app.update(vcx, |app, cx| {
+            let agy_ids: Vec<String> = app
+                .state
+                .models_for_provider(AgentKind::Agy)
+                .into_iter()
+                .map(|m| m.id.clone())
+                .collect();
+            for id in agy_ids {
+                app.toggle_model_hidden(AgentKind::Agy, id, cx);
+            }
+            app.start_orchestrated_swarm_with_mission(
+                "Audit security".into(),
+                "/tmp/proj-1".into(),
+                cx,
+            );
+        });
+
+        let sent = app.read_with(vcx, |app, _| app.bridge.take_recorded_requests());
+        assert!(
+            sent.iter()
+                .any(|r| matches!(r, DaemonRequest::SetModelPolicy { config } if config.is_provider_completely_disabled(AgentKind::Agy))),
+            "Desktop must sync SetModelPolicy to daemon"
+        );
+        let swarm_req = sent
+            .iter()
+            .find(|r| matches!(r, DaemonRequest::StartOrchestratedSwarm { .. }))
+            .expect("swarm request should be dispatched using enabled Claude provider");
+        if let DaemonRequest::StartOrchestratedSwarm {
+            root_agent,
+            worker_agents,
+            ..
+        } = swarm_req
+        {
+            assert_ne!(*root_agent, AgentKind::Agy);
+            assert!(!worker_agents.contains(&AgentKind::Agy));
+            assert_eq!(*root_agent, AgentKind::Claude);
+        }
     }
 }

@@ -15,7 +15,7 @@ use xqcode_core::{HubSyncReport, SkillEntry};
 use xqcode_proto::{
     AgentKind, ArtifactRef, ChatMessage, DaemonEvent, DaemonRequest, DaemonResponse,
     DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus,
+    ModelPolicyConfig, OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus,
     ProviderUsageLimitsConfig, ProviderUsageSnapshot, QuotaPolicy, RemoteHostConfig,
     RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo, SessionMode,
     SwarmId, SwarmPattern, SwarmRun, VoiceCaptureStatus, WireMessage,
@@ -69,6 +69,7 @@ pub enum BridgeNotification {
         config: ProviderUsageLimitsConfig,
         snapshots: Vec<ProviderUsageSnapshot>,
     },
+    ModelPolicyLoaded(ModelPolicyConfig),
     MemoriesLoaded(Vec<MemoryEntry>),
     MemorySaved(MemoryEntry),
     MemoryDeleted(Uuid),
@@ -118,6 +119,8 @@ enum PendingRpcKind {
     GetUsageLimits,
     SetUsageLimits,
     CheckProviderUsage,
+    GetModelPolicy,
+    SetModelPolicy,
     ListMemories,
     PutMemory,
     DeleteMemory(Uuid),
@@ -183,6 +186,8 @@ impl PendingRpcKind {
             DaemonRequest::GetUsageLimits => Self::GetUsageLimits,
             DaemonRequest::SetUsageLimits { .. } => Self::SetUsageLimits,
             DaemonRequest::CheckProviderUsage { .. } => Self::CheckProviderUsage,
+            DaemonRequest::GetModelPolicy => Self::GetModelPolicy,
+            DaemonRequest::SetModelPolicy { .. } => Self::SetModelPolicy,
             DaemonRequest::ListMemories { .. } => Self::ListMemories,
             DaemonRequest::PutMemory { .. } => Self::PutMemory,
             DaemonRequest::DeleteMemory { id } => Self::DeleteMemory(*id),
@@ -721,6 +726,10 @@ impl DaemonBridge {
 
     pub fn check_provider_usage(&self, agent: Option<AgentKind>, refresh: bool) {
         self.send_request(DaemonRequest::CheckProviderUsage { agent, refresh });
+    }
+
+    pub fn set_model_policy(&self, config: ModelPolicyConfig) {
+        self.send_request(DaemonRequest::SetModelPolicy { config });
     }
 
     pub fn list_memories(
@@ -1345,6 +1354,11 @@ fn dispatch_ok_payload(
                 inbound,
                 BridgeNotification::UsageLimitsLoaded { config, snapshots },
             );
+        }
+        PendingRpcKind::GetModelPolicy | PendingRpcKind::SetModelPolicy => {
+            if let Some(config) = decode_direct_or_field::<ModelPolicyConfig>(&data, "config") {
+                push_note(inbound, BridgeNotification::ModelPolicyLoaded(config));
+            }
         }
         PendingRpcKind::ListMemories => {
             if let Some(memories) = decode_direct_or_field::<Vec<MemoryEntry>>(&data, "memories")

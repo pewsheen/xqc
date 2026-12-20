@@ -534,3 +534,276 @@ pub struct ProviderUsageSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
 }
+
+/// Policy governing which provider/model pairs are disabled in Settings -> Models.
+/// Keys use `"<provider>:<model_id>"` (e.g. `"agy:gemini-4-hydrogen"`, `"codex:o3"`).
+/// When a model is disabled, neither single sessions, handoffs, Shepherd, nor Swarms
+/// (including Orchestrator planning and auto-failover) may use it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ModelPolicyConfig {
+    /// Disabled `"<provider>:<model_id>"` keys (mirrors Desktop `ModelPreferences::hidden_models`).
+    #[serde(default)]
+    pub disabled_models: Vec<String>,
+    /// Recently used `"<provider>:<model_id>"` keys in MRU order.
+    #[serde(default)]
+    pub recent_models: Vec<String>,
+    /// Known model IDs per provider (populated by Desktop / live provider discovery).
+    /// When absent for a provider, falls back to built-in default model IDs.
+    #[serde(default)]
+    pub catalog: std::collections::BTreeMap<AgentKind, Vec<String>>,
+}
+
+impl ModelPolicyConfig {
+    /// Strips trailing effort suffixes (`::max`, `-high`, `-xhigh`, `-medium`, `-low`, `-max`)
+    /// so disabling `"agy:gemini-4-neon"` also blocks `"gemini-4-neon-high"` and `"gemini-4-neon::max"`.
+    pub fn base_model_id(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let without_colon = trimmed
+            .rsplit_once("::")
+            .map(|(head, _)| head)
+            .unwrap_or(trimmed);
+        let lower = without_colon.to_ascii_lowercase();
+        for suffix in ["-xhigh", "-medium", "-high", "-low", "-max"] {
+            if let Some(base) = lower.strip_suffix(suffix)
+                && !base.is_empty()
+            {
+                return base.to_string();
+            }
+        }
+        lower
+    }
+
+    pub fn model_key(agent: AgentKind, model_id: &str) -> String {
+        format!("{}:{}", agent.as_str(), Self::base_model_id(model_id))
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let mut disabled = Vec::new();
+        let mut seen_disabled = std::collections::HashSet::new();
+        for raw in &self.disabled_models {
+            let Some((prov, model)) = raw.split_once(':') else {
+                continue;
+            };
+            let prov_l = prov.trim().to_ascii_lowercase();
+            let model_l = Self::base_model_id(model);
+            if prov_l.is_empty() || model_l.is_empty() {
+                continue;
+            }
+            let key = format!("{prov_l}:{model_l}");
+            if seen_disabled.insert(key.clone()) {
+                disabled.push(key);
+            }
+        }
+
+        let mut recent = Vec::new();
+        let mut seen_recent = std::collections::HashSet::new();
+        for raw in &self.recent_models {
+            let Some((prov, model)) = raw.split_once(':') else {
+                continue;
+            };
+            let prov_l = prov.trim().to_ascii_lowercase();
+            let model_l = Self::base_model_id(model);
+            if prov_l.is_empty() || model_l.is_empty() {
+                continue;
+            }
+            let key = format!("{prov_l}:{model_l}");
+            if seen_recent.insert(key.clone()) {
+                recent.push(key);
+            }
+        }
+
+        let mut catalog = std::collections::BTreeMap::new();
+        for (&agent, models) in &self.catalog {
+            let mut deduped = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for m in models {
+                let trimmed = m.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if seen.insert(trimmed.to_ascii_lowercase()) {
+                    deduped.push(trimmed.to_string());
+                }
+            }
+            if !deduped.is_empty() {
+                catalog.insert(agent, deduped);
+            }
+        }
+
+        Self {
+            disabled_models: disabled,
+            recent_models: recent,
+            catalog,
+        }
+    }
+
+    pub fn default_known_models_for(agent: AgentKind) -> &'static [&'static str] {
+        match agent {
+            AgentKind::Agy => &[
+                "gemini-4-neon",
+                "gemini-4-helium",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ],
+            AgentKind::Claude => &[
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+            ],
+            AgentKind::Codex => &["gpt-6.3", "gpt-5.4", "gpt-5.3-codex", "o3"],
+            AgentKind::Pi => &["default"],
+            AgentKind::OpenCode => &["default"],
+            AgentKind::Shell | AgentKind::Mock => &[],
+        }
+    }
+
+    pub fn is_model_disabled(&self, agent: AgentKind, model_id: &str) -> bool {
+        if matches!(agent, AgentKind::Shell | AgentKind::Mock) {
+            return false;
+        }
+        let raw_l = model_id.trim().to_ascii_lowercase();
+        if raw_l.is_empty() {
+            return false;
+        }
+        let exact_key = format!("{}:{}", agent.as_str(), raw_l);
+        let base_key = Self::model_key(agent, model_id);
+        self.disabled_models.iter().any(|k| {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == exact_key || kl == base_key {
+                return true;
+            }
+            if let Some((p, m)) = kl.split_once(':') {
+                p == agent.as_str() && Self::base_model_id(m) == Self::base_model_id(model_id)
+            } else {
+                false
+            }
+        })
+    }
+
+    pub fn has_disabled_models_for(&self, agent: AgentKind) -> bool {
+        if matches!(agent, AgentKind::Shell | AgentKind::Mock) {
+            return false;
+        }
+        let prefix = format!("{}:", agent.as_str());
+        self.disabled_models
+            .iter()
+            .any(|k| k.trim().to_ascii_lowercase().starts_with(&prefix))
+    }
+
+    pub fn known_models_for(&self, agent: AgentKind) -> Vec<String> {
+        if let Some(list) = self.catalog.get(&agent)
+            && !list.is_empty()
+        {
+            return list.clone();
+        }
+        Self::default_known_models_for(agent)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    /// Enabled models for `agent`, prioritizing recently used enabled models first.
+    pub fn enabled_models_for(&self, agent: AgentKind) -> Vec<String> {
+        let known = self.known_models_for(agent);
+        let mut enabled: Vec<String> = known
+            .into_iter()
+            .filter(|m| !self.is_model_disabled(agent, m))
+            .collect();
+        if !self.recent_models.is_empty() && enabled.len() > 1 {
+            let prefix = format!("{}:", agent.as_str());
+            let recent_order: Vec<String> = self
+                .recent_models
+                .iter()
+                .filter_map(|k| {
+                    let kl = k.trim().to_ascii_lowercase();
+                    kl.strip_prefix(&prefix).map(Self::base_model_id)
+                })
+                .collect();
+            enabled.sort_by_key(|m| {
+                let bm = Self::base_model_id(m);
+                recent_order
+                    .iter()
+                    .position(|r| *r == bm)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        enabled
+    }
+
+    /// Returns true when the user disabled every known model for `agent`.
+    pub fn is_provider_completely_disabled(&self, agent: AgentKind) -> bool {
+        if matches!(agent, AgentKind::Shell | AgentKind::Mock) {
+            return false;
+        }
+        self.has_disabled_models_for(agent) && self.enabled_models_for(agent).is_empty()
+    }
+
+    /// Validates `requested` against disabled models and, when `requested` is `None` or `"default"`
+    /// on a provider with any disabled models, resolves an explicit enabled model so the underlying
+    /// CLI can never silently fall back to a disabled built-in default model.
+    pub fn resolve_dispatch_model(
+        &self,
+        agent: AgentKind,
+        requested: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if matches!(agent, AgentKind::Shell | AgentKind::Mock) {
+            return Ok(requested
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string));
+        }
+
+        if self.is_provider_completely_disabled(agent) {
+            return Err(format!(
+                "All models for {} are disabled in Settings → Models.",
+                agent.display_name()
+            ));
+        }
+
+        let clean_req = requested.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(req) = clean_req {
+            if self.is_model_disabled(agent, req) {
+                return Err(format!(
+                    "Model `{req}` on {} is disabled in Settings → Models.",
+                    agent.display_name()
+                ));
+            }
+            if !req.eq_ignore_ascii_case("default") {
+                return Ok(Some(req.to_string()));
+            }
+        }
+
+        if self.has_disabled_models_for(agent) {
+            let enabled = self.enabled_models_for(agent);
+            if enabled.is_empty() {
+                return Err(format!(
+                    "All models for {} are disabled in Settings → Models.",
+                    agent.display_name()
+                ));
+            }
+            let explicit = enabled
+                .into_iter()
+                .find(|m| !m.eq_ignore_ascii_case("default"));
+            return Ok(explicit);
+        }
+
+        Ok(None)
+    }
+
+    /// Picks an enabled alternative model on `agent` that differs from `exclude_model`, if one exists.
+    pub fn next_enabled_model_excluding(
+        &self,
+        agent: AgentKind,
+        exclude_model: Option<&str>,
+    ) -> Option<String> {
+        let excluded_base = exclude_model.map(Self::base_model_id);
+        self.enabled_models_for(agent).into_iter().find(|m| {
+            !m.eq_ignore_ascii_case("default")
+                && excluded_base.as_deref() != Some(Self::base_model_id(m).as_str())
+        })
+    }
+}

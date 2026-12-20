@@ -1,7 +1,7 @@
 use crate::pairing::{PairedDevice, VoiceCaptureStatus};
 use crate::session::{
     AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, KnowledgeMode, MemoryEntry,
-    OneForAllConfig, ProjectRecord, ProviderStatus, ProviderUsageLimitsConfig,
+    ModelPolicyConfig, OneForAllConfig, ProjectRecord, ProviderStatus, ProviderUsageLimitsConfig,
     ProviderUsageSnapshot, QuotaPolicy, RemoteHostConfig, RemoteTransport, SessionId, SessionInfo,
     SessionMode, UsageTelemetry,
 };
@@ -256,6 +256,10 @@ pub enum DaemonRequest {
         #[serde(default)]
         refresh: bool,
     },
+    GetModelPolicy,
+    SetModelPolicy {
+        config: ModelPolicyConfig,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -352,6 +356,9 @@ pub enum DaemonEvent {
     UsageLimitsUpdated {
         config: ProviderUsageLimitsConfig,
         snapshots: Vec<ProviderUsageSnapshot>,
+    },
+    ModelPolicyUpdated {
+        config: ModelPolicyConfig,
     },
 }
 

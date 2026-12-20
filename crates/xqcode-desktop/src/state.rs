@@ -1,7 +1,8 @@
 use crate::daemon_bridge::BridgeNotification;
 use crate::terminal::TerminalPaneState;
 use crate::theme::{
-    self, AppPreferences, GeneralPreferences, ModelGroupBy, ModelPreferences, TerminalPreferences,
+    self, AppPreferences, GeneralPreferences, ModelGroupBy, ModelPreferences, ProjectGroup,
+    TerminalPreferences, ThreadGroup,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
@@ -13,10 +14,10 @@ use uuid::Uuid;
 use xqcode_core::{HubSyncReport, SkillEntry, discover_skills, sync_workspace_hub};
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, BlockedKind, ChatMessage, ChatRole,
-    DaemonEvent, GitDiffResult, GitStatusSnapshot, MemoryEntry, OneForAllConfig, OscEvent,
-    PairedDevice, PairingTicket, ProjectRecord, ProviderStatus, ProviderUsageLimitsConfig,
-    ProviderUsageSnapshot, RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode,
-    SessionRole, SwarmRun, VoiceCaptureStatus, new_id,
+    DaemonEvent, GitDiffResult, GitStatusSnapshot, MemoryEntry, ModelPolicyConfig, OneForAllConfig,
+    OscEvent, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus,
+    ProviderUsageLimitsConfig, ProviderUsageSnapshot, RemoteHostConfig, RemoteTransport, SessionId,
+    SessionInfo, SessionMode, SessionRole, SwarmRun, VoiceCaptureStatus, new_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,7 +673,11 @@ pub fn default_model_catalog() -> Vec<ModelOption> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuTarget {
     Thread(SessionId),
+    MultiThreads(Vec<SessionId>),
+    ThreadGroup(String),
     Project(String),
+    MultiProjects(Vec<String>),
+    ProjectGroup(String),
     Terminal(SessionId),
     Composer,
     ChatMessage(String),
@@ -796,8 +801,15 @@ pub struct WorkspaceState {
     pub paired_devices: Vec<PairedDevice>,
     pub voice_status: VoiceCaptureStatus,
     pub renaming_session_id: Option<SessionId>,
+    pub renaming_group_id: Option<String>,
     pub rename_draft: String,
     pub thread_order: Vec<SessionId>,
+    pub thread_groups: Vec<ThreadGroup>,
+    pub project_groups: Vec<ProjectGroup>,
+    pub multi_selected_sessions: HashSet<SessionId>,
+    pub last_clicked_session_id: Option<SessionId>,
+    pub multi_selected_projects: HashSet<String>,
+    pub last_clicked_project_path: Option<String>,
     last_voice_transcript: Option<(String, DateTime<Utc>)>,
     provider_user_selected: bool,
     persist_projects: bool,
@@ -816,6 +828,8 @@ impl WorkspaceState {
             .iter()
             .filter_map(|raw| Uuid::parse_str(raw).ok())
             .collect();
+        state.thread_groups = prefs.thread_groups;
+        state.project_groups = prefs.project_groups;
         if state.is_model_hidden(state.selected_provider, &state.selected_model_id)
             && let Some((next_provider, next_id)) = state
                 .visible_models()
@@ -923,8 +937,15 @@ impl WorkspaceState {
             paired_devices: Vec::new(),
             voice_status: VoiceCaptureStatus::default(),
             renaming_session_id: None,
+            renaming_group_id: None,
             rename_draft: String::new(),
             thread_order: Vec::new(),
+            thread_groups: Vec::new(),
+            project_groups: Vec::new(),
+            multi_selected_sessions: HashSet::new(),
+            last_clicked_session_id: None,
+            multi_selected_projects: HashSet::new(),
+            last_clicked_project_path: None,
             last_voice_transcript: None,
             provider_user_selected: false,
             persist_projects,
@@ -968,6 +989,35 @@ impl WorkspaceState {
         let normalized = normalize_project_path(path);
         self.projects
             .retain(|p| normalize_project_path(&p.path) != normalized);
+        self.multi_selected_projects
+            .retain(|p| normalize_project_path(p) != normalized);
+        if self
+            .last_clicked_project_path
+            .as_deref()
+            .map(normalize_project_path)
+            .as_deref()
+            == Some(normalized.as_str())
+        {
+            self.last_clicked_project_path = None;
+        }
+        let mut groups_changed = false;
+        for group in &mut self.project_groups {
+            let before = group.project_paths.len();
+            group
+                .project_paths
+                .retain(|p| normalize_project_path(p) != normalized);
+            if group.project_paths.len() != before {
+                groups_changed = true;
+            }
+        }
+        let before_groups = self.project_groups.len();
+        self.project_groups.retain(|g| !g.project_paths.is_empty());
+        if self.project_groups.len() != before_groups {
+            groups_changed = true;
+        }
+        if groups_changed {
+            self.save_preferences();
+        }
 
         if normalize_project_path(&self.workspace_path) == normalized {
             self.workspace_path = self
@@ -1209,14 +1259,557 @@ impl WorkspaceState {
             return false;
         };
         self.close_popovers();
+        self.renaming_group_id = None;
         self.renaming_session_id = Some(sid);
         self.rename_draft = label;
         true
     }
 
+    pub fn is_renaming(&self) -> bool {
+        self.renaming_session_id.is_some() || self.renaming_group_id.is_some()
+    }
+
     pub fn cancel_rename_session(&mut self) {
         self.renaming_session_id = None;
+        self.renaming_group_id = None;
         self.rename_draft.clear();
+    }
+
+    pub fn start_rename_group(&mut self, group_id: String) -> bool {
+        let name = self
+            .thread_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.clone())
+            .or_else(|| {
+                self.project_groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .map(|g| g.name.clone())
+            });
+        let Some(name) = name else {
+            return false;
+        };
+        self.close_popovers();
+        self.renaming_session_id = None;
+        self.renaming_group_id = Some(group_id);
+        self.rename_draft = name;
+        true
+    }
+
+    pub fn commit_rename_group(&mut self) -> Option<(String, String)> {
+        let gid = self.renaming_group_id.take()?;
+        let new_name = std::mem::take(&mut self.rename_draft).trim().to_string();
+        if new_name.is_empty() {
+            return None;
+        }
+        if let Some(group) = self.thread_groups.iter_mut().find(|g| g.id == gid) {
+            group.name = new_name.clone();
+            self.save_preferences();
+            return Some((gid, new_name));
+        }
+        if let Some(group) = self.project_groups.iter_mut().find(|g| g.id == gid) {
+            group.name = new_name.clone();
+            self.save_preferences();
+            return Some((gid, new_name));
+        }
+        None
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Select & Custom Groups (Agents/Threads + Projects)
+    // -------------------------------------------------------------------------
+
+    pub fn has_multi_selection(&self) -> bool {
+        !self.multi_selected_sessions.is_empty() || !self.multi_selected_projects.is_empty()
+    }
+
+    pub fn clear_multi_selection(&mut self) {
+        self.multi_selected_sessions.clear();
+        self.multi_selected_projects.clear();
+    }
+
+    pub fn grouped_session_ids(&self) -> HashSet<SessionId> {
+        let mut out = HashSet::new();
+        for g in &self.thread_groups {
+            for raw in &g.session_ids {
+                if let Ok(id) = Uuid::parse_str(raw)
+                    && self.sessions.iter().any(|s| s.id == id)
+                {
+                    out.insert(id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn grouped_project_paths(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for g in &self.project_groups {
+            for p in &g.project_paths {
+                let norm = normalize_project_path(p);
+                if self
+                    .projects
+                    .iter()
+                    .any(|proj| normalize_project_path(&proj.path) == norm)
+                {
+                    out.insert(norm);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn visible_sidebar_project_order(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for group in &self.project_groups {
+            if group.collapsed {
+                continue;
+            }
+            for p in &group.project_paths {
+                let norm = normalize_project_path(p);
+                if let Some(proj) = self
+                    .projects
+                    .iter()
+                    .find(|pr| normalize_project_path(&pr.path) == norm)
+                    && seen.insert(norm)
+                {
+                    out.push(proj.path.clone());
+                }
+            }
+        }
+        let grouped = self.grouped_project_paths();
+        for proj in &self.projects {
+            let norm = normalize_project_path(&proj.path);
+            if !grouped.contains(&norm) && seen.insert(norm) {
+                out.push(proj.path.clone());
+            }
+        }
+        out
+    }
+
+    pub fn visible_sidebar_session_order(&self) -> Vec<SessionId> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let split_ids = self.split_grouped_session_ids();
+        let grouped_ids = self.grouped_session_ids();
+
+        for group in &self.thread_groups {
+            if group.collapsed {
+                continue;
+            }
+            for raw in &group.session_ids {
+                if let Ok(sid) = Uuid::parse_str(raw)
+                    && !split_ids.contains(&sid)
+                    && self.session_by_id(sid).is_some()
+                    && seen.insert(sid)
+                {
+                    out.push(sid);
+                }
+            }
+        }
+
+        for proj_path in self.visible_sidebar_project_order() {
+            let is_collapsed = self
+                .projects
+                .iter()
+                .find(|p| normalize_project_path(&p.path) == normalize_project_path(&proj_path))
+                .is_some_and(|p| p.collapsed);
+            if is_collapsed {
+                continue;
+            }
+            for root_sess in self.root_sessions_for_project(&proj_path) {
+                if split_ids.contains(&root_sess.id) || grouped_ids.contains(&root_sess.id) {
+                    continue;
+                }
+                if seen.insert(root_sess.id) {
+                    out.push(root_sess.id);
+                }
+                if !self.is_parent_collapsed(root_sess.id) {
+                    for child in self.child_sessions_of(root_sess.id) {
+                        if !split_ids.contains(&child.id)
+                            && !grouped_ids.contains(&child.id)
+                            && seen.insert(child.id)
+                        {
+                            out.push(child.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let known_paths: HashSet<String> = self
+            .projects
+            .iter()
+            .map(|p| normalize_project_path(&p.path))
+            .collect();
+        for s in &self.sessions {
+            if s.role != SessionRole::Assistant
+                && !split_ids.contains(&s.id)
+                && !grouped_ids.contains(&s.id)
+                && !known_paths.contains(&normalize_project_path(&s.workspace_path))
+                && seen.insert(s.id)
+            {
+                out.push(s.id);
+            }
+        }
+        out
+    }
+
+    pub fn toggle_multi_select_session(&mut self, sid: SessionId) {
+        if self
+            .session_by_id(sid)
+            .is_none_or(|s| s.role == SessionRole::Assistant)
+        {
+            return;
+        }
+        self.multi_selected_projects.clear();
+        if !self.multi_selected_sessions.remove(&sid) {
+            self.multi_selected_sessions.insert(sid);
+        }
+        self.last_clicked_session_id = Some(sid);
+    }
+
+    pub fn add_session_to_multi_select(&mut self, sid: SessionId) {
+        if self
+            .session_by_id(sid)
+            .is_none_or(|s| s.role == SessionRole::Assistant)
+        {
+            return;
+        }
+        self.multi_selected_projects.clear();
+        self.multi_selected_sessions.insert(sid);
+        self.last_clicked_session_id = Some(sid);
+    }
+
+    pub fn range_select_session(&mut self, sid: SessionId) {
+        if self
+            .session_by_id(sid)
+            .is_none_or(|s| s.role == SessionRole::Assistant)
+        {
+            return;
+        }
+        self.multi_selected_projects.clear();
+        let order = self.visible_sidebar_session_order();
+        let anchor = self
+            .last_clicked_session_id
+            .or(self.selected_session_id)
+            .filter(|id| order.contains(id));
+        if let (Some(a), Some(target_idx)) = (anchor, order.iter().position(|&id| id == sid))
+            && let Some(anchor_idx) = order.iter().position(|&id| id == a)
+        {
+            let (start, end) = if anchor_idx <= target_idx {
+                (anchor_idx, target_idx)
+            } else {
+                (target_idx, anchor_idx)
+            };
+            self.multi_selected_sessions.clear();
+            for &id in &order[start..=end] {
+                self.multi_selected_sessions.insert(id);
+            }
+        } else {
+            self.multi_selected_sessions.insert(sid);
+        }
+        self.last_clicked_session_id = Some(sid);
+    }
+
+    pub fn multi_selected_sessions_ordered(&self) -> Vec<SessionId> {
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+        for sid in self.visible_sidebar_session_order() {
+            if self.multi_selected_sessions.contains(&sid) && seen.insert(sid) {
+                ordered.push(sid);
+            }
+        }
+        for s in &self.sessions {
+            if self.multi_selected_sessions.contains(&s.id) && seen.insert(s.id) {
+                ordered.push(s.id);
+            }
+        }
+        ordered
+    }
+
+    pub fn toggle_multi_select_project(&mut self, path: &str) {
+        let norm = normalize_project_path(path);
+        let Some(actual) = self
+            .projects
+            .iter()
+            .find(|p| normalize_project_path(&p.path) == norm)
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        self.multi_selected_sessions.clear();
+        if !self.multi_selected_projects.remove(&actual) {
+            self.multi_selected_projects.insert(actual.clone());
+        }
+        self.last_clicked_project_path = Some(actual);
+    }
+
+    pub fn add_project_to_multi_select(&mut self, path: &str) {
+        let norm = normalize_project_path(path);
+        let Some(actual) = self
+            .projects
+            .iter()
+            .find(|p| normalize_project_path(&p.path) == norm)
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        self.multi_selected_sessions.clear();
+        self.multi_selected_projects.insert(actual.clone());
+        self.last_clicked_project_path = Some(actual);
+    }
+
+    pub fn range_select_project(&mut self, path: &str) {
+        let norm = normalize_project_path(path);
+        let order = self.visible_sidebar_project_order();
+        let Some(target_idx) = order.iter().position(|p| normalize_project_path(p) == norm) else {
+            self.toggle_multi_select_project(path);
+            return;
+        };
+        self.multi_selected_sessions.clear();
+        let anchor_path = self
+            .last_clicked_project_path
+            .clone()
+            .or_else(|| Some(self.workspace_path.clone()));
+        if let Some(a) = anchor_path
+            && let Some(anchor_idx) = order
+                .iter()
+                .position(|p| normalize_project_path(p) == normalize_project_path(&a))
+        {
+            let (start, end) = if anchor_idx <= target_idx {
+                (anchor_idx, target_idx)
+            } else {
+                (target_idx, anchor_idx)
+            };
+            self.multi_selected_projects.clear();
+            for p in &order[start..=end] {
+                self.multi_selected_projects.insert(p.clone());
+            }
+        } else {
+            self.multi_selected_projects
+                .insert(order[target_idx].clone());
+        }
+        self.last_clicked_project_path = Some(order[target_idx].clone());
+    }
+
+    pub fn multi_selected_projects_ordered(&self) -> Vec<String> {
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+        for p in self.visible_sidebar_project_order() {
+            if self.multi_selected_projects.contains(&p) && seen.insert(p.clone()) {
+                ordered.push(p);
+            }
+        }
+        for proj in &self.projects {
+            if self.multi_selected_projects.contains(&proj.path) && seen.insert(proj.path.clone()) {
+                ordered.push(proj.path.clone());
+            }
+        }
+        ordered
+    }
+
+    pub fn create_thread_group(
+        &mut self,
+        name: Option<String>,
+        sids: Vec<SessionId>,
+    ) -> Option<ThreadGroup> {
+        let mut clean_ids: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for sid in sids {
+            if self
+                .session_by_id(sid)
+                .is_some_and(|s| s.role != SessionRole::Assistant)
+                && seen.insert(sid)
+            {
+                clean_ids.push(sid.to_string());
+            }
+        }
+        if clean_ids.is_empty() {
+            return None;
+        }
+        let id_set: HashSet<String> = clean_ids.iter().cloned().collect();
+        for existing in &mut self.thread_groups {
+            existing.session_ids.retain(|id| !id_set.contains(id));
+        }
+        self.thread_groups.retain(|g| !g.session_ids.is_empty());
+
+        let resolved_name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Group {}", self.thread_groups.len() + 1));
+        let group = ThreadGroup {
+            id: new_id().to_string(),
+            name: resolved_name,
+            session_ids: clean_ids,
+            collapsed: false,
+        };
+        self.thread_groups.push(group.clone());
+        self.multi_selected_sessions.clear();
+        self.save_preferences();
+        Some(group)
+    }
+
+    pub fn toggle_thread_group_collapsed(&mut self, group_id: &str) {
+        if let Some(group) = self.thread_groups.iter_mut().find(|g| g.id == group_id) {
+            group.collapsed = !group.collapsed;
+            self.save_preferences();
+        }
+    }
+
+    pub fn ungroup_threads(&mut self, group_id: &str) -> bool {
+        let before = self.thread_groups.len();
+        self.thread_groups.retain(|g| g.id != group_id);
+        if self.thread_groups.len() != before {
+            if self.renaming_group_id.as_deref() == Some(group_id) {
+                self.cancel_rename_session();
+            }
+            self.save_preferences();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn thread_group_session_ids(&self, group_id: &str) -> Vec<SessionId> {
+        let Some(group) = self.thread_groups.iter().find(|g| g.id == group_id) else {
+            return Vec::new();
+        };
+        group
+            .session_ids
+            .iter()
+            .filter_map(|raw| Uuid::parse_str(raw).ok())
+            .filter(|sid| self.session_by_id(*sid).is_some())
+            .collect()
+    }
+
+    pub fn create_project_group(
+        &mut self,
+        name: Option<String>,
+        paths: Vec<String>,
+    ) -> Option<ProjectGroup> {
+        let mut clean_paths: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for p in paths {
+            let norm = normalize_project_path(&p);
+            if let Some(proj) = self
+                .projects
+                .iter()
+                .find(|pr| normalize_project_path(&pr.path) == norm)
+                && seen.insert(norm)
+            {
+                clean_paths.push(proj.path.clone());
+            }
+        }
+        if clean_paths.is_empty() {
+            return None;
+        }
+        let path_set: HashSet<String> = clean_paths
+            .iter()
+            .map(|p| normalize_project_path(p))
+            .collect();
+        for existing in &mut self.project_groups {
+            existing
+                .project_paths
+                .retain(|p| !path_set.contains(&normalize_project_path(p)));
+        }
+        self.project_groups.retain(|g| !g.project_paths.is_empty());
+
+        let resolved_name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Project Group {}", self.project_groups.len() + 1));
+        let group = ProjectGroup {
+            id: new_id().to_string(),
+            name: resolved_name,
+            project_paths: clean_paths,
+            collapsed: false,
+        };
+        self.project_groups.push(group.clone());
+        self.multi_selected_projects.clear();
+        self.save_preferences();
+        Some(group)
+    }
+
+    pub fn toggle_project_group_collapsed(&mut self, group_id: &str) {
+        if let Some(group) = self.project_groups.iter_mut().find(|g| g.id == group_id) {
+            group.collapsed = !group.collapsed;
+            self.save_preferences();
+        }
+    }
+
+    pub fn ungroup_projects(&mut self, group_id: &str) -> bool {
+        let before = self.project_groups.len();
+        self.project_groups.retain(|g| g.id != group_id);
+        if self.project_groups.len() != before {
+            if self.renaming_group_id.as_deref() == Some(group_id) {
+                self.cancel_rename_session();
+            }
+            self.save_preferences();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn project_group_paths(&self, group_id: &str) -> Vec<String> {
+        let Some(group) = self.project_groups.iter().find(|g| g.id == group_id) else {
+            return Vec::new();
+        };
+        group
+            .project_paths
+            .iter()
+            .filter_map(|p| {
+                let norm = normalize_project_path(p);
+                self.projects
+                    .iter()
+                    .find(|pr| normalize_project_path(&pr.path) == norm)
+                    .map(|pr| pr.path.clone())
+            })
+            .collect()
+    }
+
+    /// Opens up to 4 selected sessions together in a balanced Split View layout.
+    pub fn open_sessions_in_split_group(&mut self, sids: &[SessionId]) -> usize {
+        let valid: Vec<SessionId> = sids
+            .iter()
+            .copied()
+            .filter(|sid| self.session_by_id(*sid).is_some())
+            .take(4)
+            .collect();
+        if valid.is_empty() {
+            return 0;
+        }
+        if valid.len() == 1 {
+            self.select_session(valid[0]);
+            return 1;
+        }
+        let first_id = PaneId::new();
+        self.split_root = SplitNode::Leaf {
+            id: first_id,
+            session_id: Some(valid[0]),
+            show_new_agent: false,
+        };
+        self.focused_pane_id = first_id;
+        self.selected_session_id = Some(valid[0]);
+        self.center_view = CenterView::Session;
+
+        for (idx, &sid) in valid.iter().skip(1).enumerate() {
+            let axis = if valid.len() == 4 && idx >= 1 {
+                SplitAxis::Vertical
+            } else {
+                SplitAxis::Horizontal
+            };
+            if valid.len() == 4 && idx == 2 {
+                self.focused_pane_id = first_id;
+            }
+            self.split_focused_pane(axis, Some(sid));
+        }
+        self.equalize_splits();
+        self.focus_pane(first_id);
+        valid.len()
     }
 
     /// Commits the current inline rename draft optimistically, returning `(session_id, new_label)`.
@@ -1634,6 +2227,9 @@ impl WorkspaceState {
 
     pub fn resolve_model_arg(&self) -> Option<String> {
         let model = self.selected_model_option()?;
+        if self.is_model_hidden(model.provider, &model.id) {
+            return None;
+        }
         if model.id.is_empty() || model.id == "default" {
             return None;
         }
@@ -1647,6 +2243,36 @@ impl WorkspaceState {
             };
         }
         Some(model.id.clone())
+    }
+
+    /// Resolves an enabled model argument for `provider`, guaranteeing disabled models are never
+    /// used — even implicitly via CLI defaults when a provider has disabled models.
+    pub fn resolve_model_arg_for_provider(&self, provider: AgentKind) -> Option<String> {
+        if matches!(provider, AgentKind::Shell | AgentKind::Mock) {
+            return None;
+        }
+        if provider == self.selected_provider
+            && !self.is_model_hidden(provider, &self.selected_model_id)
+        {
+            return self.resolve_model_arg();
+        }
+        if let Some(opt) = self.first_enabled_model_for_provider(provider) {
+            if opt.id.is_empty() || opt.id == "default" {
+                return None;
+            }
+            if opt.provider == AgentKind::Agy && opt.supports_effort {
+                let slug = self.selected_effort.slug();
+                return match self.selected_effort {
+                    EffortLevel::Low
+                    | EffortLevel::Medium
+                    | EffortLevel::High
+                    | EffortLevel::XHigh => Some(format!("{}-{slug}", opt.id)),
+                    EffortLevel::Max => Some(format!("{}::{slug}", opt.id)),
+                };
+            }
+            return Some(opt.id.clone());
+        }
+        None
     }
 
     /// Syncs `selected_provider`, `selected_model_id`, and `selected_effort` from a GUI session.
@@ -1764,12 +2390,66 @@ impl WorkspaceState {
     }
 
     pub fn model_key(provider: AgentKind, model_id: &str) -> String {
-        format!("{}:{}", provider.as_str(), model_id)
+        ModelPolicyConfig::model_key(provider, model_id)
     }
 
     pub fn is_model_hidden(&self, provider: AgentKind, model_id: &str) -> bool {
+        if matches!(provider, AgentKind::Shell | AgentKind::Mock) {
+            return false;
+        }
         let key = Self::model_key(provider, model_id);
-        self.model_prefs.hidden_models.iter().any(|k| k == &key)
+        let exact = format!(
+            "{}:{}",
+            provider.as_str(),
+            model_id.trim().to_ascii_lowercase()
+        );
+        self.model_prefs.hidden_models.iter().any(|k| {
+            let kl = k.trim().to_ascii_lowercase();
+            kl == key || kl == exact
+        })
+    }
+
+    pub fn enabled_models_for_provider(&self, provider: AgentKind) -> Vec<&ModelOption> {
+        self.models
+            .iter()
+            .filter(|m| m.provider == provider && !self.is_model_hidden(m.provider, &m.id))
+            .collect()
+    }
+
+    pub fn first_enabled_model_for_provider(&self, provider: AgentKind) -> Option<&ModelOption> {
+        self.recent_visible_models()
+            .into_iter()
+            .find(|m| m.provider == provider)
+            .or_else(|| {
+                self.enabled_models_for_provider(provider)
+                    .into_iter()
+                    .next()
+            })
+    }
+
+    pub fn is_provider_completely_disabled(&self, provider: AgentKind) -> bool {
+        if matches!(provider, AgentKind::Shell | AgentKind::Mock) {
+            return false;
+        }
+        let has_catalog_models = self.models.iter().any(|m| m.provider == provider);
+        has_catalog_models && self.enabled_models_for_provider(provider).is_empty()
+    }
+
+    pub fn model_policy_config(&self) -> ModelPolicyConfig {
+        let mut catalog: std::collections::BTreeMap<AgentKind, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for m in &self.models {
+            if matches!(m.provider, AgentKind::Shell | AgentKind::Mock) {
+                continue;
+            }
+            catalog.entry(m.provider).or_default().push(m.id.clone());
+        }
+        ModelPolicyConfig {
+            disabled_models: self.model_prefs.hidden_models.clone(),
+            recent_models: self.model_prefs.recent_models.clone(),
+            catalog,
+        }
+        .sanitized()
     }
 
     pub fn toggle_model_hidden(&mut self, provider: AgentKind, model_id: &str) {
@@ -1778,20 +2458,16 @@ impl WorkspaceState {
             .model_prefs
             .hidden_models
             .iter()
-            .position(|k| k == &key)
+            .position(|k| k.eq_ignore_ascii_case(&key))
         {
             self.model_prefs.hidden_models.remove(pos);
         } else {
             self.model_prefs.hidden_models.push(key);
             if self.selected_provider == provider
-                && self.selected_model_id == model_id
-                && let Some((next_provider, next_id)) = self
-                    .visible_models()
-                    .first()
-                    .map(|m| (m.provider, m.id.clone()))
+                && ModelPolicyConfig::base_model_id(&self.selected_model_id)
+                    == ModelPolicyConfig::base_model_id(model_id)
             {
-                self.selected_provider = next_provider;
-                self.selected_model_id = next_id;
+                self.sync_model_for_provider();
             }
         }
         self.save_preferences();
@@ -1832,6 +2508,14 @@ impl WorkspaceState {
     }
 
     pub fn select_model(&mut self, provider: AgentKind, model_id: String) {
+        if self.is_model_hidden(provider, &model_id) {
+            self.status_banner = Some(format!(
+                "Model `{model_id}` on {} is disabled in Settings → Models.",
+                provider.display_name()
+            ));
+            self.model_menu_open = false;
+            return;
+        }
         self.selected_provider = provider;
         self.selected_model_id = model_id.clone();
         self.provider_user_selected = true;
@@ -1890,30 +2574,37 @@ impl WorkspaceState {
                 self.model_prefs.clone(),
             )
             .with_thread_order(self.thread_order.iter().map(Uuid::to_string).collect())
+            .with_thread_groups(self.thread_groups.clone())
+            .with_project_groups(self.project_groups.clone())
             .save();
         }
     }
 
     fn sync_model_for_provider(&mut self) {
+        if matches!(self.selected_provider, AgentKind::Shell | AgentKind::Mock) {
+            return;
+        }
         let already_matches = self.models.iter().any(|m| {
             m.provider == self.selected_provider
                 && m.id == self.selected_model_id
                 && !self.is_model_hidden(m.provider, &m.id)
         });
-        if !already_matches
-            && let Some(first) = self
-                .models
-                .iter()
-                .find(|m| {
-                    m.provider == self.selected_provider && !self.is_model_hidden(m.provider, &m.id)
-                })
-                .or_else(|| {
-                    self.models
-                        .iter()
-                        .find(|m| m.provider == self.selected_provider)
-                })
-        {
+        if already_matches {
+            return;
+        }
+        if let Some(first) = self.first_enabled_model_for_provider(self.selected_provider) {
             self.selected_model_id = first.id.clone();
+            return;
+        }
+        // Current provider has ZERO enabled models: automatically switch to the first enabled
+        // model across other providers so a disabled model is NEVER selected.
+        if let Some((next_provider, next_id)) = self
+            .visible_models()
+            .first()
+            .map(|m| (m.provider, m.id.clone()))
+        {
+            self.selected_provider = next_provider;
+            self.selected_model_id = next_id;
         }
     }
 
@@ -2585,6 +3276,27 @@ impl WorkspaceState {
         self.composer_drafts.remove(&session_id);
         self.hydrated_terminals.remove(&session_id);
         self.thread_order.retain(|&id| id != session_id);
+        self.multi_selected_sessions.remove(&session_id);
+        if self.last_clicked_session_id == Some(session_id) {
+            self.last_clicked_session_id = None;
+        }
+        let sid_str = session_id.to_string();
+        let mut groups_changed = false;
+        for group in &mut self.thread_groups {
+            let before = group.session_ids.len();
+            group.session_ids.retain(|id| id != &sid_str);
+            if group.session_ids.len() != before {
+                groups_changed = true;
+            }
+        }
+        let before_groups = self.thread_groups.len();
+        self.thread_groups.retain(|g| !g.session_ids.is_empty());
+        if self.thread_groups.len() != before_groups {
+            groups_changed = true;
+        }
+        if groups_changed {
+            self.save_preferences();
+        }
         if self.renaming_session_id == Some(session_id) {
             self.cancel_rename_session();
         }
@@ -2721,15 +3433,25 @@ impl WorkspaceState {
     }
 
     fn auto_pick_installed_provider(&mut self) {
-        let current_installed = self
+        let current_usable = self
             .providers
             .iter()
-            .any(|p| p.agent == self.selected_provider && p.installed);
-        if self.provider_user_selected && current_installed {
+            .any(|p| p.agent == self.selected_provider && p.installed)
+            && !self.is_provider_completely_disabled(self.selected_provider);
+        if self.provider_user_selected && current_usable {
+            self.sync_model_for_provider();
             return;
         }
-        if let Some(best) = pick_preferred_installed_provider(&self.providers) {
+        let enabled_providers: Vec<ProviderStatus> = self
+            .providers
+            .iter()
+            .filter(|p| !self.is_provider_completely_disabled(p.agent))
+            .cloned()
+            .collect();
+        if let Some(best) = pick_preferred_installed_provider(&enabled_providers) {
             self.selected_provider = best;
+            self.sync_model_for_provider();
+        } else {
             self.sync_model_for_provider();
         }
     }
@@ -3168,6 +3890,7 @@ impl WorkspaceState {
                 self.merge_usage_snapshots(snapshots);
                 self.usage_refreshing = false;
             }
+            BridgeNotification::ModelPolicyLoaded(_) => {}
             BridgeNotification::MemoriesLoaded(memories) => {
                 self.shared_memories = memories;
             }
@@ -3362,6 +4085,7 @@ impl WorkspaceState {
                 self.merge_usage_snapshots(snapshots);
                 self.usage_refreshing = false;
             }
+            DaemonEvent::ModelPolicyUpdated { .. } => {}
             DaemonEvent::MemoryUpdated { entry } => {
                 upsert_memory(&mut self.shared_memories, entry);
             }
@@ -5166,5 +5890,155 @@ mod tests {
             })
             .sum();
         assert!((area_sum - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn disabled_models_cannot_be_selected_and_completely_disabled_provider_falls_back() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        assert_eq!(state.selected_provider, AgentKind::Agy);
+        assert_eq!(state.selected_model_id, "gemini-4-neon");
+
+        // Disable gemini-4-neon -> effort-suffixed variants are also detected as disabled,
+        // and active selection automatically moves away from gemini-4-neon.
+        state.toggle_model_hidden(AgentKind::Agy, "gemini-4-neon");
+        assert!(state.is_model_hidden(AgentKind::Agy, "gemini-4-neon"));
+        assert!(state.is_model_hidden(AgentKind::Agy, "gemini-4-neon-high"));
+        assert!(state.is_model_hidden(AgentKind::Agy, "gemini-4-neon::max"));
+        assert_ne!(state.selected_model_id, "gemini-4-neon");
+
+        // Explicit select_model on a disabled model is refused.
+        let prev_model = state.selected_model_id.clone();
+        state.select_model(AgentKind::Agy, "gemini-4-neon".to_string());
+        assert_eq!(state.selected_model_id, prev_model);
+
+        // Disable ALL models under Agy -> Agy is completely disabled, selection automatically
+        // moves to an enabled provider (Claude), and resolve_model_arg_for_provider(Agy) is None.
+        let agy_ids: Vec<String> = state
+            .models_for_provider(AgentKind::Agy)
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        for id in agy_ids {
+            if !state.is_model_hidden(AgentKind::Agy, &id) {
+                state.toggle_model_hidden(AgentKind::Agy, &id);
+            }
+        }
+        assert!(state.is_provider_completely_disabled(AgentKind::Agy));
+        assert_ne!(state.selected_provider, AgentKind::Agy);
+        assert_eq!(state.resolve_model_arg_for_provider(AgentKind::Agy), None);
+
+        // ModelPolicyConfig mirrors disabled models & full catalog for xqcd enforcement.
+        let policy = state.model_policy_config();
+        assert!(policy.is_provider_completely_disabled(AgentKind::Agy));
+        assert!(!policy.is_provider_completely_disabled(AgentKind::Claude));
+    }
+
+    #[test]
+    fn multi_select_and_groups_for_threads_and_projects_roundtrip_cleanly() {
+        let mut state = WorkspaceState::new_with_projects(
+            "/tmp/proj-a",
+            vec![
+                ProjectEntry::from_path("/tmp/proj-a"),
+                ProjectEntry::from_path("/tmp/proj-b"),
+                ProjectEntry::from_path("/tmp/proj-c"),
+            ],
+            false,
+        );
+        let s1 = make_session("Alpha", "/tmp/proj-a", SessionMode::Gui, AgentState::Idle);
+        let s2 = make_session("Beta", "/tmp/proj-a", SessionMode::Gui, AgentState::Idle);
+        let s3 = make_session("Gamma", "/tmp/proj-a", SessionMode::Gui, AgentState::Idle);
+        let (id1, id2, id3) = (s1.id, s2.id, s3.id);
+        state.apply_bridge_notification(BridgeNotification::SessionsLoaded(vec![s1, s2, s3]));
+
+        // Thread multi-select: Cmd-toggle & Shift-range select (follows visual sidebar order).
+        let vis = state.visible_sidebar_session_order();
+        assert_eq!(vis.len(), 3);
+        let (first, middle, last) = (vis[0], vis[1], vis[2]);
+        state.toggle_multi_select_session(first);
+        assert_eq!(state.multi_selected_sessions_ordered(), vec![first]);
+        state.range_select_session(last);
+        assert_eq!(
+            state.multi_selected_sessions_ordered(),
+            vec![first, middle, last]
+        );
+        state.toggle_multi_select_session(middle);
+        assert_eq!(state.multi_selected_sessions_ordered(), vec![first, last]);
+
+        // Create ThreadGroup, rename it, collapse/expand, open in Split View, then ungroup.
+        let tg = state
+            .create_thread_group(None, vec![id1, id3])
+            .expect("thread group created");
+        assert_eq!(tg.name, "Group 1");
+        assert!(state.multi_selected_sessions.is_empty());
+        assert!(state.grouped_session_ids().contains(&id1));
+        assert!(state.grouped_session_ids().contains(&id3));
+
+        assert!(state.start_rename_group(tg.id.clone()));
+        state.rename_draft = "Core Agents".into();
+        let renamed = state.commit_rename_group().unwrap();
+        assert_eq!(renamed.1, "Core Agents");
+        assert_eq!(state.thread_groups[0].name, "Core Agents");
+
+        state.toggle_thread_group_collapsed(&tg.id);
+        assert!(state.thread_groups[0].collapsed);
+        state.toggle_thread_group_collapsed(&tg.id);
+        assert!(!state.thread_groups[0].collapsed);
+
+        let split_opened = state.open_sessions_in_split_group(&[id1, id2, id3]);
+        assert_eq!(split_opened, 3);
+        assert_eq!(state.pane_count(), 3);
+
+        // Removing a grouped session prunes it from the group; removing the last drops the group.
+        state.remove_session(id1);
+        assert_eq!(state.thread_groups.len(), 1);
+        assert_eq!(state.thread_groups[0].session_ids, vec![id3.to_string()]);
+        state.remove_session(id3);
+        assert!(state.thread_groups.is_empty());
+
+        // Project multi-select: Cmd-toggle, Shift-range select, ProjectGroup create/rename/prune.
+        state.toggle_multi_select_project("/tmp/proj-a");
+        state.range_select_project("/tmp/proj-c");
+        assert_eq!(
+            state.multi_selected_projects_ordered(),
+            vec![
+                "/tmp/proj-a".to_string(),
+                "/tmp/proj-b".to_string(),
+                "/tmp/proj-c".to_string()
+            ]
+        );
+        let pg = state
+            .create_project_group(
+                Some("Frontend Repos".into()),
+                vec!["/tmp/proj-a".into(), "/tmp/proj-b".into()],
+            )
+            .expect("project group created");
+        assert_eq!(pg.name, "Frontend Repos");
+        assert!(state.multi_selected_projects.is_empty());
+        assert_eq!(state.project_group_paths(&pg.id).len(), 2);
+
+        // AppPreferences roundtrip preserves thread_groups & project_groups cleanly.
+        let prefs_path = std::env::temp_dir().join(format!("xqcode-prefs-{}.json", new_id()));
+        let saved = AppPreferences::new(
+            state.terminal_prefs.clone(),
+            state.general_prefs.clone(),
+            state.model_prefs.clone(),
+        )
+        .with_thread_groups(vec![ThreadGroup {
+            id: "tg-1".into(),
+            name: "Swarm".into(),
+            session_ids: vec![id2.to_string()],
+            collapsed: false,
+        }])
+        .with_project_groups(state.project_groups.clone());
+        saved.save_to_path(&prefs_path);
+        let reloaded = AppPreferences::load_from_path(&prefs_path);
+        let _ = std::fs::remove_file(&prefs_path);
+        assert_eq!(reloaded.thread_groups.len(), 1);
+        assert_eq!(reloaded.thread_groups[0].name, "Swarm");
+        assert_eq!(reloaded.project_groups.len(), 1);
+        assert_eq!(reloaded.project_groups[0].name, "Frontend Repos");
+
+        assert!(state.ungroup_projects(&pg.id));
+        assert!(state.project_groups.is_empty());
     }
 }

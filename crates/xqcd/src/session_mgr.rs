@@ -21,10 +21,10 @@ use xqcode_plugins::{OverlayPipeline, discover_antigravity_hooks, discover_plugi
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactRef, BlockedKind, ChatMessage, ChatRole, DaemonEvent,
     DaemonRequest, DaemonResponse, DaemonStatusInfo, GitDiffResult, GitStatusSnapshot,
-    KnowledgeMode, MemoryEntry, OverlayContext, OverlayHookPoint, OverlayVerdict, ProjectRecord,
-    ProviderUsageLimitsConfig, ProviderUsageSnapshot, ProviderUsageWindow, RemoteHostConfig,
-    SessionId, SessionInfo, SessionMode, SessionRole, SwarmPattern, SwarmRun, UsageTelemetry,
-    WorkerSpec, WorkerState, new_id,
+    KnowledgeMode, MemoryEntry, ModelPolicyConfig, OverlayContext, OverlayHookPoint,
+    OverlayVerdict, ProjectRecord, ProviderUsageLimitsConfig, ProviderUsageSnapshot,
+    ProviderUsageWindow, RemoteHostConfig, SessionId, SessionInfo, SessionMode, SessionRole,
+    SwarmPattern, SwarmRun, UsageTelemetry, WorkerSpec, WorkerState, new_id,
 };
 
 use crate::mobile_http::MobileHttpServer;
@@ -1059,7 +1059,40 @@ impl DaemonState {
             DaemonRequest::CheckProviderUsage { agent, refresh } => {
                 self.check_provider_usage_rpc(agent, refresh).await
             }
+
+            DaemonRequest::GetModelPolicy => self.get_model_policy(),
+
+            DaemonRequest::SetModelPolicy { config } => self.set_model_policy(config),
         }
+    }
+
+    // --- Model Enable/Disable Policy (Settings -> Models) ---
+
+    fn current_model_policy(&self) -> ModelPolicyConfig {
+        if let Ok(Some(cfg)) = self.ledger.get_model_policy_config() {
+            return cfg;
+        }
+        #[cfg(not(test))]
+        {
+            if let Some(from_prefs) = load_model_policy_from_desktop_prefs() {
+                return from_prefs;
+            }
+        }
+        ModelPolicyConfig::default()
+    }
+
+    fn get_model_policy(&self) -> Result<serde_json::Value, RpcError> {
+        let config = self.current_model_policy();
+        Ok(serde_json::json!({ "config": config }))
+    }
+
+    fn set_model_policy(&self, config: ModelPolicyConfig) -> Result<serde_json::Value, RpcError> {
+        let sanitized = config.sanitized();
+        self.ledger.set_model_policy_config(&sanitized)?;
+        let _ = self.events_tx.send(DaemonEvent::ModelPolicyUpdated {
+            config: sanitized.clone(),
+        });
+        Ok(serde_json::json!({ "config": sanitized }))
     }
 
     // --- Per-Provider Usage Limit Guardrails ---
@@ -1243,6 +1276,19 @@ impl DaemonState {
             .get_session(session_id)?
             .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
 
+        let target_agent = agent.unwrap_or(session.agent);
+        let raw_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let policy = self.current_model_policy();
+        let normalized_model = if session.mode == SessionMode::Gui {
+            policy
+                .resolve_dispatch_model(target_agent, raw_model.as_deref())
+                .map_err(RpcError::invalid)?
+        } else {
+            raw_model
+        };
+
         let mut reset_resume = false;
         if let Some(new_agent) = agent
             && new_agent != session.agent
@@ -1252,9 +1298,6 @@ impl DaemonState {
             reset_resume = true;
         }
 
-        let normalized_model = model
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
         if normalized_model != session.model {
             session.model = normalized_model;
             reset_resume = true;
@@ -1617,6 +1660,13 @@ impl DaemonState {
                     command = parsed;
                 }
             }
+        }
+
+        if agent != AgentKind::Shell && agent != AgentKind::Mock {
+            let policy = self.current_model_policy();
+            model = policy
+                .resolve_dispatch_model(agent, model.as_deref())
+                .map_err(RpcError::invalid)?;
         }
 
         let id = new_id();
@@ -2083,6 +2133,55 @@ impl DaemonState {
         force_continue_depth: u32,
     ) {
         let session_id = session.id;
+        // Enforce Settings -> Models disabled-model policy before invoking any adapter.
+        if session.agent != AgentKind::Mock && session.agent != AgentKind::Shell {
+            let policy = self.current_model_policy();
+            match policy.resolve_dispatch_model(session.agent, session.model.as_deref()) {
+                Ok(resolved_model) => {
+                    if resolved_model != session.model {
+                        self.merge_latest_user_fields(&mut session);
+                        session.model = resolved_model;
+                        session.updated_at = Utc::now();
+                        let _ = self.ledger.upsert_session(&session);
+                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                            session: session.clone(),
+                        });
+                    }
+                }
+                Err(disabled_reason) => {
+                    if self
+                        .try_auto_failover_provider(
+                            &mut session,
+                            &prompt,
+                            &disabled_reason,
+                            failover_depth,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    self.merge_latest_user_fields(&mut session);
+                    session.state = AgentState::Error {
+                        message: disabled_reason.clone(),
+                    };
+                    session.updated_at = Utc::now();
+                    let _ = self.ledger.upsert_session(&session);
+                    let _ = self.append_and_emit_message(
+                        session_id,
+                        ChatRole::System,
+                        disabled_reason,
+                        None,
+                        None,
+                    );
+                    let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                        session: session.clone(),
+                    });
+                    self.sync_swarm_worker_state(session_id, WorkerState::Failed);
+                    self.report_worker_status_to_parent(&session);
+                    return;
+                }
+            }
+        }
         let Some(adapter) = self.adapters.get(session.agent) else {
             let msg = format!(
                 "no adapter registered for agent `{}`",
@@ -2713,6 +2812,10 @@ impl DaemonState {
         if agent == AgentKind::Shell || self.adapters.get(agent).is_none() {
             return false;
         }
+        let policy = self.current_model_policy();
+        if policy.resolve_dispatch_model(agent, model).is_err() {
+            return false;
+        }
         if find_binary_in_path_async(agent.as_str()).await.is_none() {
             return false;
         }
@@ -2768,21 +2871,38 @@ impl DaemonState {
 
         let old_agent = session.agent;
         let old_model = session.model.clone();
+        let policy = self.current_model_policy();
 
-        // 1) If a specific model override failed on an otherwise healthy provider, retry once with
-        //    the provider's default model before switching providers.
-        if old_model.is_some()
+        // 1) If a specific model failed or was disabled on an otherwise healthy provider,
+        //    retry once with another enabled model on the same provider before switching providers.
+        let same_provider_alt: Option<Option<String>> =
+            if old_model.is_some() && !policy.is_provider_completely_disabled(old_agent) {
+                if policy.has_disabled_models_for(old_agent) {
+                    policy
+                        .next_enabled_model_excluding(old_agent, old_model.as_deref())
+                        .map(Some)
+                } else {
+                    Some(None)
+                }
+            } else {
+                None
+            };
+        let is_disabled_err = err_msg.contains("disabled in Settings");
+        if let Some(alt_model) = same_provider_alt
             && failover_depth == 0
-            && is_specific_model_error(err_msg)
-            && self.is_agent_healthy_for_dispatch(old_agent, None).await
+            && (is_specific_model_error(err_msg) || is_disabled_err)
+            && self
+                .is_agent_healthy_for_dispatch(old_agent, alt_model.as_deref())
+                .await
         {
             self.merge_latest_user_fields(session);
             self.resume_tokens.lock().remove(&session.id);
-            session.model = None;
+            session.model = alt_model.clone();
+            let alt_display = alt_model.as_deref().unwrap_or("default model");
             session.state = AgentState::Working {
                 progress: None,
                 message: Some(format!(
-                    "Model unavailable on {}; retrying with default model",
+                    "Model unavailable on {}; retrying with {alt_display}",
                     old_agent.display_name()
                 )),
             };
@@ -2791,14 +2911,14 @@ impl DaemonState {
             self.sync_swarm_worker_agent_and_state(
                 session.id,
                 old_agent,
-                None,
+                alt_model.clone(),
                 WorkerState::Running,
             );
             let _ = self.append_and_emit_message(
                 session.id,
                 ChatRole::System,
                 format!(
-                    "Model `{}` unavailable on {} ({}); automatically retrying with default model.",
+                    "Model `{}` unavailable on {} ({}); automatically retrying with `{alt_display}`.",
                     old_model.as_deref().unwrap_or("default"),
                     old_agent.display_name(),
                     summarize_text(err_msg, 120)
@@ -2819,7 +2939,8 @@ impl DaemonState {
             return true;
         }
 
-        // 2) Switch to the next healthy installed provider (never picking usage-limit-blocked agents).
+        // 2) Switch to the next healthy installed provider (never picking usage-limit-blocked
+        //    or disabled-model agents).
         let preferred: Vec<AgentKind> = match &session.quota_policy {
             xqcode_proto::QuotaPolicy::FailoverModel { fallback } => vec![*fallback],
             _ => Vec::new(),
@@ -2830,6 +2951,7 @@ impl DaemonState {
         else {
             return false;
         };
+        let target_model = policy.resolve_dispatch_model(target, None).ok().flatten();
 
         self.merge_latest_user_fields(session);
         self.resume_tokens.lock().remove(&session.id);
@@ -2839,9 +2961,15 @@ impl DaemonState {
             old_agent.display_name(),
             summarize_text(err_msg, 120)
         );
-        let packet = build_handoff_packet(session, &messages, target, None, Some(reason.clone()));
+        let packet = build_handoff_packet(
+            session,
+            &messages,
+            target,
+            target_model.clone(),
+            Some(reason.clone()),
+        );
         session.agent = target;
-        session.model = None;
+        session.model = target_model.clone();
         session.label = rewrite_agent_suffix_in_label(&session.label, old_agent, target);
         session.state = AgentState::Working {
             progress: None,
@@ -2854,7 +2982,12 @@ impl DaemonState {
         session.telemetry.rate_limit_resets_at = None;
         session.updated_at = Utc::now();
         let _ = self.ledger.upsert_session(session);
-        self.sync_swarm_worker_agent_and_state(session.id, target, None, WorkerState::Running);
+        self.sync_swarm_worker_agent_and_state(
+            session.id,
+            target,
+            target_model,
+            WorkerState::Running,
+        );
         let _ = self.append_and_emit_message(
             session.id,
             ChatRole::System,
@@ -3144,20 +3277,29 @@ impl DaemonState {
             .ledger
             .get_session(session_id)?
             .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
+        let policy = self.current_model_policy();
+        let resolved_target_model =
+            if target_agent != AgentKind::Shell && target_agent != AgentKind::Mock {
+                policy
+                    .resolve_dispatch_model(target_agent, target_model.as_deref())
+                    .map_err(RpcError::invalid)?
+            } else {
+                target_model.clone()
+            };
         let messages = self.ledger.list_messages(session_id)?;
 
         let packet = build_handoff_packet(
             &session,
             &messages,
             target_agent,
-            target_model.clone(),
+            resolved_target_model.clone(),
             reason,
         );
 
         let prev_agent = session.agent;
         session.agent = target_agent;
-        if target_model.is_some() || target_agent != prev_agent {
-            session.model = target_model;
+        if resolved_target_model.is_some() || target_agent != prev_agent {
+            session.model = resolved_target_model;
         }
         if matches!(
             session.state,
@@ -3229,12 +3371,18 @@ impl DaemonState {
         let worker_templates = plan_swarm_workers(&mission, &pattern, &agents);
         let requested_workers = worker_templates.len().max(1);
 
+        let policy = self.current_model_policy();
         let mut checked_agents = HashSet::new();
         for tpl in &worker_templates {
-            if checked_agents.insert(tpl.1)
-                && let Some((reason, _)) = self.check_provider_usage_guard(tpl.1, None).await
-            {
-                return Err(RpcError::invalid(reason));
+            if checked_agents.insert(tpl.1) {
+                if tpl.1 != AgentKind::Mock {
+                    policy
+                        .resolve_dispatch_model(tpl.1, None)
+                        .map_err(RpcError::invalid)?;
+                }
+                if let Some((reason, _)) = self.check_provider_usage_guard(tpl.1, None).await {
+                    return Err(RpcError::invalid(reason));
+                }
             }
         }
 
@@ -3336,6 +3484,11 @@ impl DaemonState {
                 )
             };
 
+            let worker_model = if agent == AgentKind::Mock {
+                None
+            } else {
+                policy.resolve_dispatch_model(agent, None).ok().flatten()
+            };
             let sess_id = new_id();
             let sess = SessionInfo {
                 id: sess_id,
@@ -3344,7 +3497,7 @@ impl DaemonState {
                 host: self.config.host_name.clone(),
                 mode: SessionMode::Gui,
                 agent,
-                model: None,
+                model: worker_model.clone(),
                 state: session_state,
                 role: SessionRole::Worker,
                 knowledge_mode: ofa_config.mode_for_agent(agent),
@@ -3472,8 +3625,9 @@ impl DaemonState {
         let is_mock_swarm =
             root_agent == AgentKind::Mock && worker_agents.iter().all(|a| *a == AgentKind::Mock);
 
-        // Resolve healthy providers, automatically switching unavailable or usage-limit-blocked
-        // models/providers to another healthy installed provider instead of failing blindly.
+        // Resolve healthy providers, automatically switching unavailable, disabled-model, or
+        // usage-limit-blocked models/providers to another healthy enabled model/provider.
+        let policy = self.current_model_policy();
         let mut resolved_root_agent = root_agent;
         let mut resolved_root_model = root_model.clone();
         let mut root_switch_note: Option<String> = None;
@@ -3485,33 +3639,70 @@ impl DaemonState {
             {
                 return Err(RpcError::invalid(reason));
             }
-        } else if !self
-            .is_agent_healthy_for_dispatch(resolved_root_agent, resolved_root_model.as_deref())
-            .await
-        {
-            let guard_reason = self
-                .check_provider_usage_guard(resolved_root_agent, resolved_root_model.as_deref())
-                .await
-                .map(|(r, _)| r)
-                .unwrap_or_else(|| {
-                    format!(
-                        "provider `{}` CLI not installed",
-                        resolved_root_agent.as_str()
-                    )
-                });
-            if let Some(fallback) = self
-                .find_healthy_fallback_agent(resolved_root_agent, &worker_agents)
+        } else {
+            // First check if the requested model is disabled on an otherwise enabled provider;
+            // if so, switch cleanly to an enabled model on the same provider before failing over.
+            match policy.resolve_dispatch_model(resolved_root_agent, resolved_root_model.as_deref())
+            {
+                Ok(clean_model) => {
+                    resolved_root_model = clean_model;
+                }
+                Err(disabled_reason) => {
+                    if !policy.is_provider_completely_disabled(resolved_root_agent)
+                        && let Ok(alt_model) =
+                            policy.resolve_dispatch_model(resolved_root_agent, None)
+                    {
+                        root_switch_note = Some(format!(
+                            "{disabled_reason} Automatically switched orchestrator to enabled model `{}`.",
+                            alt_model.as_deref().unwrap_or("default")
+                        ));
+                        resolved_root_model = alt_model;
+                    }
+                }
+            }
+
+            if !self
+                .is_agent_healthy_for_dispatch(resolved_root_agent, resolved_root_model.as_deref())
                 .await
             {
-                root_switch_note = Some(format!(
-                    "Preferred orchestrator **{}** unavailable ({guard_reason}); automatically switched to **{}**.",
-                    resolved_root_agent.display_name(),
-                    fallback.display_name()
-                ));
-                resolved_root_agent = fallback;
-                resolved_root_model = None;
-            } else {
-                return Err(RpcError::invalid(guard_reason));
+                let guard_reason = match policy
+                    .resolve_dispatch_model(resolved_root_agent, resolved_root_model.as_deref())
+                {
+                    Err(reason) => reason,
+                    Ok(_) => self
+                        .check_provider_usage_guard(
+                            resolved_root_agent,
+                            resolved_root_model.as_deref(),
+                        )
+                        .await
+                        .map(|(r, _)| r)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "provider `{}` CLI not installed",
+                                resolved_root_agent.as_str()
+                            )
+                        }),
+                };
+                if let Some(fallback) = self
+                    .find_healthy_fallback_agent(resolved_root_agent, &worker_agents)
+                    .await
+                {
+                    let fallback_model =
+                        policy.resolve_dispatch_model(fallback, None).ok().flatten();
+                    root_switch_note = Some(format!(
+                        "Preferred orchestrator **{}** unavailable ({guard_reason}); automatically switched to **{}**{}.",
+                        resolved_root_agent.display_name(),
+                        fallback.display_name(),
+                        fallback_model
+                            .as_deref()
+                            .map(|m| format!(" (`{m}`)"))
+                            .unwrap_or_default()
+                    ));
+                    resolved_root_agent = fallback;
+                    resolved_root_model = fallback_model;
+                } else {
+                    return Err(RpcError::invalid(guard_reason));
+                }
             }
         }
 
@@ -3744,6 +3935,7 @@ impl DaemonState {
         target_worker_count: usize,
         max_running: usize,
     ) {
+        let policy = self.current_model_policy();
         let workspace_overview = scan_workspace_overview(&ws, 60);
         let planning_prompt = build_orchestrator_planning_prompt(
             &mission,
@@ -3752,20 +3944,35 @@ impl DaemonState {
             &healthy_pool,
             target_worker_count,
             &pattern,
+            &policy,
         );
 
         // Try planning on the chosen orchestrator agent; automatically fail over through the
-        // healthy pool if the preferred model/provider is unavailable or errors out.
+        // healthy enabled pool if the preferred model/provider is unavailable or errors out.
         let mut plan_output: Option<String> = None;
         let mut plan_strategy: Option<String> = None;
-        let mut candidates: Vec<(AgentKind, Option<String>)> =
-            vec![(root.agent, root.model.clone())];
-        if root.model.is_some() {
-            candidates.push((root.agent, None));
+        let mut candidates: Vec<(AgentKind, Option<String>)> = Vec::new();
+        if let Ok(resolved_primary) =
+            policy.resolve_dispatch_model(root.agent, root.model.as_deref())
+        {
+            candidates.push((root.agent, resolved_primary.clone()));
+            if resolved_primary.is_some() {
+                if policy.has_disabled_models_for(root.agent) {
+                    if let Some(alt) =
+                        policy.next_enabled_model_excluding(root.agent, resolved_primary.as_deref())
+                    {
+                        candidates.push((root.agent, Some(alt)));
+                    }
+                } else {
+                    candidates.push((root.agent, None));
+                }
+            }
         }
         for &a in &healthy_pool {
-            if a != root.agent {
-                candidates.push((a, None));
+            if a != root.agent
+                && let Ok(m) = policy.resolve_dispatch_model(a, None)
+            {
+                candidates.push((a, m));
             }
         }
 
@@ -3858,8 +4065,9 @@ impl DaemonState {
             }
         }
 
+        let policy = self.current_model_policy();
         let worker_plans = match plan_output.as_deref().and_then(|raw| {
-            parse_orchestrator_plan_json(raw, &healthy_pool, &mission, target_worker_count)
+            parse_orchestrator_plan_json(raw, &healthy_pool, &mission, target_worker_count, &policy)
         }) {
             Some((summary, plans)) => {
                 plan_strategy = summary;
@@ -3921,18 +4129,41 @@ impl DaemonState {
         let mut turns_to_spawn: Vec<(SessionInfo, String)> = Vec::new();
         let mut delegation_lines: Vec<String> = Vec::with_capacity(worker_plans.len());
 
+        let policy = self.current_model_policy();
         for (idx, mut plan) in worker_plans.into_iter().enumerate() {
-            // Double-check agent availability; auto-substitute healthy fallback if unavailable.
-            if plan.agent != AgentKind::Mock
-                && !self
+            // Strictly enforce Settings -> Models policy and provider health before spawning any worker.
+            if plan.agent != AgentKind::Mock {
+                match policy.resolve_dispatch_model(plan.agent, plan.model.as_deref()) {
+                    Ok(resolved_model) => {
+                        plan.model = resolved_model;
+                    }
+                    Err(_) => {
+                        if let Ok(enabled_model) = policy.resolve_dispatch_model(plan.agent, None) {
+                            plan.model = enabled_model;
+                        } else if let Some(fallback) = self
+                            .find_healthy_fallback_agent(plan.agent, healthy_pool)
+                            .await
+                        {
+                            let old = plan.agent;
+                            plan.agent = fallback;
+                            plan.label = rewrite_agent_suffix_in_label(&plan.label, old, fallback);
+                            plan.model =
+                                policy.resolve_dispatch_model(fallback, None).ok().flatten();
+                        }
+                    }
+                }
+                if !self
                     .is_agent_healthy_for_dispatch(plan.agent, plan.model.as_deref())
                     .await
-                && let Some(fallback) = self
-                    .find_healthy_fallback_agent(plan.agent, healthy_pool)
-                    .await
-            {
-                plan.agent = fallback;
-                plan.model = None;
+                    && let Some(fallback) = self
+                        .find_healthy_fallback_agent(plan.agent, healthy_pool)
+                        .await
+                {
+                    let old = plan.agent;
+                    plan.agent = fallback;
+                    plan.label = rewrite_agent_suffix_in_label(&plan.label, old, fallback);
+                    plan.model = policy.resolve_dispatch_model(fallback, None).ok().flatten();
+                }
             }
 
             let mut worktree_path = None;
@@ -4837,11 +5068,19 @@ impl DaemonState {
     }
 
     async fn pick_default_assistant_agent(&self) -> AgentKind {
+        let policy = self.current_model_policy();
         match tokio::time::timeout(
             DISCOVERY_TIMEOUT,
-            tokio::task::spawn_blocking(|| {
+            tokio::task::spawn_blocking(move || {
                 for &agent in AgentKind::all_coding_agents() {
-                    if find_binary_in_path(agent.as_str()).is_some() {
+                    if !policy.is_provider_completely_disabled(agent)
+                        && find_binary_in_path(agent.as_str()).is_some()
+                    {
+                        return agent;
+                    }
+                }
+                for &agent in AgentKind::all_coding_agents() {
+                    if !policy.is_provider_completely_disabled(agent) {
                         return agent;
                     }
                 }
@@ -4868,6 +5107,7 @@ impl DaemonState {
         agent: Option<AgentKind>,
         model: Option<String>,
     ) -> Result<serde_json::Value, RpcError> {
+        let policy = self.current_model_policy();
         let closed = self.closed_sessions.lock().clone();
         if let Some(mut existing) = self
             .ledger
@@ -4903,27 +5143,68 @@ impl DaemonState {
                 .filter(|s| !s.is_empty());
 
             if let Some(target_agent) = agent
-                && target_agent != existing.agent
                 && is_switchable_state
             {
-                existing.agent = target_agent;
-                existing.resume_command = None;
-                self.resume_tokens.lock().remove(&existing.id);
-                if normalized_model.is_none() {
-                    existing.model = None;
+                let resolved_model = policy
+                    .resolve_dispatch_model(target_agent, normalized_model.as_deref())
+                    .map_err(RpcError::invalid)?;
+                if target_agent != existing.agent {
+                    existing.agent = target_agent;
+                    existing.resume_command = None;
+                    self.resume_tokens.lock().remove(&existing.id);
+                    existing.model = resolved_model;
+                    if matches!(existing.state, AgentState::Error { .. }) {
+                        existing.state = AgentState::Idle;
+                    }
+                    changed = true;
+                } else if normalized_model.is_some() && existing.model != resolved_model {
+                    existing.model = resolved_model;
+                    self.resume_tokens.lock().remove(&existing.id);
+                    changed = true;
                 }
-                if matches!(existing.state, AgentState::Error { .. }) {
-                    existing.state = AgentState::Idle;
+            } else if let Some(target_model) = normalized_model
+                && is_switchable_state
+            {
+                let resolved_model = policy
+                    .resolve_dispatch_model(existing.agent, Some(&target_model))
+                    .map_err(RpcError::invalid)?;
+                if existing.model != resolved_model {
+                    existing.model = resolved_model;
+                    self.resume_tokens.lock().remove(&existing.id);
+                    changed = true;
                 }
-                changed = true;
             }
 
-            if let Some(target_model) = normalized_model
-                && is_switchable_state
-                && existing.model.as_deref() != Some(target_model.as_str())
-            {
-                existing.model = Some(target_model);
-                changed = true;
+            // If Shepherd's persisted agent/model was later disabled in Settings -> Models,
+            // auto-heal it to an enabled model/provider when idle.
+            if is_switchable_state && existing.agent != AgentKind::Mock {
+                match policy.resolve_dispatch_model(existing.agent, existing.model.as_deref()) {
+                    Ok(resolved) => {
+                        if resolved != existing.model {
+                            existing.model = resolved;
+                            self.resume_tokens.lock().remove(&existing.id);
+                            changed = true;
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(enabled_same) =
+                            policy.resolve_dispatch_model(existing.agent, None)
+                        {
+                            existing.model = enabled_same;
+                            self.resume_tokens.lock().remove(&existing.id);
+                            changed = true;
+                        } else if let Some(fallback) =
+                            self.find_healthy_fallback_agent(existing.agent, &[]).await
+                        {
+                            existing.agent = fallback;
+                            existing.model =
+                                policy.resolve_dispatch_model(fallback, None).ok().flatten();
+                            existing.resume_command = None;
+                            self.resume_tokens.lock().remove(&existing.id);
+                            changed = true;
+                        }
+                    }
+                }
             }
 
             if changed {
@@ -4937,9 +5218,29 @@ impl DaemonState {
             return Ok(serde_json::json!({ "session": existing }));
         }
 
-        let resolved_agent = match agent {
+        let mut resolved_agent = match agent {
             Some(a) => a,
             None => self.pick_default_assistant_agent().await,
+        };
+        let resolved_model = if resolved_agent == AgentKind::Mock {
+            model
+        } else {
+            match policy.resolve_dispatch_model(resolved_agent, model.as_deref()) {
+                Ok(m) => m,
+                Err(err) => {
+                    if agent.is_some() {
+                        return Err(RpcError::invalid(err));
+                    }
+                    if let Some(fallback) =
+                        self.find_healthy_fallback_agent(resolved_agent, &[]).await
+                    {
+                        resolved_agent = fallback;
+                        policy.resolve_dispatch_model(fallback, None).ok().flatten()
+                    } else {
+                        return Err(RpcError::invalid(err));
+                    }
+                }
+            }
         };
         let resolved_ws = workspace_path
             .map(|s| s.trim().to_string())
@@ -4953,7 +5254,7 @@ impl DaemonState {
             host: self.config.host_name.clone(),
             mode: SessionMode::Gui,
             agent: resolved_agent,
-            model,
+            model: resolved_model,
             state: AgentState::Idle,
             role: SessionRole::Assistant,
             knowledge_mode: KnowledgeMode::OneForAll,
@@ -5776,19 +6077,40 @@ fn build_orchestrator_planning_prompt(
     healthy_pool: &[AgentKind],
     max_workers: usize,
     pattern: &SwarmPattern,
+    policy: &ModelPolicyConfig,
 ) -> String {
     let providers_list = healthy_pool
         .iter()
-        .map(|a| format!("`{}` ({})", a.as_str(), a.display_name()))
+        .map(|a| {
+            let enabled = policy.enabled_models_for(*a);
+            if enabled.is_empty() {
+                format!("`{}` ({})", a.as_str(), a.display_name())
+            } else {
+                format!(
+                    "`{}` ({}; allowed models: `{}`)",
+                    a.as_str(),
+                    a.display_name(),
+                    enabled.join("`, `")
+                )
+            }
+        })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("\n- ");
+    let disabled_section = if policy.disabled_models.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n## Disabled Models (STRICTLY FORBIDDEN — NEVER assign these)\n`{}`\n",
+            policy.disabled_models.join("`, `")
+        )
+    };
     format!(
         "You are the **Swarm Orchestrator** for xQcode. Do NOT edit files directly during this planning step.\n\
-Your job is to decompose the user's mission into 1 to {max_workers} concrete, non-overlapping worker tasks, choose the best available provider/agent for each task, and write explicit, actionable instructions so every worker knows EXACTLY what to build, which files it owns, and how to verify its work.\n\n\
+Your job is to decompose the user's mission into 1 to {max_workers} concrete, non-overlapping worker tasks, choose the best available provider/agent and enabled model for each task, and write explicit, actionable instructions so every worker knows EXACTLY what to build, which files it owns, and how to verify its work.\n\n\
 ## Mission\n{mission}\n\n\
 ## Workspace (`{workspace_path}`)\n```\n{workspace_overview}\n```\n\n\
-## Available Healthy Providers\n{providers_list}\n\
-Pattern: `{pattern:?}`\n\n\
+## Available Healthy Providers & Allowed Models\n- {providers_list}\n\
+Pattern: `{pattern:?}`\n{disabled_section}\n\
 ## Required Output Format\n\
 Respond ONLY with a single JSON object (no markdown prose outside the JSON block):\n\
 ```json\n\
@@ -5808,7 +6130,7 @@ Respond ONLY with a single JSON object (no markdown prose outside the JSON block
 }}\n\
 ```\n\
 Rules:\n\
-1. Every `agent` MUST be one of the available healthy providers listed above.\n\
+1. Every `agent` MUST be one of the available healthy providers listed above, and any `model` MUST be one of its allowed models (NEVER any disabled model).\n\
 2. Every worker MUST have distinct, concrete, actionable `instructions` — never duplicate the raw mission across generic roles.\n\
 3. Keep `owned_paths` disjoint across workers so parallel edits do not collide.\n\
 4. Only spawn as many workers as there are genuinely independent subtasks (1..={max_workers}).",
@@ -5863,6 +6185,7 @@ fn parse_orchestrator_plan_json(
     healthy_pool: &[AgentKind],
     mission: &str,
     max_workers: usize,
+    policy: &ModelPolicyConfig,
 ) -> Option<(Option<String>, Vec<OrchestratedWorkerPlan>)> {
     let json_str = extract_json_object(raw)?;
     let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
@@ -5899,12 +6222,16 @@ fn parse_orchestrator_plan_json(
             Some(a) if healthy_pool.contains(&a) => a,
             _ => healthy_pool[idx % healthy_pool.len()],
         };
-        let model = item
+        let raw_model = item
             .get("model")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let model = match policy.resolve_dispatch_model(agent, raw_model.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(_) => policy.resolve_dispatch_model(agent, None).ok().flatten(),
+        };
         let owned_paths: Vec<String> = item
             .get("owned_paths")
             .and_then(|v| v.as_array())
@@ -5957,6 +6284,42 @@ Focus strictly on your assigned scope, verify your changes with tests/builds, an
     } else {
         Some((summary, plans))
     }
+}
+
+#[cfg(not(test))]
+fn load_model_policy_from_desktop_prefs() -> Option<ModelPolicyConfig> {
+    let path = dirs::home_dir()?.join(".xqcode").join("preferences.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let disabled_models: Vec<String> = val
+        .get("hidden_models")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let recent_models: Vec<String> = val
+        .get("recent_models")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if disabled_models.is_empty() && recent_models.is_empty() {
+        return None;
+    }
+    Some(
+        ModelPolicyConfig {
+            disabled_models,
+            recent_models,
+            catalog: std::collections::BTreeMap::new(),
+        }
+        .sanitized(),
+    )
 }
 
 fn split_mission_subtasks(mission: &str, max_parts: usize) -> Vec<String> {
@@ -9839,9 +10202,14 @@ Here is the plan:
 "#;
         // Suppose codex is NOT in the healthy pool (only agy and claude are healthy).
         let healthy = vec![AgentKind::Agy, AgentKind::Claude];
-        let (summary, plans) =
-            parse_orchestrator_plan_json(raw, &healthy, "Fix markdown and CJK IME", 4)
-                .expect("must parse orchestrator JSON plan");
+        let (summary, plans) = parse_orchestrator_plan_json(
+            raw,
+            &healthy,
+            "Fix markdown and CJK IME",
+            4,
+            &ModelPolicyConfig::default(),
+        )
+        .expect("must parse orchestrator JSON plan");
 
         assert_eq!(
             summary.as_deref(),
@@ -9901,5 +10269,188 @@ Here is the plan:
             rewrite_agent_suffix_in_label("worker-1 (pi)", AgentKind::Pi, AgentKind::Claude),
             "worker-1 (claude)"
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_models_policy_enforced_across_sessions_handoffs_and_swarms() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+
+        // Disable agy:gemini-4-neon (partial disable on agy) AND disable ALL models on codex.
+        let mut policy = ModelPolicyConfig {
+            disabled_models: vec![
+                "agy:gemini-4-neon".into(),
+                "codex:gpt-6.3".into(),
+                "codex:gpt-5.4".into(),
+                "codex:gpt-5.3-codex".into(),
+                "codex:o3".into(),
+            ],
+            recent_models: vec!["agy:gemini-4-helium".into()],
+            catalog: std::collections::BTreeMap::new(),
+        };
+
+        let set_resp = state
+            .handle_request(DaemonRequest::SetModelPolicy {
+                config: policy.clone(),
+            })
+            .await;
+        assert!(matches!(set_resp, DaemonResponse::Ok { .. }));
+
+        // 1) CreateSession MUST reject disabled model (even with effort suffix `-high`!).
+        let bad_model_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("blocked-agy".into()),
+                workspace_path: dir.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Agy,
+                model: Some("gemini-4-neon-high".into()),
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                cols: None,
+                rows: None,
+            })
+            .await;
+        assert!(
+            matches!(bad_model_resp, DaemonResponse::Error { .. }),
+            "disabled model with effort suffix must be rejected: {bad_model_resp:?}"
+        );
+
+        // 2) CreateSession MUST reject completely-disabled provider (codex) even with model: None!
+        let bad_prov_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("blocked-codex".into()),
+                workspace_path: dir.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Codex,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                cols: None,
+                rows: None,
+            })
+            .await;
+        assert!(
+            matches!(bad_prov_resp, DaemonResponse::Error { .. }),
+            "completely disabled provider must be rejected: {bad_prov_resp:?}"
+        );
+
+        // 3) CreateSession with model: None on partially-disabled Agy MUST pick an explicit
+        //    enabled model (preferring recent enabled `gemini-4-helium`), NEVER None or disabled!
+        let ok_agy_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("ok-agy".into()),
+                workspace_path: dir.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Agy,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: created } = ok_agy_resp else {
+            panic!("CreateSession on enabled agy failed: {ok_agy_resp:?}");
+        };
+        let created_sess: SessionInfo = serde_json::from_value(created).unwrap();
+        assert_eq!(created_sess.model.as_deref(), Some("gemini-4-helium"));
+
+        // 4) SetSessionModel & HandoffSession MUST reject disabled models/providers.
+        let bad_switch = state
+            .handle_request(DaemonRequest::SetSessionModel {
+                session_id: created_sess.id,
+                agent: Some(AgentKind::Agy),
+                model: Some("gemini-4-neon::max".into()),
+            })
+            .await;
+        assert!(matches!(bad_switch, DaemonResponse::Error { .. }));
+
+        let bad_handoff = state
+            .handle_request(DaemonRequest::HandoffSession {
+                session_id: created_sess.id,
+                target_agent: AgentKind::Codex,
+                target_model: None,
+                reason: Some("test".into()),
+            })
+            .await;
+        assert!(matches!(bad_handoff, DaemonResponse::Error { .. }));
+
+        // 5) StartSwarm MUST reject completely-disabled provider (codex).
+        let bad_swarm = state
+            .handle_request(DaemonRequest::StartSwarm {
+                mission: "Test disabled swarm".into(),
+                workspace_path: dir.path().display().to_string(),
+                pattern: SwarmPattern::ParallelFanOut,
+                agents: vec![AgentKind::Codex],
+            })
+            .await;
+        assert!(matches!(bad_swarm, DaemonResponse::Error { .. }));
+
+        // 6) Orchestrator planning prompt & JSON parser MUST forbid disabled models and
+        //    substitute an enabled model if the LLM tries to assign a disabled one!
+        policy = policy.sanitized();
+        let prompt = build_orchestrator_planning_prompt(
+            "Build feature X",
+            "/tmp/xqc",
+            "src/",
+            &[AgentKind::Agy, AgentKind::Claude],
+            2,
+            &SwarmPattern::ParallelFanOut,
+            &policy,
+        );
+        assert!(prompt.contains("STRICTLY FORBIDDEN"));
+        assert!(prompt.contains("agy:gemini-4-neon"));
+        assert!(prompt.contains("gemini-4-helium"));
+
+        let llm_json = r#"```json
+{
+  "summary": "Plan with a forbidden model",
+  "tasks": [
+    {
+      "slug": "task-a",
+      "title": "Task A",
+      "agent": "agy",
+      "model": "gemini-4-neon-high",
+      "task_summary": "Do task A",
+      "owned_paths": ["src/a.rs"],
+      "instructions": "Edit src/a.rs"
+    }
+  ]
+}
+```"#;
+        let (_, plans) = parse_orchestrator_plan_json(
+            llm_json,
+            &[AgentKind::Agy, AgentKind::Claude],
+            "Build feature X",
+            2,
+            &policy,
+        )
+        .expect("plan must parse");
+        assert_eq!(plans[0].agent, AgentKind::Agy);
+        assert_eq!(
+            plans[0].model.as_deref(),
+            Some("gemini-4-helium"),
+            "disabled model in orchestrator JSON MUST be replaced by enabled model"
+        );
+
+        // 7) Health check reports disabled model & completely disabled provider as unhealthy.
+        assert!(
+            !state
+                .is_agent_healthy_for_dispatch(AgentKind::Agy, Some("gemini-4-neon-high"))
+                .await
+        );
+        assert!(
+            !state
+                .is_agent_healthy_for_dispatch(AgentKind::Codex, None)
+                .await
+        );
+
+        state.shutdown();
     }
 }

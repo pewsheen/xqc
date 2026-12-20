@@ -697,6 +697,24 @@ pub struct ModelPreferences {
     pub group_by: ModelGroupBy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThreadGroup {
+    pub id: String,
+    pub name: String,
+    pub session_ids: Vec<String>,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectGroup {
+    pub id: String,
+    pub name: String,
+    pub project_paths: Vec<String>,
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
@@ -708,6 +726,10 @@ pub struct AppPreferences {
     pub models: ModelPreferences,
     #[serde(default)]
     pub thread_order: Vec<String>,
+    #[serde(default)]
+    pub thread_groups: Vec<ThreadGroup>,
+    #[serde(default)]
+    pub project_groups: Vec<ProjectGroup>,
 }
 
 impl AppPreferences {
@@ -721,11 +743,23 @@ impl AppPreferences {
             general,
             models,
             thread_order: Vec::new(),
+            thread_groups: Vec::new(),
+            project_groups: Vec::new(),
         }
     }
 
     pub fn with_thread_order(mut self, thread_order: Vec<String>) -> Self {
         self.thread_order = thread_order;
+        self
+    }
+
+    pub fn with_thread_groups(mut self, thread_groups: Vec<ThreadGroup>) -> Self {
+        self.thread_groups = thread_groups;
+        self
+    }
+
+    pub fn with_project_groups(mut self, project_groups: Vec<ProjectGroup>) -> Self {
+        self.project_groups = project_groups;
         self
     }
 
