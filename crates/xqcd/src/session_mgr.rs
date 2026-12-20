@@ -2292,6 +2292,11 @@ impl DaemonState {
                             failover_depth,
                         )
                         .await;
+                    } else if self
+                        .try_auto_failover_provider(&mut session, &prompt, &err_msg, failover_depth)
+                        .await
+                    {
+                        return;
                     } else {
                         self.merge_latest_user_fields(&mut session);
                         session.state = AgentState::Error {
@@ -2430,6 +2435,11 @@ impl DaemonState {
                             failover_depth,
                         )
                         .await;
+                    } else if self
+                        .try_auto_failover_provider(&mut session, &prompt, &err_msg, failover_depth)
+                        .await
+                    {
+                        return;
                     } else {
                         self.merge_latest_user_fields(&mut session);
                         session.state = AgentState::Error {
@@ -2601,6 +2611,7 @@ impl DaemonState {
                 let messages = self.ledger.list_messages(session_id).unwrap_or_default();
                 let packet =
                     build_handoff_packet(session, &messages, target, None, Some(reason.clone()));
+                self.resume_tokens.lock().remove(&session_id);
                 session.agent = target;
                 session.model = None;
                 session.state = AgentState::Working {
@@ -2610,6 +2621,12 @@ impl DaemonState {
                 session.telemetry.rate_limit_resets_at = None;
                 session.updated_at = Utc::now();
                 let _ = self.ledger.upsert_session(session);
+                self.sync_swarm_worker_agent_and_state(
+                    session_id,
+                    target,
+                    None,
+                    WorkerState::Running,
+                );
                 let _ = self.append_and_emit_message(
                     session_id,
                     ChatRole::System,
@@ -2654,6 +2671,12 @@ impl DaemonState {
             }
 
             RetryDecision::Stop { reason } => {
+                if self
+                    .try_auto_failover_provider(session, prompt, message, failover_depth)
+                    .await
+                {
+                    return;
+                }
                 let _ = self.ledger.clear_retry(session_id);
                 self.pending_retries.lock().remove(&session_id);
                 self.retry_attempts.lock().remove(&session_id);
@@ -2673,8 +2696,190 @@ impl DaemonState {
                 let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
                     session: session.clone(),
                 });
+                self.sync_swarm_worker_state(session_id, WorkerState::Failed);
             }
         }
+    }
+
+    async fn is_agent_healthy_for_dispatch(&self, agent: AgentKind, model: Option<&str>) -> bool {
+        if agent == AgentKind::Mock {
+            return self
+                .check_provider_usage_guard(agent, model)
+                .await
+                .is_none();
+        }
+        if agent == AgentKind::Shell || self.adapters.get(agent).is_none() {
+            return false;
+        }
+        if find_binary_in_path_async(agent.as_str()).await.is_none() {
+            return false;
+        }
+        self.check_provider_usage_guard(agent, model)
+            .await
+            .is_none()
+    }
+
+    async fn find_healthy_fallback_agent(
+        &self,
+        failed: AgentKind,
+        preferred: &[AgentKind],
+    ) -> Option<AgentKind> {
+        let defaults = [
+            AgentKind::Agy,
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::OpenCode,
+        ];
+        let mut tried = HashSet::new();
+        tried.insert(failed);
+        for &candidate in preferred.iter().chain(defaults.iter()) {
+            if !tried.insert(candidate) {
+                continue;
+            }
+            if self.is_agent_healthy_for_dispatch(candidate, None).await {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Automatically switches a failed/unavailable model or provider to another healthy
+    /// installed provider (respecting usage-limit guardrails) and retries the turn.
+    async fn try_auto_failover_provider(
+        self: &Arc<Self>,
+        session: &mut SessionInfo,
+        prompt: &str,
+        err_msg: &str,
+        failover_depth: u32,
+    ) -> bool {
+        if failover_depth >= 3 || session.agent == AgentKind::Mock {
+            return false;
+        }
+        let is_swarm_role = matches!(
+            session.role,
+            SessionRole::Worker | SessionRole::Orchestrator
+        );
+        if !is_swarm_role && !is_model_or_provider_unavailable_error(err_msg) {
+            return false;
+        }
+
+        let old_agent = session.agent;
+        let old_model = session.model.clone();
+
+        // 1) If a specific model override failed on an otherwise healthy provider, retry once with
+        //    the provider's default model before switching providers.
+        if old_model.is_some()
+            && failover_depth == 0
+            && is_specific_model_error(err_msg)
+            && self.is_agent_healthy_for_dispatch(old_agent, None).await
+        {
+            self.merge_latest_user_fields(session);
+            self.resume_tokens.lock().remove(&session.id);
+            session.model = None;
+            session.state = AgentState::Working {
+                progress: None,
+                message: Some(format!(
+                    "Model unavailable on {}; retrying with default model",
+                    old_agent.display_name()
+                )),
+            };
+            session.updated_at = Utc::now();
+            let _ = self.ledger.upsert_session(session);
+            self.sync_swarm_worker_agent_and_state(
+                session.id,
+                old_agent,
+                None,
+                WorkerState::Running,
+            );
+            let _ = self.append_and_emit_message(
+                session.id,
+                ChatRole::System,
+                format!(
+                    "Model `{}` unavailable on {} ({}); automatically retrying with default model.",
+                    old_model.as_deref().unwrap_or("default"),
+                    old_agent.display_name(),
+                    summarize_text(err_msg, 120)
+                ),
+                None,
+                None,
+            );
+            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                session: session.clone(),
+            });
+            self.spawn_gui_turn(
+                session.clone(),
+                prompt.to_string(),
+                failover_depth + 1,
+                0,
+                false,
+            );
+            return true;
+        }
+
+        // 2) Switch to the next healthy installed provider (never picking usage-limit-blocked agents).
+        let preferred: Vec<AgentKind> = match &session.quota_policy {
+            xqcode_proto::QuotaPolicy::FailoverModel { fallback } => vec![*fallback],
+            _ => Vec::new(),
+        };
+        let Some(target) = self
+            .find_healthy_fallback_agent(old_agent, &preferred)
+            .await
+        else {
+            return false;
+        };
+
+        self.merge_latest_user_fields(session);
+        self.resume_tokens.lock().remove(&session.id);
+        let messages = self.ledger.list_messages(session.id).unwrap_or_default();
+        let reason = format!(
+            "{} unavailable: {}",
+            old_agent.display_name(),
+            summarize_text(err_msg, 120)
+        );
+        let packet = build_handoff_packet(session, &messages, target, None, Some(reason.clone()));
+        session.agent = target;
+        session.model = None;
+        session.state = AgentState::Working {
+            progress: None,
+            message: Some(format!(
+                "Auto-switched from {} to {}",
+                old_agent.as_str(),
+                target.as_str()
+            )),
+        };
+        session.telemetry.rate_limit_resets_at = None;
+        session.updated_at = Utc::now();
+        let _ = self.ledger.upsert_session(session);
+        self.sync_swarm_worker_agent_and_state(session.id, target, None, WorkerState::Running);
+        let _ = self.append_and_emit_message(
+            session.id,
+            ChatRole::System,
+            format!(
+                "Provider **{}** unavailable ({}); automatically switched to **{}**.",
+                old_agent.display_name(),
+                summarize_text(err_msg, 120),
+                target.display_name()
+            ),
+            None,
+            None,
+        );
+        let _ = self.events_tx.send(DaemonEvent::HandoffCompleted {
+            session_id: session.id,
+            packet,
+        });
+        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+            session: session.clone(),
+        });
+
+        self.spawn_gui_turn(
+            session.clone(),
+            prompt.to_string(),
+            failover_depth + 1,
+            0,
+            false,
+        );
+        true
     }
 
     async fn process_due_quota_retries(self: &Arc<Self>) {
@@ -3238,24 +3443,92 @@ impl DaemonState {
             )));
         }
 
-        if let Some((reason, _)) = self
-            .check_provider_usage_guard(root_agent, root_model.as_deref())
-            .await
-        {
-            return Err(RpcError::invalid(reason));
-        }
-        let mut checked_workers = HashSet::new();
-        for plan in &worker_plans {
-            if checked_workers.insert(plan.agent)
-                && let Some((reason, _)) = self.check_provider_usage_guard(plan.agent, None).await
+        let is_mock_swarm =
+            root_agent == AgentKind::Mock && worker_agents.iter().all(|a| *a == AgentKind::Mock);
+
+        // Resolve healthy providers, automatically switching unavailable or usage-limit-blocked
+        // models/providers to another healthy installed provider instead of failing blindly.
+        let mut resolved_root_agent = root_agent;
+        let mut resolved_root_model = root_model.clone();
+        let mut root_switch_note: Option<String> = None;
+
+        if is_mock_swarm {
+            if let Some((reason, _)) = self
+                .check_provider_usage_guard(root_agent, root_model.as_deref())
+                .await
             {
                 return Err(RpcError::invalid(reason));
             }
+        } else if !self
+            .is_agent_healthy_for_dispatch(resolved_root_agent, resolved_root_model.as_deref())
+            .await
+        {
+            let guard_reason = self
+                .check_provider_usage_guard(resolved_root_agent, resolved_root_model.as_deref())
+                .await
+                .map(|(r, _)| r)
+                .unwrap_or_else(|| {
+                    format!(
+                        "provider `{}` CLI not installed",
+                        resolved_root_agent.as_str()
+                    )
+                });
+            if let Some(fallback) = self
+                .find_healthy_fallback_agent(resolved_root_agent, &worker_agents)
+                .await
+            {
+                root_switch_note = Some(format!(
+                    "Preferred orchestrator **{}** unavailable ({guard_reason}); automatically switched to **{}**.",
+                    resolved_root_agent.display_name(),
+                    fallback.display_name()
+                ));
+                resolved_root_agent = fallback;
+                resolved_root_model = None;
+            } else {
+                return Err(RpcError::invalid(guard_reason));
+            }
         }
+
+        let healthy_worker_pool: Vec<AgentKind> = if is_mock_swarm {
+            worker_agents.clone()
+        } else {
+            let mut pool = Vec::new();
+            let mut seen = HashSet::new();
+            // Prioritize the orchestrator's own provider + requested worker agents + all other healthy providers.
+            for &cand in std::iter::once(&resolved_root_agent)
+                .chain(worker_agents.iter())
+                .chain(
+                    [
+                        AgentKind::Agy,
+                        AgentKind::Claude,
+                        AgentKind::Codex,
+                        AgentKind::Pi,
+                        AgentKind::OpenCode,
+                    ]
+                    .iter(),
+                )
+            {
+                if seen.insert(cand) && self.is_agent_healthy_for_dispatch(cand, None).await {
+                    pool.push(cand);
+                }
+            }
+            if pool.is_empty() {
+                return Err(RpcError::invalid(
+                    "No healthy/available coding agent providers found (all unavailable or blocked by usage limits)".to_string(),
+                ));
+            }
+            pool
+        };
+
+        let target_worker_count = match pattern {
+            SwarmPattern::TournamentBestOfN { versions } => versions.clamp(1, MAX_SWARM_WORKERS),
+            SwarmPattern::AdversarialRatFuzz { seeds } => seeds.clamp(1, MAX_SWARM_WORKERS),
+            SwarmPattern::CrossModelRedTeam => worker_agents.len().clamp(2, MAX_SWARM_WORKERS),
+            SwarmPattern::ParallelFanOut => worker_agents.len().clamp(1, MAX_SWARM_WORKERS),
+        };
 
         let ws = self.resolve_workspace(&workspace_path);
         let ws_str = ws.display().to_string();
-        let requested_workers = worker_plans.len().max(1);
 
         if self.has_enabled_plugins_for(OverlayHookPoint::SwarmBeforeSpawn) {
             let ctx = OverlayContext {
@@ -3265,9 +3538,9 @@ impl DaemonState {
                 payload: serde_json::json!({
                     "mission": mission,
                     "pattern": pattern,
-                    "requested_workers": requested_workers,
-                    "root_agent": root_agent,
-                    "worker_agents": worker_agents,
+                    "requested_workers": target_worker_count,
+                    "root_agent": resolved_root_agent,
+                    "worker_agents": healthy_worker_pool,
                 }),
             };
             let outcome = self.overlays.execute(ctx).await;
@@ -3287,18 +3560,328 @@ impl DaemonState {
         let max_running =
             match self
                 .governor
-                .evaluate(requested_workers, current_burn, has_online_remote)
+                .evaluate(target_worker_count, current_burn, has_online_remote)
             {
                 GovernorDecision::PauseBudget { reason } => return Err(RpcError::quota(reason)),
                 GovernorDecision::Proceed { max_parallel }
                 | GovernorDecision::Throttle { max_parallel, .. } => max_parallel,
-                GovernorDecision::OffloadRemote { .. } => requested_workers,
+                GovernorDecision::OffloadRemote { .. } => target_worker_count,
             };
 
         let swarm_id = new_id();
         let root_id = new_id();
+        let now = Utc::now();
+        let ofa_config = self.ledger.get_one_for_all_config().unwrap_or_default();
+
+        // Synchronous deterministic path for Mock swarms (keeps unit tests instant & deterministic).
+        if is_mock_swarm {
+            let worker_plans = plan_orchestrated_workers(&mission, &pattern, &worker_agents);
+            let root = SessionInfo {
+                id: root_id,
+                label: format!("Orchestrator · {}", summarize_text(&mission, 48)),
+                workspace_path: ws_str.clone(),
+                host: self.config.host_name.clone(),
+                mode: SessionMode::Gui,
+                agent: resolved_root_agent,
+                model: resolved_root_model,
+                state: AgentState::Idle,
+                role: SessionRole::Orchestrator,
+                knowledge_mode: ofa_config.mode_for_agent(resolved_root_agent),
+                party_mode: false,
+                task_summary: Some(mission.clone()),
+                meeting_orchestrator_id: None,
+                parent_id: None,
+                children: Vec::new(),
+                die_with_parent: false,
+                worktree_branch: None,
+                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                telemetry: UsageTelemetry::default(),
+                cwd: Some(ws_str.clone()),
+                resume_command: None,
+                created_at: now,
+                updated_at: now,
+            };
+            self.ledger.upsert_session(&root)?;
+            let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+                session: root.clone(),
+            });
+
+            let (updated_root, worker_sessions) = self
+                .dispatch_orchestrated_workers(
+                    swarm_id,
+                    root,
+                    &ws,
+                    &mission,
+                    &pattern,
+                    worker_plans,
+                    &healthy_worker_pool,
+                    max_running,
+                    None,
+                )
+                .await?;
+            return Ok(serde_json::json!({
+                "orchestrator": updated_root,
+                "workers": worker_sessions,
+            }));
+        }
+
+        // Live real-agent path: create Orchestrator immediately in Working state, stream its
+        // planning turn (deciding models, decomposing concrete tasks, assigning file ownership),
+        // then spawn child workers dynamically with automatic failover!
+        let root_fallback = healthy_worker_pool
+            .iter()
+            .copied()
+            .find(|a| *a != resolved_root_agent);
+        let root = SessionInfo {
+            id: root_id,
+            label: format!("Orchestrator · {}", summarize_text(&mission, 48)),
+            workspace_path: ws_str.clone(),
+            host: self.config.host_name.clone(),
+            mode: SessionMode::Gui,
+            agent: resolved_root_agent,
+            model: resolved_root_model.clone(),
+            state: AgentState::Working {
+                progress: Some(10),
+                message: Some(format!(
+                    "Orchestrator ({}) analyzing mission & assigning worker tasks…",
+                    resolved_root_agent.display_name()
+                )),
+            },
+            role: SessionRole::Orchestrator,
+            knowledge_mode: ofa_config.mode_for_agent(resolved_root_agent),
+            party_mode: false,
+            task_summary: Some(mission.clone()),
+            meeting_orchestrator_id: None,
+            parent_id: None,
+            children: Vec::new(),
+            die_with_parent: false,
+            worktree_branch: None,
+            quota_policy: root_fallback
+                .map(|fallback| xqcode_proto::QuotaPolicy::FailoverModel { fallback })
+                .unwrap_or_default(),
+            telemetry: UsageTelemetry::default(),
+            cwd: Some(ws_str.clone()),
+            resume_command: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.ledger.upsert_session(&root)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+            session: root.clone(),
+        });
+        let _ = self.append_and_emit_message(
+            root_id,
+            ChatRole::User,
+            mission.clone(),
+            None,
+            Some(serde_json::json!({ "swarm_id": swarm_id })),
+        );
+        if let Some(note) = root_switch_note {
+            let _ = self.append_and_emit_message(root_id, ChatRole::System, note, None, None);
+        }
+
+        let this = Arc::clone(self);
+        let root_clone = root.clone();
+        let ws_clone = ws.clone();
+        let mission_clone = mission.clone();
+        let pattern_clone = pattern.clone();
+        let pool_clone = healthy_worker_pool.clone();
+        tokio::spawn(async move {
+            this.run_orchestrator_plan_and_dispatch(
+                swarm_id,
+                root_clone,
+                ws_clone,
+                mission_clone,
+                pattern_clone,
+                pool_clone,
+                target_worker_count,
+                max_running,
+            )
+            .await;
+        });
+
+        Ok(serde_json::json!({
+            "orchestrator": root,
+            "workers": Vec::<SessionInfo>::new(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_orchestrator_plan_and_dispatch(
+        self: &Arc<Self>,
+        swarm_id: xqcode_proto::SwarmId,
+        mut root: SessionInfo,
+        ws: PathBuf,
+        mission: String,
+        pattern: SwarmPattern,
+        healthy_pool: Vec<AgentKind>,
+        target_worker_count: usize,
+        max_running: usize,
+    ) {
+        let workspace_overview = scan_workspace_overview(&ws, 60);
+        let planning_prompt = build_orchestrator_planning_prompt(
+            &mission,
+            &ws.display().to_string(),
+            &workspace_overview,
+            &healthy_pool,
+            target_worker_count,
+            &pattern,
+        );
+
+        // Try planning on the chosen orchestrator agent; automatically fail over through the
+        // healthy pool if the preferred model/provider is unavailable or errors out.
+        let mut plan_output: Option<String> = None;
+        let mut plan_strategy: Option<String> = None;
+        let mut candidates: Vec<(AgentKind, Option<String>)> =
+            vec![(root.agent, root.model.clone())];
+        if root.model.is_some() {
+            candidates.push((root.agent, None));
+        }
+        for &a in &healthy_pool {
+            if a != root.agent {
+                candidates.push((a, None));
+            }
+        }
+
+        for (attempt_idx, (agent, model)) in candidates.into_iter().enumerate() {
+            if self.is_shutdown() || self.closed_sessions.lock().contains(&root.id) {
+                return;
+            }
+            let Some(adapter) = self.adapters.get(agent) else {
+                continue;
+            };
+            if attempt_idx > 0 {
+                let note = format!(
+                    "Orchestrator provider **{}** failed to produce a plan; automatically switching to **{}**…",
+                    root.agent.display_name(),
+                    agent.display_name()
+                );
+                root.agent = agent;
+                root.model = model.clone();
+                root.state = AgentState::Working {
+                    progress: Some(15),
+                    message: Some(format!(
+                        "Orchestrator ({}) planning tasks…",
+                        agent.display_name()
+                    )),
+                };
+                root.updated_at = Utc::now();
+                let _ = self.ledger.upsert_session(&root);
+                let _ = self.append_and_emit_message(root.id, ChatRole::System, note, None, None);
+                let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                    session: root.clone(),
+                });
+            }
+
+            let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+            let req = AdapterRunRequest {
+                session_id: root.id,
+                workspace_path: ws.display().to_string(),
+                prompt: planning_prompt.clone(),
+                model: model.clone(),
+                resume_token: None,
+                extra_env: Vec::new(),
+            };
+            let run_fut = tokio::spawn(async move { adapter.run_turn(req, tx).await });
+
+            let mut collected = String::new();
+            let mut failed_reason: Option<String> = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+
+            loop {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(AgentEvent::TextDelta(delta))) => {
+                        collected.push_str(&delta);
+                    }
+                    Ok(Some(AgentEvent::Completed { summary })) => {
+                        if collected.trim().is_empty()
+                            && let Some(s) = summary
+                        {
+                            collected.push_str(&s);
+                        }
+                        break;
+                    }
+                    Ok(Some(AgentEvent::Failed(err))) => {
+                        failed_reason = Some(err);
+                        break;
+                    }
+                    Ok(Some(AgentEvent::RateLimitHit { message, .. })) => {
+                        failed_reason = Some(message);
+                        break;
+                    }
+                    Ok(Some(AgentEvent::SessionToken(tok))) => {
+                        self.resume_tokens.lock().insert(root.id, tok);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        run_fut.abort();
+                        failed_reason = Some("orchestrator planning timed out after 60s".into());
+                        break;
+                    }
+                }
+            }
+            let _ = run_fut.await;
+
+            if failed_reason.is_none() && !collected.trim().is_empty() {
+                plan_output = Some(collected);
+                break;
+            }
+            if let Some(reason) = failed_reason {
+                tracing::warn!(%swarm_id, agent = agent.as_str(), "orchestrator planning attempt failed: {reason}");
+            }
+        }
+
+        let worker_plans = match plan_output.as_deref().and_then(|raw| {
+            parse_orchestrator_plan_json(raw, &healthy_pool, &mission, target_worker_count)
+        }) {
+            Some((summary, plans)) => {
+                plan_strategy = summary;
+                plans
+            }
+            None => {
+                let fallback_agents: Vec<AgentKind> = (0..target_worker_count)
+                    .map(|i| healthy_pool[i % healthy_pool.len()])
+                    .collect();
+                plan_orchestrated_workers(&mission, &pattern, &fallback_agents)
+            }
+        };
+
+        if let Err(err) = self
+            .dispatch_orchestrated_workers(
+                swarm_id,
+                root,
+                &ws,
+                &mission,
+                &pattern,
+                worker_plans,
+                &healthy_pool,
+                max_running,
+                plan_strategy,
+            )
+            .await
+        {
+            tracing::error!(%swarm_id, "failed dispatching orchestrated workers: {}", err.message);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_orchestrated_workers(
+        self: &Arc<Self>,
+        swarm_id: xqcode_proto::SwarmId,
+        mut root: SessionInfo,
+        ws: &Path,
+        mission: &str,
+        pattern: &SwarmPattern,
+        worker_plans: Vec<OrchestratedWorkerPlan>,
+        healthy_pool: &[AgentKind],
+        max_running: usize,
+        plan_strategy: Option<String>,
+    ) -> Result<(SessionInfo, Vec<SessionInfo>), RpcError> {
+        let root_id = root.id;
+        let ws_str = ws.display().to_string();
         let wt_mgr = WorktreeManager::new();
-        let (base_commit, is_git_repo) = match wt_mgr.current_head(&ws).await {
+        let (base_commit, is_git_repo) = match wt_mgr.current_head(ws).await {
             Ok(head) => (head, true),
             Err(_) => ("no-git".to_string(), false),
         };
@@ -3312,13 +3895,26 @@ impl DaemonState {
         let mut turns_to_spawn: Vec<(SessionInfo, String)> = Vec::new();
         let mut delegation_lines: Vec<String> = Vec::with_capacity(worker_plans.len());
 
-        for (idx, plan) in worker_plans.into_iter().enumerate() {
+        for (idx, mut plan) in worker_plans.into_iter().enumerate() {
+            // Double-check agent availability; auto-substitute healthy fallback if unavailable.
+            if plan.agent != AgentKind::Mock
+                && !self
+                    .is_agent_healthy_for_dispatch(plan.agent, plan.model.as_deref())
+                    .await
+                && let Some(fallback) = self
+                    .find_healthy_fallback_agent(plan.agent, healthy_pool)
+                    .await
+            {
+                plan.agent = fallback;
+                plan.model = None;
+            }
+
             let mut worktree_path = None;
             let mut branch = None;
             if is_git_repo {
                 let worker_slug = format!("{}-{}", plan.slug, idx + 1);
                 match wt_mgr
-                    .create_worker_worktree(&ws, swarm_id, &worker_slug)
+                    .create_worker_worktree(ws, swarm_id, &worker_slug)
                     .await
                 {
                     Ok(handle) => {
@@ -3364,6 +3960,14 @@ impl DaemonState {
                 )
             };
 
+            let fallback_agent = healthy_pool
+                .iter()
+                .copied()
+                .find(|a| *a != plan.agent && *a != AgentKind::Mock);
+            let worker_quota_policy = fallback_agent
+                .map(|fallback| xqcode_proto::QuotaPolicy::FailoverModel { fallback })
+                .unwrap_or_default();
+
             let sess_id = new_id();
             let sess = SessionInfo {
                 id: sess_id,
@@ -3372,7 +3976,7 @@ impl DaemonState {
                 host: self.config.host_name.clone(),
                 mode: SessionMode::Gui,
                 agent: plan.agent,
-                model: None,
+                model: plan.model.clone(),
                 state: session_state,
                 role: SessionRole::Worker,
                 knowledge_mode: ofa_config.mode_for_agent(plan.agent),
@@ -3383,7 +3987,7 @@ impl DaemonState {
                 children: Vec::new(),
                 die_with_parent: true,
                 worktree_branch: branch.clone(),
-                quota_policy: xqcode_proto::QuotaPolicy::default(),
+                quota_policy: worker_quota_policy,
                 telemetry: UsageTelemetry::default(),
                 cwd: Some(worker_ws),
                 resume_command: None,
@@ -3393,8 +3997,18 @@ impl DaemonState {
 
             let branch_note = branch
                 .as_deref()
-                .map(|b| format!(" [branch: {b}]"))
+                .map(|b| format!(" [branch: `{b}`]"))
                 .unwrap_or_default();
+            let model_note = plan
+                .model
+                .as_deref()
+                .map(|m| format!(" / `{m}`"))
+                .unwrap_or_default();
+            let paths_note = if plan.owned_paths.is_empty() {
+                String::new()
+            } else {
+                format!(" · owns: `{}`", plan.owned_paths.join("`, `"))
+            };
             let status_note = match worker_state {
                 WorkerState::Running => "running",
                 WorkerState::Queued => "queued",
@@ -3402,10 +4016,12 @@ impl DaemonState {
                 _ => "idle",
             };
             delegation_lines.push(format!(
-                "- **{}** (`{}`){}: {} ({})",
+                "- **{}** (`{}`{}){}{}: {} ({})",
                 plan.label,
                 plan.agent.as_str(),
+                model_note,
                 branch_note,
+                paths_note,
                 plan.task_summary,
                 status_note
             ));
@@ -3444,9 +4060,9 @@ impl DaemonState {
                 id: new_id(),
                 role: plan.slug,
                 agent: plan.agent,
-                model: None,
+                model: plan.model,
                 prompt: plan.prompt,
-                owned_paths: Vec::new(),
+                owned_paths: plan.owned_paths,
                 worktree_path,
                 branch,
                 state: worker_state,
@@ -3455,35 +4071,12 @@ impl DaemonState {
             });
         }
 
-        let root = SessionInfo {
-            id: root_id,
-            label: format!("Orchestrator · {}", summarize_text(&mission, 48)),
-            workspace_path: ws_str.clone(),
-            host: self.config.host_name.clone(),
-            mode: SessionMode::Gui,
-            agent: root_agent,
-            model: root_model,
-            state: AgentState::Idle,
-            role: SessionRole::Orchestrator,
-            knowledge_mode: ofa_config.mode_for_agent(root_agent),
-            party_mode: false,
-            task_summary: Some(mission.clone()),
-            meeting_orchestrator_id: None,
-            parent_id: None,
-            children: worker_ids,
-            die_with_parent: false,
-            worktree_branch: None,
-            quota_policy: xqcode_proto::QuotaPolicy::default(),
-            telemetry: UsageTelemetry::default(),
-            cwd: Some(ws_str.clone()),
-            resume_command: None,
-            created_at: now,
-            updated_at: now,
-        };
-
-        // Persist root and children before appending messages (SQLite FK constraint).
+        // Update root with child IDs & Idle/Done state before persisting workers.
+        root.children = worker_ids;
+        root.state = AgentState::Idle;
+        root.updated_at = Utc::now();
         self.ledger.upsert_session(&root)?;
-        let _ = self.events_tx.send(DaemonEvent::SessionCreated {
+        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
             session: root.clone(),
         });
 
@@ -3494,9 +4087,15 @@ impl DaemonState {
             });
         }
 
+        let strategy_block = plan_strategy
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("\n\n**Strategy:** {s}\n"))
+            .unwrap_or_else(|| "\n".to_string());
         let delegation_summary = format!(
-            "Orchestrated swarm started for mission: **{}**\nDelegated {} worker(s):\n{}",
+            "Orchestrated swarm started for mission: **{}**{}Delegated {} worker(s):\n{}",
             mission,
+            strategy_block,
             worker_sessions.len(),
             delegation_lines.join("\n")
         );
@@ -3517,13 +4116,13 @@ impl DaemonState {
 
         let swarm = SwarmRun {
             id: swarm_id,
-            mission,
+            mission: mission.to_string(),
             workspace_path: ws_str,
             base_commit,
-            pattern,
+            pattern: pattern.clone(),
             workers: worker_specs,
             created_at: now,
-            updated_at: now,
+            updated_at: Utc::now(),
         };
         self.ledger.upsert_swarm(&swarm)?;
         let _ = self.events_tx.send(DaemonEvent::SwarmUpdated {
@@ -3534,10 +4133,7 @@ impl DaemonState {
             self.spawn_gui_turn(sess, worker_prompt, 0, 0, false);
         }
 
-        Ok(serde_json::json!({
-            "orchestrator": root,
-            "workers": worker_sessions,
-        }))
+        Ok((root, worker_sessions))
     }
 
     async fn create_meeting(
@@ -3992,6 +4588,38 @@ impl DaemonState {
             return Ok(PathBuf::from(ws));
         }
         Ok(self.config.workspace_path.clone())
+    }
+
+    fn sync_swarm_worker_agent_and_state(
+        &self,
+        session_id: SessionId,
+        agent: AgentKind,
+        model: Option<String>,
+        new_state: WorkerState,
+    ) {
+        if self.closed_sessions.lock().contains(&session_id) {
+            return;
+        }
+        let Ok(swarms) = self.ledger.list_swarms() else {
+            return;
+        };
+        for mut swarm in swarms {
+            let mut changed = false;
+            for worker in &mut swarm.workers {
+                if worker.session_id == Some(session_id) {
+                    worker.agent = agent;
+                    worker.model = model.clone();
+                    worker.state = new_state;
+                    changed = true;
+                }
+            }
+            if changed {
+                swarm.updated_at = Utc::now();
+                if self.ledger.upsert_swarm(&swarm).is_ok() {
+                    let _ = self.events_tx.send(DaemonEvent::SwarmUpdated { swarm });
+                }
+            }
+        }
     }
 
     fn sync_swarm_worker_state(&self, session_id: SessionId, new_state: WorkerState) {
@@ -4961,7 +5589,305 @@ struct OrchestratedWorkerPlan {
     label: String,
     task_summary: String,
     agent: AgentKind,
+    model: Option<String>,
+    owned_paths: Vec<String>,
     prompt: String,
+}
+
+fn is_specific_model_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("model not found")
+        || lower.contains("unknown model")
+        || lower.contains("invalid model")
+        || lower.contains("unsupported model")
+        || lower.contains("model_not_found")
+        || (lower.contains("model")
+            && (lower.contains("unavailable") || lower.contains("not available")))
+}
+
+fn is_model_or_provider_unavailable_error(msg: &str) -> bool {
+    if is_specific_model_error(msg) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not installed")
+        || lower.contains("not found on path")
+        || lower.contains("no such file or directory")
+        || lower.contains("failed spawning")
+        || lower.contains("api key")
+        || lower.contains("api_key")
+        || lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("authentication")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("forbidden")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("503")
+        || lower.contains("service unavailable")
+        || lower.contains("exited with status")
+}
+
+fn scan_workspace_overview(ws: &Path, max_entries: usize) -> String {
+    let mut entries = Vec::new();
+    let Ok(rd) = std::fs::read_dir(ws) else {
+        return "(unable to list workspace)".to_string();
+    };
+    let mut names: Vec<(String, bool)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                return None;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            Some((name, is_dir))
+        })
+        .collect();
+    names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (name, is_dir) in names.into_iter().take(max_entries) {
+        if is_dir {
+            entries.push(format!("{name}/"));
+            if let Ok(sub_rd) = std::fs::read_dir(ws.join(&name)) {
+                let mut sub: Vec<String> = sub_rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let s = e.file_name().to_string_lossy().into_owned();
+                        (!s.starts_with('.')).then_some(s)
+                    })
+                    .collect();
+                sub.sort();
+                for s in sub.into_iter().take(8) {
+                    if entries.len() >= max_entries {
+                        break;
+                    }
+                    entries.push(format!("  {name}/{s}"));
+                }
+            }
+        } else {
+            entries.push(name);
+        }
+        if entries.len() >= max_entries {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        "(empty workspace)".to_string()
+    } else {
+        entries.join("\n")
+    }
+}
+
+fn build_orchestrator_planning_prompt(
+    mission: &str,
+    workspace_path: &str,
+    workspace_overview: &str,
+    healthy_pool: &[AgentKind],
+    max_workers: usize,
+    pattern: &SwarmPattern,
+) -> String {
+    let providers_list = healthy_pool
+        .iter()
+        .map(|a| format!("`{}` ({})", a.as_str(), a.display_name()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "You are the **Swarm Orchestrator** for xQcode. Do NOT edit files directly during this planning step.\n\
+Your job is to decompose the user's mission into 1 to {max_workers} concrete, non-overlapping worker tasks, choose the best available provider/agent for each task, and write explicit, actionable instructions so every worker knows EXACTLY what to build, which files it owns, and how to verify its work.\n\n\
+## Mission\n{mission}\n\n\
+## Workspace (`{workspace_path}`)\n```\n{workspace_overview}\n```\n\n\
+## Available Healthy Providers\n{providers_list}\n\
+Pattern: `{pattern:?}`\n\n\
+## Required Output Format\n\
+Respond ONLY with a single JSON object (no markdown prose outside the JSON block):\n\
+```json\n\
+{{\n\
+  \"summary\": \"One-sentence orchestration strategy\",\n\
+  \"tasks\": [\n\
+    {{\n\
+      \"slug\": \"short-kebab-id\",\n\
+      \"title\": \"Concrete Task Title\",\n\
+      \"agent\": \"{}\",\n\
+      \"model\": null,\n\
+      \"task_summary\": \"Concise 1-line summary of this worker's exact deliverable\",\n\
+      \"owned_paths\": [\"path/to/file_or_dir\"],\n\
+      \"instructions\": \"Step-by-step instructions telling this worker EXACTLY what to inspect, implement, avoid touching, and verify.\"\n\
+    }}\n\
+  ]\n\
+}}\n\
+```\n\
+Rules:\n\
+1. Every `agent` MUST be one of the available healthy providers listed above.\n\
+2. Every worker MUST have distinct, concrete, actionable `instructions` — never duplicate the raw mission across generic roles.\n\
+3. Keep `owned_paths` disjoint across workers so parallel edits do not collide.\n\
+4. Only spawn as many workers as there are genuinely independent subtasks (1..={max_workers}).",
+        healthy_pool.first().map(|a| a.as_str()).unwrap_or("agy")
+    )
+}
+
+fn parse_agent_token(raw: &str) -> Option<AgentKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" => Some(AgentKind::Agy),
+        "claude" | "anthropic" => Some(AgentKind::Claude),
+        "codex" | "openai" => Some(AgentKind::Codex),
+        "pi" => Some(AgentKind::Pi),
+        "opencode" | "open_code" | "open-code" => Some(AgentKind::OpenCode),
+        _ => None,
+    }
+}
+
+fn extract_json_object(raw: &str) -> Option<&str> {
+    if let Some(fence_start) = raw.find("```json") {
+        let after = &raw[fence_start + "```json".len()..];
+        if let Some(fence_end) = after.find("```") {
+            return Some(after[..fence_end].trim());
+        }
+    }
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    (end > start).then_some(raw[start..=end].trim())
+}
+
+fn sanitize_slug(raw: &str, fallback_idx: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("task-{}", fallback_idx + 1)
+    } else {
+        trimmed.chars().take(24).collect()
+    }
+}
+
+fn parse_orchestrator_plan_json(
+    raw: &str,
+    healthy_pool: &[AgentKind],
+    mission: &str,
+    max_workers: usize,
+) -> Option<(Option<String>, Vec<OrchestratedWorkerPlan>)> {
+    let json_str = extract_json_object(raw)?;
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let tasks = val.get("tasks")?.as_array()?;
+    if tasks.is_empty() || healthy_pool.is_empty() {
+        return None;
+    }
+
+    let summary = val
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut plans = Vec::new();
+    for (idx, item) in tasks.iter().take(max_workers.max(1)).enumerate() {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Worker Task")
+            .to_string();
+        let slug = item
+            .get("slug")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_slug(s, idx))
+            .unwrap_or_else(|| sanitize_slug(&title, idx));
+        let requested_agent = item
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .and_then(parse_agent_token);
+        let agent = match requested_agent {
+            Some(a) if healthy_pool.contains(&a) => a,
+            _ => healthy_pool[idx % healthy_pool.len()],
+        };
+        let model = item
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let owned_paths: Vec<String> = item
+            .get("owned_paths")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let task_summary = item
+            .get("task_summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&title)
+            .to_string();
+        let instructions = item
+            .get("instructions")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)?;
+
+        let paths_section = if owned_paths.is_empty() {
+            String::new()
+        } else {
+            format!("\nOwned Paths: {}", owned_paths.join(", "))
+        };
+        let prompt = format!(
+            "[Worker Task: {title} | Assigned Agent: {}]{paths_section}\n\
+Overall Mission: {mission}\n\n\
+## Your Specific Assignment\n{instructions}\n\n\
+Focus strictly on your assigned scope, verify your changes with tests/builds, and report a concise summary of files changed and test results when done.",
+            agent.display_name()
+        );
+        plans.push(OrchestratedWorkerPlan {
+            slug,
+            label: format!("{title} · {}", agent.as_str()),
+            task_summary,
+            agent,
+            model,
+            owned_paths,
+            prompt,
+        });
+    }
+
+    if plans.is_empty() {
+        None
+    } else {
+        Some((summary, plans))
+    }
+}
+
+fn split_mission_subtasks(mission: &str, max_parts: usize) -> Vec<String> {
+    let mut clauses: Vec<String> = Vec::new();
+    for raw in mission.split(['\n', ';', '.']) {
+        let trimmed = raw.trim().trim_start_matches(['-', '*', '•']).trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let cleaned = if let Some(rest) = lower.strip_prefix("also ") {
+            trimmed[trimmed.len() - rest.len()..].trim()
+        } else {
+            trimmed
+        };
+        if cleaned.len() >= 10 {
+            clauses.push(cleaned.to_string());
+        }
+    }
+    if clauses.len() <= 1 || max_parts <= 1 {
+        return Vec::new();
+    }
+    clauses.truncate(max_parts);
+    clauses
 }
 
 fn plan_orchestrated_workers(
@@ -4974,38 +5900,98 @@ fn plan_orchestrated_workers(
         SwarmPattern::ParallelFanOut => {
             if agents.len() == 1 {
                 let agent = agents[0];
-                let task_summary = format!("Core implementation: {short_mission}");
+                let task_summary = format!("Implement & verify: {short_mission}");
                 return vec![OrchestratedWorkerPlan {
                     slug: "core".to_string(),
                     label: format!("Core · {}", agent.as_str()),
                     task_summary: task_summary.clone(),
                     agent,
+                    model: None,
+                    owned_paths: Vec::new(),
                     prompt: format!(
-                        "[Worker Role: Core | Track: {task_summary}]\nMission: {mission}"
+                        "[Worker Task: Core Implementation]\nOverall Mission: {mission}\n\n\
+## Your Specific Assignment\n\
+1. Inspect the relevant modules and root causes for this mission.\n\
+2. Implement the complete fix/feature cleanly.\n\
+3. Add unit/integration tests and verify the build passes with zero warnings."
                     ),
                 }];
             }
-            const TRACKS: &[(&str, &str, &str)] = &[
-                ("core", "Core", "Core implementation & architecture"),
-                ("tests", "Tests", "Tests, edge cases & verification"),
-                ("integration", "Integration", "Integration, wiring & polish"),
-                ("hardening", "Hardening", "Performance & security hardening"),
+
+            // If the mission contains multiple distinct requirements/clauses, assign each worker
+            // its own concrete subtask instead of duplicating the same prompt across generic roles!
+            let subtasks = split_mission_subtasks(mission, agents.len());
+            if subtasks.len() >= 2 {
+                return subtasks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, sub)| {
+                        let agent = agents[i % agents.len()];
+                        let short_sub = summarize_text(&sub, 42);
+                        let slug = sanitize_slug(&short_sub, i);
+                        let title = format!("Task {}", i + 1);
+                        OrchestratedWorkerPlan {
+                            slug,
+                            label: format!("{short_sub} · {}", agent.as_str()),
+                            task_summary: sub.clone(),
+                            agent,
+                            model: None,
+                            owned_paths: Vec::new(),
+                            prompt: format!(
+                                "[Worker Task: {title} | Focus: {short_sub}]\n\
+Overall Mission: {mission}\n\n\
+## Your Specific Assignment\n\
+Focus specifically on this part of the mission:\n- {sub}\n\n\
+Inspect the codebase for this specific requirement, implement the complete solution cleanly without colliding with unrelated subtasks, and verify with targeted tests."
+                            ),
+                        }
+                    })
+                    .collect();
+            }
+
+            const TRACKS: &[(&str, &str, &str, &str)] = &[
+                (
+                    "core",
+                    "Core",
+                    "Core implementation & architecture",
+                    "Design and implement the core functionality/fix for this mission. Focus on clean architecture, data types, and main code paths; leave standalone regression/edge-case test suites to the Tests worker.",
+                ),
+                (
+                    "tests",
+                    "Tests",
+                    "Tests, edge cases & verification",
+                    "Write thorough unit/integration tests and edge-case checks for this mission, run the test suite, and identify any failing invariants or regressions.",
+                ),
+                (
+                    "integration",
+                    "Integration",
+                    "Integration, wiring & UI/CLI polish",
+                    "Wire end-to-end integration points (UI/CLI/RPC/config), ensure smooth UX and error handling, and verify all components connect cleanly.",
+                ),
+                (
+                    "hardening",
+                    "Hardening",
+                    "Performance, security & edge-case audit",
+                    "Audit for security issues, race conditions, error paths, memory/layout bounds, and performance bottlenecks related to this mission.",
+                ),
             ];
             agents
                 .iter()
                 .enumerate()
                 .map(|(i, &agent)| {
-                    let (slug, title, track_desc) = if i < TRACKS.len() {
+                    let (slug, title, track_desc, concrete_steps) = if i < TRACKS.len() {
                         (
                             TRACKS[i].0.to_string(),
                             TRACKS[i].1.to_string(),
                             TRACKS[i].2.to_string(),
+                            TRACKS[i].3.to_string(),
                         )
                     } else {
                         (
                             format!("worker-{}", i + 1),
                             format!("Worker {}", i + 1),
                             format!("Parallel workstream #{}", i + 1),
+                            "Take ownership of an independent slice of this mission, implement it cleanly, and verify with tests.".to_string(),
                         )
                     };
                     let task_summary = format!("{track_desc}: {short_mission}");
@@ -5014,8 +6000,12 @@ fn plan_orchestrated_workers(
                         label: format!("{title} · {}", agent.as_str()),
                         task_summary: task_summary.clone(),
                         agent,
+                        model: None,
+                        owned_paths: Vec::new(),
                         prompt: format!(
-                            "[Worker Role: {title} | Ownership: {track_desc}]\nMission: {mission}"
+                            "[Worker Role: {title} | Ownership: {track_desc}]\n\
+Overall Mission: {mission}\n\n\
+## Your Specific Assignment\n{concrete_steps}"
                         ),
                     }
                 })
@@ -5034,7 +6024,11 @@ fn plan_orchestrated_workers(
                         label: format!("Candidate {} · {}", slug.to_uppercase(), agent.as_str()),
                         task_summary,
                         agent,
-                        prompt: format!("[Tournament {slug}/{n}] {mission}"),
+                        model: None,
+                        owned_paths: Vec::new(),
+                        prompt: format!(
+                            "[Tournament Candidate {slug}/{n}]\nMission: {mission}\n\nImplement your best independent end-to-end solution and prove it passes all tests."
+                        ),
                     }
                 })
                 .collect()
@@ -5053,7 +6047,11 @@ fn plan_orchestrated_workers(
                         label: format!("Rat {} · {}", i + 1, agent.as_str()),
                         task_summary,
                         agent,
-                        prompt: format!("[Adversarial Rat {slug}] {mission}"),
+                        model: None,
+                        owned_paths: Vec::new(),
+                        prompt: format!(
+                            "[Adversarial Rat {slug}]\nMission: {mission}\n\nActively hunt counterexamples, edge cases, panics, and regressions; turn every bug into a permanent test."
+                        ),
                     }
                 })
                 .collect()
@@ -5064,17 +6062,19 @@ fn plan_orchestrated_workers(
             (0..count)
                 .map(|i| {
                     let agent = agents[i % agents.len()];
-                    let (slug, title, track_desc) = if i == 0 {
+                    let (slug, title, track_desc, guidance) = if i == 0 {
                         (
                             format!("builder-{}", agent.as_str()),
                             "Builder".to_string(),
                             "Primary implementation builder".to_string(),
+                            "Implement the primary solution cleanly and verify it compiles and passes tests.",
                         )
                     } else {
                         (
                             format!("redteam-{}-{}", i, agent.as_str()),
                             format!("RedTeam {i}"),
                             format!("Adversarial reviewer #{i} hunting flaws & regressions"),
+                            "Critically review the codebase and mission for edge cases, security flaws, and broken assumptions; propose concrete fixes and regression tests.",
                         )
                     };
                     let task_summary = format!("{track_desc}: {short_mission}");
@@ -5083,7 +6083,11 @@ fn plan_orchestrated_workers(
                         label: format!("{title} · {}", agent.as_str()),
                         task_summary,
                         agent,
-                        prompt: format!("[{title}: {track_desc}]\nMission: {mission}"),
+                        model: None,
+                        owned_paths: Vec::new(),
+                        prompt: format!(
+                            "[{title}: {track_desc}]\nOverall Mission: {mission}\n\n## Your Specific Assignment\n{guidance}"
+                        ),
                     }
                 })
                 .collect()
@@ -8711,5 +9715,87 @@ mod phase3_tests {
         assert!(allow_data.get("blocked").is_none());
 
         state.shutdown();
+    }
+
+    #[test]
+    fn orchestrator_plan_json_assigns_concrete_tasks_and_switches_unavailable_agents() {
+        let raw = r#"
+Here is the plan:
+```json
+{
+  "summary": "Split markdown rendering and IME input into disjoint files",
+  "tasks": [
+    {
+      "slug": "markdown-ui",
+      "title": "Markdown Renderer",
+      "agent": "agy",
+      "model": "gemini-4-neon-high",
+      "task_summary": "Render assistant & user messages in GFM Markdown",
+      "owned_paths": ["crates/xqcode-desktop/src/markdown.rs"],
+      "instructions": "Wire CommonMark + GFM tables, lists, and code blocks into chat message views."
+    },
+    {
+      "slug": "cjk-ime",
+      "title": "CJK IME Composer",
+      "agent": "codex",
+      "model": null,
+      "task_summary": "Implement EntityInputHandler for macOS CJK IME",
+      "owned_paths": ["crates/xqcode-desktop/src/composer_input.rs"],
+      "instructions": "Implement UTF-16 range conversion, marked text underline, and selection rects."
+    }
+  ]
+}
+```
+"#;
+        // Suppose codex is NOT in the healthy pool (only agy and claude are healthy).
+        let healthy = vec![AgentKind::Agy, AgentKind::Claude];
+        let (summary, plans) =
+            parse_orchestrator_plan_json(raw, &healthy, "Fix markdown and CJK IME", 4)
+                .expect("must parse orchestrator JSON plan");
+
+        assert_eq!(
+            summary.as_deref(),
+            Some("Split markdown rendering and IME input into disjoint files")
+        );
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].agent, AgentKind::Agy);
+        assert_eq!(plans[0].model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            plans[0].owned_paths,
+            vec!["crates/xqcode-desktop/src/markdown.rs"]
+        );
+        assert!(plans[0].prompt.contains("Your Specific Assignment"));
+        assert!(plans[0].prompt.contains("Wire CommonMark + GFM"));
+
+        // Task 2 requested unavailable `codex` -> automatically switched to healthy `claude`!
+        assert_eq!(plans[1].agent, AgentKind::Claude);
+        assert_eq!(
+            plans[1].owned_paths,
+            vec!["crates/xqcode-desktop/src/composer_input.rs"]
+        );
+        assert!(
+            plans[1]
+                .prompt
+                .contains("Implement UTF-16 range conversion")
+        );
+
+        // Fallback mission clause splitter splits multi-part missions cleanly.
+        let clauses = split_mission_subtasks(
+            "Render markdown in chat mode. Also support CJK input method; fix context menu overflow.",
+            4,
+        );
+        assert_eq!(clauses.len(), 3);
+        assert!(clauses[0].contains("markdown"));
+        assert!(clauses[1].contains("CJK"));
+        assert!(clauses[2].contains("context menu"));
+
+        // Unavailable model / provider error classifier catches real CLI failures.
+        assert!(is_model_or_provider_unavailable_error(
+            "Error: API key missing (401 Unauthorized)"
+        ));
+        assert!(is_specific_model_error("invalid model: gpt-999 not found"));
+        assert!(is_model_or_provider_unavailable_error(
+            "codex exited with status exit status: 1"
+        ));
     }
 }

@@ -13,6 +13,7 @@ pub enum TrayCommand {
 mod macos {
     use super::TrayCommand;
     use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+    use objc2::AnyThread;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -21,8 +22,25 @@ mod macos {
         NSEventType, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
         NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSObject, NSString};
+    use objc2_foundation::{NSData, NSObject, NSSize, NSString};
     use std::cell::RefCell;
+
+    const MENUBAR_ICON_PNG: &[u8] = include_bytes!("../assets/icons/menubar_icon@2x.png");
+    const DOCK_ICON_PNG: &[u8] = include_bytes!("../assets/icons/app_icon_256.png");
+
+    fn load_embedded_image(
+        bytes: &[u8],
+        point_size: Option<(f64, f64)>,
+        template: bool,
+    ) -> Option<Retained<NSImage>> {
+        let data = NSData::with_bytes(bytes);
+        let img = NSImage::initWithData(NSImage::alloc(), &data)?;
+        if let Some((w, h)) = point_size {
+            img.setSize(NSSize::new(w, h));
+        }
+        img.setTemplate(template);
+        Some(img)
+    }
 
     pub struct TrayIvars {
         tx: UnboundedSender<TrayCommand>,
@@ -137,16 +155,29 @@ mod macos {
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
 
+        // Set the custom xQcode Dock / app switcher icon (works for both .app and `cargo run`).
+        if let Some(dock_img) = load_embedded_image(DOCK_ICON_PNG, None, false) {
+            let app = NSApplication::sharedApplication(mtm);
+            unsafe {
+                app.setApplicationIconImage(Some(&dock_img));
+            }
+        }
+
         if let Some(button) = status_item.button(mtm) {
-            let sym_name = NSString::from_str("terminal.fill");
-            let desc = NSString::from_str("xQcode");
-            if let Some(img) =
-                NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, Some(&desc))
-            {
-                img.setTemplate(true);
+            if let Some(img) = load_embedded_image(MENUBAR_ICON_PNG, Some((18.0, 18.0)), true) {
                 button.setImage(Some(&img));
             } else {
-                button.setTitle(&NSString::from_str("xQc"));
+                let sym_name = NSString::from_str("terminal.fill");
+                let desc = NSString::from_str("xQcode");
+                if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &sym_name,
+                    Some(&desc),
+                ) {
+                    img.setTemplate(true);
+                    button.setImage(Some(&img));
+                } else {
+                    button.setTitle(&NSString::from_str("xQc"));
+                }
             }
             button.setToolTip(Some(&NSString::from_str(
                 "xQcode (Click to open · Right-click for menu)",

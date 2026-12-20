@@ -38,6 +38,10 @@ cp "${ROOT_DIR}/target/release/xqc" "${APP_DIR}/Contents/MacOS/xqc"
 cp "${ROOT_DIR}/target/release/xqc-mcp" "${APP_DIR}/Contents/MacOS/xqc-mcp"
 chmod +x "${APP_DIR}/Contents/MacOS/"*
 
+if [[ -f "${ROOT_DIR}/crates/xqcode-desktop/assets/icons/AppIcon.icns" ]]; then
+  cp "${ROOT_DIR}/crates/xqcode-desktop/assets/icons/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
+fi
+
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -47,6 +51,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>xQcode</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>

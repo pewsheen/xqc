@@ -43,6 +43,7 @@ impl AgyAdapter {
             "stream-json".to_string(),
             "--mode".to_string(),
             "auto".to_string(),
+            "--dangerously-skip-permissions".to_string(),
         ];
         push_model_args(&mut args, req.model.as_deref());
         if let Some(resume) = req.resume_token.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -993,6 +994,7 @@ mod tests {
                 "stream-json",
                 "--mode",
                 "auto",
+                "--dangerously-skip-permissions",
             ]
         );
 
@@ -1013,6 +1015,7 @@ mod tests {
                 "stream-json",
                 "--mode",
                 "auto",
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-2.5-pro",
                 "--conversation",
@@ -1136,6 +1139,7 @@ mod tests {
                 "stream-json",
                 "--mode",
                 "auto",
+                "--dangerously-skip-permissions",
                 "--model",
                 "claude-opus-5-5-high",
             ]
@@ -1158,6 +1162,7 @@ mod tests {
                 "stream-json",
                 "--mode",
                 "auto",
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-4-neon",
                 "--effort",

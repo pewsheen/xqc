@@ -1533,14 +1533,47 @@ fn render_sidebar_thread_row(
 // Right-Click Sidebar Context Menu (macOS native-style popover)
 // ---------------------------------------------------------------------------
 
+fn clamp_context_menu_position(
+    click_x: f32,
+    click_y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> (f32, f32, f32) {
+    const EDGE_MARGIN: f32 = 8.0;
+    let max_h = (vp_h - 2.0 * EDGE_MARGIN).max(120.0);
+    let effective_h = menu_h.min(max_h);
+
+    let max_x = (vp_w - menu_w - EDGE_MARGIN).max(EDGE_MARGIN);
+    let raw_x = if click_x + menu_w + EDGE_MARGIN <= vp_w {
+        click_x
+    } else if click_x - menu_w >= EDGE_MARGIN {
+        click_x - menu_w
+    } else {
+        max_x
+    };
+    let x = raw_x.clamp(EDGE_MARGIN, max_x);
+
+    let max_y = (vp_h - effective_h - EDGE_MARGIN).max(EDGE_MARGIN);
+    let raw_y = if click_y + effective_h + EDGE_MARGIN <= vp_h {
+        click_y
+    } else if click_y - effective_h >= EDGE_MARGIN {
+        click_y - effective_h
+    } else {
+        max_y
+    };
+    let y = raw_y.clamp(EDGE_MARGIN, max_y);
+
+    (x, y, max_h)
+}
+
 fn render_sidebar_context_menu(
     app: &XqcodeApp,
     menu: &SidebarContextMenu,
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
     let (vp_w, vp_h) = app.last_viewport_size;
-    let x = menu.x.clamp(8.0, (vp_w - 236.0).max(8.0));
-    let y = menu.y.clamp(8.0, (vp_h - 360.0).max(8.0));
 
     let items: Vec<AnyElement> = match &menu.target {
         ContextMenuTarget::Thread(sid) => {
@@ -1878,6 +1911,12 @@ fn render_sidebar_context_menu(
         }
     };
 
+    const MENU_W: f32 = 232.0;
+    // Each menu item is 28px + 2px gap (+ padding/border buffer); dividers are smaller so this is a safe upper bound.
+    let estimated_h = (items.len() as f32) * 30.0 + 18.0;
+    let (x, y, max_h) =
+        clamp_context_menu_position(menu.x, menu.y, MENU_W, estimated_h, vp_w, vp_h);
+
     div()
         .id("context-menu-backdrop")
         .absolute()
@@ -1896,7 +1935,9 @@ fn render_sidebar_context_menu(
                 .absolute()
                 .left(px(x))
                 .top(px(y))
-                .w(px(224.))
+                .w(px(MENU_W))
+                .max_h(px(max_h))
+                .overflow_y_scroll()
                 .p_1()
                 .rounded(px(10.))
                 .bg(rgb(theme::BG_ELEVATED))
@@ -9790,3 +9831,31 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 #[allow(dead_code)]
 fn _unused_font_style_ref(_: FontStyle) {}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_context_menu_position;
+
+    #[test]
+    fn context_menu_never_overflows_any_viewport_edge() {
+        let menu_w = 232.0;
+        let menu_h = 528.0; // 17 items
+
+        // Normal interior click stays right at cursor.
+        let (x, y, max_h) =
+            clamp_context_menu_position(120.0, 100.0, menu_w, menu_h, 1280.0, 800.0);
+        assert_eq!((x, y), (120.0, 100.0));
+        assert!(max_h >= menu_h);
+
+        // Bottom-right corner click flips/clamps cleanly inside viewport with >= 8px margin.
+        let (x, y, _) = clamp_context_menu_position(1260.0, 780.0, menu_w, menu_h, 1280.0, 800.0);
+        assert!(x >= 8.0 && x + menu_w <= 1280.0 - 8.0, "x={x}");
+        assert!(y >= 8.0 && y + menu_h <= 800.0 - 8.0, "y={y}");
+
+        // Tiny window clamps max_h so menu scrolls instead of clipping off-screen.
+        let (x, y, max_h) = clamp_context_menu_position(100.0, 390.0, menu_w, menu_h, 420.0, 400.0);
+        assert!(x >= 8.0 && x + menu_w <= 420.0 - 8.0, "x={x}");
+        assert_eq!(max_h, 384.0);
+        assert_eq!(y, 8.0);
+    }
+}
