@@ -673,6 +673,7 @@ pub fn default_model_catalog() -> Vec<ModelOption> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuTarget {
     Thread(SessionId),
+    HeaderActions(SessionId),
     MultiThreads(Vec<SessionId>),
     ThreadGroup(String),
     Project(String),

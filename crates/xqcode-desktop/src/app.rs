@@ -1305,6 +1305,9 @@ impl XqcodeApp {
         mode: SessionMode,
         cx: &mut Context<Self>,
     ) {
+        self.state.close_popovers();
+        self.state.command_palette_open = false;
+        self.state.clear_multi_selection();
         if let Some(path) = &project {
             self.state.add_or_select_project(path.clone());
             self.state.clear_diff_selection();
@@ -1461,6 +1464,8 @@ impl XqcodeApp {
         let entering_usage = tab == SettingsTab::Usage
             && !(self.state.center_view == CenterView::Settings
                 && self.state.settings_tab == SettingsTab::Usage);
+        self.state.close_popovers();
+        self.state.command_palette_open = false;
         self.state.open_settings(tab);
         if entering_remote {
             // Refresh live fleet remotes + paired companion devices whenever the tab is opened.
@@ -2788,6 +2793,7 @@ impl XqcodeApp {
     }
 
     pub fn toggle_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.state.close_popovers();
         self.state.toggle_command_palette();
         cx.notify();
     }
@@ -6352,5 +6358,39 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
             );
         });
         vcx.refresh().unwrap();
+
+        // Exercise HeaderActions overflow menu (···), Command Palette mutual exclusion, and all 5 Settings tabs.
+        app.update(vcx, |app, cx| {
+            let sid = app.state.sessions[0].id;
+            app.select_session(sid, cx);
+            app.state
+                .open_context_menu(900.0, 44.0, ContextMenuTarget::HeaderActions(sid));
+            assert!(matches!(
+                app.state.context_menu.as_ref().map(|m| &m.target),
+                Some(ContextMenuTarget::HeaderActions(_))
+            ));
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // Opening Command Palette closes competing popovers cleanly (zero stacked overlays).
+        app.update(vcx, |app, cx| {
+            app.toggle_command_palette(cx);
+            assert!(app.state.command_palette_open);
+            assert!(app.state.context_menu.is_none());
+            assert!(!app.state.model_menu_open);
+        });
+        vcx.refresh().unwrap();
+
+        // Opening every Settings tab closes Command Palette and renders cleanly.
+        for tab in SettingsTab::all().iter().copied() {
+            app.update(vcx, |app, cx| {
+                app.open_settings(tab, cx);
+                assert!(!app.state.command_palette_open);
+                assert_eq!(app.state.center_view, CenterView::Settings);
+                assert_eq!(app.state.settings_tab, tab);
+            });
+            vcx.refresh().unwrap();
+        }
     }
 }

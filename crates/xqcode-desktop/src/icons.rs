@@ -15,6 +15,8 @@ pub const ICON_SPLIT_RIGHT: &str = "icons/split_right.svg";
 pub const ICON_SPLIT_DOWN: &str = "icons/split_down.svg";
 pub const ICON_CLOSE_PANE: &str = "icons/close_pane.svg";
 pub const ICON_MIC: &str = "icons/mic.svg";
+pub const ICON_COMMAND: &str = "icons/command.svg";
+pub const ICON_MORE: &str = "icons/more.svg";
 
 /// Returns `(svg_asset_path, brand_rgb_hex)` for any thread's agent, Shepherd assistant, or meeting role.
 /// When no coding agent is active (`AgentKind::Shell`), shows the crisp Shell terminal icon.
@@ -127,6 +129,19 @@ const SVG_MIC: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
   <path d="M8 12.2V14.4M5.9 14.4H10.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
 </svg>"#;
 
+// macOS Command symbol (⌘) — clean icon-only glyph for Command Palette trigger
+const SVG_COMMAND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M5.75 5.75H3.75C2.78 5.75 2 4.97 2 4C2 3.03 2.78 2.25 3.75 2.25C4.72 2.25 5.75 3.03 5.75 4V12C5.75 12.97 4.72 13.75 3.75 13.75C2.78 13.75 2 12.97 2 12C2 11.03 2.78 10.25 3.75 10.25H12.25C13.22 10.25 14 11.03 14 12C14 12.97 13.22 13.75 12.25 13.75C11.28 13.75 10.25 12.97 10.25 12V4C10.25 3.03 11.28 2.25 12.25 2.25C13.22 2.25 14 3.03 14 4C14 4.97 13.22 5.75 12.25 5.75H5.75Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+// Horizontal ellipsis (···) for header overflow actions menu
+const SVG_MORE: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <circle cx="3.5" cy="8" r="1.25" fill="currentColor"/>
+  <circle cx="8" cy="8" r="1.25" fill="currentColor"/>
+  <circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>
+</svg>"#;
+
 pub struct EmbeddedAssets;
 
 impl AssetSource for EmbeddedAssets {
@@ -145,6 +160,8 @@ impl AssetSource for EmbeddedAssets {
             ICON_SPLIT_DOWN => Some(SVG_SPLIT_DOWN),
             ICON_CLOSE_PANE => Some(SVG_CLOSE_PANE),
             ICON_MIC => Some(SVG_MIC),
+            ICON_COMMAND => Some(SVG_COMMAND),
+            ICON_MORE => Some(SVG_MORE),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -165,6 +182,8 @@ impl AssetSource for EmbeddedAssets {
             ICON_SPLIT_DOWN,
             ICON_CLOSE_PANE,
             ICON_MIC,
+            ICON_COMMAND,
+            ICON_MORE,
         ];
         Ok(all
             .into_iter()
@@ -195,6 +214,8 @@ mod tests {
             ICON_SPLIT_DOWN,
             ICON_CLOSE_PANE,
             ICON_MIC,
+            ICON_COMMAND,
+            ICON_MORE,
         ] {
             let loaded = assets.load(path).unwrap().expect("asset must exist");
             let text = std::str::from_utf8(&loaded).unwrap();

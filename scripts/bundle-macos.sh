@@ -71,6 +71,14 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>xQcode accesses project repositories in your Documents folder for coding agents and live Git diffs.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>xQcode accesses project repositories on your Desktop when you open them.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>xQcode accesses project folders in Downloads when you open them.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>xQcode connects to paired companion devices and local agent servers on your network.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>xQcode uses the microphone for push-to-talk voice prompts to coding agents.</string>
 </dict>
@@ -78,9 +86,22 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 EOF
 
 if command -v codesign >/dev/null 2>&1; then
-  SIGN_ID="${XQCODE_CODESIGN_IDENTITY:--}"
+  SIGN_ID="${XQCODE_CODESIGN_IDENTITY:-}"
+  if [[ -z "${SIGN_ID}" ]] && command -v security >/dev/null 2>&1; then
+    # Prefer a stable Apple/Developer code-signing identity from Keychain so macOS TCC
+    # remembers approved folder/microphone permissions across rebuilds instead of re-prompting.
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+      | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]*([0-9A-F]{40})[[:space:]]*"(Developer ID Application|Apple Development):.*/\1/p' \
+      | head -n 1 || true)"
+  fi
+  if [[ -z "${SIGN_ID}" ]]; then
+    SIGN_ID="-"
+  fi
   echo "==> Signing ${APP_DIR} (identity: ${SIGN_ID})..."
-  codesign --force --deep --sign "${SIGN_ID}" "${APP_DIR}"
+  for bin in xqcd xqc xqc-mcp; do
+    codesign --force --sign "${SIGN_ID}" "${APP_DIR}/Contents/MacOS/${bin}"
+  done
+  codesign --force --sign "${SIGN_ID}" "${APP_DIR}"
 fi
 
 echo "==> Bundled successfully: ${APP_DIR}"
