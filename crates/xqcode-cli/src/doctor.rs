@@ -981,6 +981,7 @@ mod tests {
 
         let status = DaemonStatusInfo {
             version: "0.1.0".to_string(),
+            protocol_version: xqcode_proto::DAEMON_PROTOCOL_VERSION,
             pid: 4242,
             socket_path: sock_file.display().to_string(),
             artifact_server_url: Some("http://127.0.0.1:9999".to_string()),

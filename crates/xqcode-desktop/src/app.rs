@@ -106,6 +106,10 @@ pub struct XqcodeApp {
     pub terminal_grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub pane_terminal_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
     pub pane_split_bounds: Rc<RefCell<HashMap<PaneId, Bounds<Pixels>>>>,
+    pub model_popover_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub model_submenu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub usage_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub model_row_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pub composer_layout: Rc<RefCell<ComposerLayoutCache>>,
     pub composer_auto_scroll: bool,
     pub composer_last_activity: Instant,
@@ -262,6 +266,10 @@ impl XqcodeApp {
             terminal_grid_bounds: Rc::new(Cell::new(None)),
             pane_terminal_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_split_bounds: Rc::new(RefCell::new(HashMap::new())),
+            model_popover_bounds: Rc::new(Cell::new(None)),
+            model_submenu_bounds: Rc::new(Cell::new(None)),
+            usage_button_bounds: Rc::new(Cell::new(None)),
+            model_row_bounds: Rc::new(RefCell::new(HashMap::new())),
             composer_layout: Rc::new(RefCell::new(ComposerLayoutCache::default())),
             composer_auto_scroll: true,
             composer_last_activity: Instant::now(),
@@ -327,6 +335,9 @@ impl XqcodeApp {
             self.pane_chat_scrolls.entry(pane_id).or_default();
         }
         self.pane_chat_scrolls.retain(|id, _| leaves.contains(id));
+        self.state
+            .new_agent_panes
+            .retain(|id, _| leaves.contains(id));
         self.last_pane_terminal_sizes
             .retain(|id, _| leaves.contains(id));
         self.pane_terminal_bounds
@@ -496,7 +507,20 @@ impl XqcodeApp {
                 }
                 _ => {}
             }
+            let pty_reply_session = match &note {
+                BridgeNotification::Event(DaemonEvent::PtyOutput { session_id, .. }) => {
+                    Some(*session_id)
+                }
+                _ => None,
+            };
             self.state.apply_bridge_notification(note);
+            if let Some(sid) = pty_reply_session
+                && let Some(term) = self.state.terminals.get(&sid)
+            {
+                for reply in term.take_pty_writes() {
+                    self.bridge.send_pty_input(sid, &reply);
+                }
+            }
         }
 
         if let Some(sid) = created_session_for_prompt
@@ -1393,24 +1417,20 @@ impl XqcodeApp {
     }
 
     pub fn set_new_agent_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
-        self.state.new_session_mode = mode;
-        if mode == SessionMode::Terminal {
-            self.state.launch_as_orchestrator = false;
-        }
+        self.state.set_new_agent_mode(mode);
         self.state.close_popovers();
         cx.notify();
     }
 
     pub fn set_new_agent_orchestrator(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.state.new_session_mode = SessionMode::Gui;
-        self.state.launch_as_orchestrator = enabled;
+        self.state.set_new_agent_orchestrator(enabled);
         self.state.close_popovers();
         cx.notify();
     }
 
     pub fn open_new_orchestrator_in_project(&mut self, path: String, cx: &mut Context<Self>) {
         self.open_new_agent(Some(path), SessionMode::Gui, cx);
-        self.state.launch_as_orchestrator = true;
+        self.state.set_new_agent_orchestrator(true);
         cx.notify();
     }
 
@@ -1441,8 +1461,47 @@ impl XqcodeApp {
     pub fn toggle_model_menu(&mut self, cx: &mut Context<Self>) {
         let next = !self.state.model_menu_open;
         self.state.close_popovers();
+        self.model_popover_bounds.set(None);
+        self.model_submenu_bounds.set(None);
+        self.model_row_bounds.borrow_mut().clear();
         self.state.model_menu_open = next;
         cx.notify();
+    }
+
+    pub fn toggle_usage_popover(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.usage_popover_open;
+        self.state.close_popovers();
+        self.state.usage_popover_open = next;
+        if next {
+            self.state.usage_refreshing = true;
+            self.bridge.check_provider_usage(None, true);
+        }
+        cx.notify();
+    }
+
+    pub fn open_model_effort_submenu(
+        &mut self,
+        row_key: String,
+        provider: AgentKind,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.state.model_effort_submenu.as_ref().is_none_or(|sub| {
+            sub.row_key != row_key || sub.provider != provider || sub.model_id != model_id
+        });
+        if changed {
+            self.state
+                .open_model_effort_submenu(row_key, provider, model_id);
+            cx.notify();
+        }
+    }
+
+    pub fn close_model_effort_submenu(&mut self, cx: &mut Context<Self>) {
+        if self.state.model_effort_submenu.is_some() {
+            self.model_submenu_bounds.set(None);
+            self.state.close_model_effort_submenu();
+            cx.notify();
+        }
     }
 
     pub fn sync_model_policy_to_daemon(&self) {
@@ -1483,10 +1542,43 @@ impl XqcodeApp {
                 provider.display_name()
             ));
             self.state.model_menu_open = false;
+            self.state.model_effort_submenu = None;
             cx.notify();
             return;
         }
         self.state.select_model(provider, model_id);
+        self.model_popover_bounds.set(None);
+        self.model_submenu_bounds.set(None);
+        self.model_row_bounds.borrow_mut().clear();
+        self.sync_active_gui_session_model();
+        self.sync_model_policy_to_daemon();
+        self.persist_terminal_prefs();
+        cx.notify();
+    }
+
+    pub fn select_model_with_effort(
+        &mut self,
+        provider: AgentKind,
+        model_id: String,
+        effort: EffortLevel,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.is_model_hidden(provider, &model_id) {
+            self.state.status_banner = Some(format!(
+                "Model `{model_id}` on {} is disabled in Settings → Models.",
+                provider.display_name()
+            ));
+            self.state.model_menu_open = false;
+            self.state.model_effort_submenu = None;
+            self.model_submenu_bounds.set(None);
+            cx.notify();
+            return;
+        }
+        self.state
+            .select_model_with_effort(provider, model_id, effort);
+        self.model_popover_bounds.set(None);
+        self.model_submenu_bounds.set(None);
+        self.model_row_bounds.borrow_mut().clear();
         self.sync_active_gui_session_model();
         self.sync_model_policy_to_daemon();
         self.persist_terminal_prefs();
@@ -1861,7 +1953,7 @@ impl XqcodeApp {
         } else if self.state.center_view == CenterView::Settings {
             self.state.close_settings();
         }
-        self.state.new_agent_project = Some(path.clone());
+        self.state.set_new_agent_project(Some(path.clone()));
         if self.state.daemon_connected {
             self.bridge
                 .get_git_status(self.state.selected_session_id, Some(path.clone()));
@@ -2176,6 +2268,14 @@ impl XqcodeApp {
                 cx.notify();
                 return;
             }
+            if has_attachments && self.state.is_daemon_outdated() {
+                self.state.composer_attachment_error = Some(
+                    "Connected to an outdated xqcd daemon that drops attachments. Use Quit Completely (App + Daemon) and relaunch xQcode."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
             if self.state.center_view != CenterView::Session && self.state.launch_as_orchestrator {
                 self.state.composer_attachment_error = Some(
                     "File attachments are supported in Chat mode only. Switch to Chat or remove attachments to start a Swarm."
@@ -2478,7 +2578,7 @@ impl XqcodeApp {
             worker_agents,
             SwarmPattern::ParallelFanOut,
         );
-        self.state.launch_as_orchestrator = false;
+        self.state.set_new_agent_orchestrator(false);
         self.state.status_banner = Some("Launching orchestrated agent swarm…".to_string());
         cx.notify();
     }
@@ -2629,6 +2729,11 @@ impl XqcodeApp {
 
     pub fn toggle_tool_group(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.state.toggle_tool_group(id);
+        cx.notify();
+    }
+
+    pub fn toggle_tool_step(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.state.toggle_tool_step(id);
         cx.notify();
     }
 
@@ -3756,6 +3861,7 @@ impl XqcodeApp {
                 if self.state.context_menu.is_some()
                     || self.state.model_menu_open
                     || self.state.project_menu_open
+                    || self.state.usage_popover_open
                 {
                     self.state.close_popovers();
                 } else {
@@ -3776,6 +3882,7 @@ impl XqcodeApp {
                     if self.state.context_menu.is_some()
                         || self.state.model_menu_open
                         || self.state.project_menu_open
+                        || self.state.usage_popover_open
                     {
                         self.state.close_popovers();
                     } else {
@@ -3991,6 +4098,7 @@ impl XqcodeApp {
                 if self.state.context_menu.is_some()
                     || self.state.model_menu_open
                     || self.state.project_menu_open
+                    || self.state.usage_popover_open
                 {
                     self.state.close_popovers();
                 } else if self.state.has_multi_selection() {
@@ -4126,12 +4234,12 @@ impl XqcodeApp {
     }
 
     pub fn preferred_gui_agent(&self) -> AgentKind {
-        if self.state.selected_provider != AgentKind::Shell
-            && !self
-                .state
-                .is_provider_completely_disabled(self.state.selected_provider)
-        {
-            return self.state.selected_provider;
+        self.preferred_gui_agent_for(self.state.selected_provider)
+    }
+
+    pub fn preferred_gui_agent_for(&self, preferred: AgentKind) -> AgentKind {
+        if preferred != AgentKind::Shell && !self.state.is_provider_completely_disabled(preferred) {
+            return preferred;
         }
         for candidate in [
             AgentKind::Agy,
@@ -6960,7 +7068,21 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
         });
         vcx.refresh().unwrap();
 
-        // Gemini Helium: Low, Medium, High, XHigh only — NO Max button!
+        // Bottom effort selector bar is removed in favor of per-model effort submenus.
+        assert!(vcx.debug_bounds("effort-selector-bar").is_none());
+        assert!(vcx.debug_bounds("model-effort-submenu").is_none());
+
+        // Fixed-budget Orchestrator (group-0-1 after recent gemini-helium and group-0-0 carbon) has no submenu trigger.
+        assert!(vcx.debug_bounds("model-effort-trigger-group-0-1").is_none());
+
+        // Open Gemini Helium's submenu via its chevron (it is pinned at recent-0):
+        // shows Low, Medium, High, XHigh only — NO Max button!
+        let helium_trigger = vcx
+            .debug_bounds("model-effort-trigger-recent-0")
+            .expect("expected chevron trigger for gemini-helium");
+        vcx.simulate_click(helium_trigger.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        assert!(vcx.debug_bounds("model-effort-submenu").is_some());
         for selector in [
             "effort-opt-low",
             "effort-opt-medium",
@@ -6975,12 +7097,36 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
         assert!(vcx.debug_bounds("effort-opt-max").is_none());
         assert!(vcx.debug_bounds("effort-fixed-notice").is_none());
 
-        // Gemini Carbon: Low, Medium, High only — NO XHigh or Max!
+        // Attach a live GUI session so we prove choosing an effort in ANOTHER model's submenu
+        // selects BOTH that model AND that effort and syncs `SetSessionModel` to the daemon.
+        let mut session = make_session(
+            "/Users/jason/Documents/projects/xqc",
+            SessionMode::Gui,
+            AgentKind::Agy,
+            "effort-test",
+        );
+        session.model = Some("gemini-helium-high".into());
+        let sid = session.id;
         app.update(vcx, |app, cx| {
+            app.state.upsert_session(session);
+            app.state.select_session(sid);
             app.state
-                .select_model(AgentKind::Agy, "gemini-4-carbon".into());
+                .select_model(AgentKind::Agy, "gemini-helium".into());
             app.state.model_menu_open = true;
+            let _ = app.bridge.take_recorded_requests();
             cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        // Open Gemini Carbon's submenu (group-0-0) while Gemini Helium is selected:
+        // Low, Medium, High only — NO XHigh or Max!
+        app.update(vcx, |app, cx| {
+            app.open_model_effort_submenu(
+                "group-0-0".into(),
+                AgentKind::Agy,
+                "gemini-4-carbon".into(),
+                cx,
+            );
         });
         vcx.refresh().unwrap();
         for selector in ["effort-opt-low", "effort-opt-medium", "effort-opt-high"] {
@@ -6989,41 +7135,63 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
         assert!(vcx.debug_bounds("effort-opt-xhigh").is_none());
         assert!(vcx.debug_bounds("effort-opt-max").is_none());
 
-        // Orchestrator: fixed budget notice, zero effort buttons.
+        // Physically click `Low` inside the flyout submenu (verifies on_mouse_down_out doesn't swallow it):
+        // must select BOTH `gemini-4-carbon` AND `EffortLevel::Low`, emit SetSessionModel, and close popover.
+        let low_bounds = vcx
+            .debug_bounds("effort-opt-low")
+            .expect("expected effort-opt-low bounds inside submenu");
+        vcx.simulate_click(low_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert!(!app.state.model_menu_open);
+            assert!(app.state.model_effort_submenu.is_none());
+            assert_eq!(app.state.selected_provider, AgentKind::Agy);
+            assert_eq!(app.state.selected_model_id, "gemini-4-carbon");
+            assert_eq!(app.state.selected_effort, EffortLevel::Low);
+            assert_eq!(
+                app.state.resolve_model_arg().as_deref(),
+                Some("gemini-4-carbon-low")
+            );
+            let reqs = app.bridge.take_recorded_requests();
+            assert!(
+                reqs.iter().any(|r| matches!(
+                    r,
+                    DaemonRequest::SetSessionModel {
+                        session_id,
+                        agent: Some(AgentKind::Agy),
+                        model: Some(m),
+                    } if *session_id == sid && m == "gemini-4-carbon-low"
+                )),
+                "expected SetSessionModel(gemini-4-carbon-low), got {reqs:?}"
+            );
+        });
+
+        // Future model that explicitly advertises Max: shows Max in its submenu and selects `::max`.
         app.update(vcx, |app, cx| {
-            app.state
-                .select_model(AgentKind::Agy, "gemini-pro-orchestrator-neon".into());
             app.state.model_menu_open = true;
-            cx.notify();
+            app.open_model_effort_submenu(
+                "group-0-2".into(),
+                AgentKind::Agy,
+                "future-max-model".into(),
+                cx,
+            );
         });
         vcx.refresh().unwrap();
-        assert!(vcx.debug_bounds("effort-fixed-notice").is_some());
-        for selector in [
-            "effort-opt-low",
-            "effort-opt-medium",
-            "effort-opt-high",
-            "effort-opt-xhigh",
-            "effort-opt-max",
-        ] {
-            assert!(vcx.debug_bounds(selector).is_none());
-        }
-
-        // Future model that explicitly advertises Max: shows Max and resolves to `::max`.
-        app.update(vcx, |app, cx| {
-            app.state
-                .select_model(AgentKind::Agy, "future-max-model".into());
-            app.set_effort(EffortLevel::Max, cx);
-            app.state.model_menu_open = true;
+        let max_bounds = vcx
+            .debug_bounds("effort-opt-max")
+            .expect("expected effort-opt-max for future-max-model");
+        vcx.simulate_click(max_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.state.selected_model_id, "future-max-model");
+            assert_eq!(app.state.selected_effort, EffortLevel::Max);
             assert_eq!(
                 app.state.resolve_model_arg().as_deref(),
                 Some("future-max-model::max")
             );
-            cx.notify();
         });
-        vcx.refresh().unwrap();
-        assert!(vcx.debug_bounds("effort-opt-max").is_some());
 
-        // Switching from Max-capable model back to Gemini Helium clamps to XHigh and hides Max.
+        // Switching from Max-capable model back to Gemini Helium clamps to XHigh and hides Max in submenu.
         app.update(vcx, |app, cx| {
             app.state
                 .select_model(AgentKind::Agy, "gemini-helium".into());
@@ -7033,11 +7201,185 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
                 Some("gemini-helium-xhigh")
             );
             app.state.model_menu_open = true;
-            cx.notify();
+            app.open_model_effort_submenu(
+                "recent-0".into(),
+                AgentKind::Agy,
+                "gemini-helium".into(),
+                cx,
+            );
         });
         vcx.refresh().unwrap();
         assert!(vcx.debug_bounds("effort-opt-max").is_none());
         assert!(vcx.debug_bounds("effort-opt-xhigh").is_some());
+    }
+
+    #[gpui::test]
+    fn chat_history_renders_image_and_file_attachments(cx: &mut TestAppContext) {
+        let tmp = std::env::temp_dir().join(format!("xqcode-chat-att-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Minimal valid 1x1 PNG.
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let png_path = tmp.join("pixel.png");
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let md_path = tmp.join("notes.md");
+        std::fs::write(&md_path, "# hello\n").unwrap();
+
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = XqcodeApp::new_headless_test(window, cx);
+            let mut sess = make_session(
+                "/Users/jason/Documents/projects/xqc",
+                SessionMode::Gui,
+                AgentKind::Agy,
+                "att-history",
+            );
+            sess.model = Some("gemini-helium-high".into());
+            let sid = sess.id;
+            app.state.upsert_session(sess);
+            app.state.select_session(sid);
+            // Attachment-only user message (empty content).
+            app.state.add_message(ChatMessage {
+                id: uuid::Uuid::new_v4(),
+                session_id: sid,
+                role: ChatRole::User,
+                content: String::new(),
+                tool_name: None,
+                attachments: vec![
+                    ChatAttachment {
+                        id: uuid::Uuid::new_v4(),
+                        name: "pixel.png".into(),
+                        kind: xqcode_proto::AttachmentKind::Image,
+                        mime_type: "image/png".into(),
+                        size_bytes: png_bytes.len() as u64,
+                        sha256: "deadbeef".into(),
+                        local_path: Some(png_path.display().to_string()),
+                        preview_url: None,
+                    },
+                    ChatAttachment {
+                        id: uuid::Uuid::new_v4(),
+                        name: "notes.md".into(),
+                        kind: xqcode_proto::AttachmentKind::File,
+                        mime_type: "text/markdown".into(),
+                        size_bytes: 8,
+                        sha256: "cafebabe".into(),
+                        local_path: Some(md_path.display().to_string()),
+                        preview_url: None,
+                    },
+                ],
+                metadata: None,
+                created_at: chrono::Utc::now(),
+            });
+            app
+        });
+        vcx.refresh().unwrap();
+
+        let img_bounds = vcx
+            .debug_bounds("msg-att-img-0")
+            .expect("image attachment card must render in chat history");
+        assert!(
+            f32::from(img_bounds.size.width) > 10.0 && f32::from(img_bounds.size.height) > 10.0,
+            "image attachment card collapsed: {img_bounds:?}"
+        );
+        let file_bounds = vcx
+            .debug_bounds("msg-att-file-1")
+            .expect("file attachment chip must render in chat history");
+        assert!(
+            f32::from(file_bounds.size.width) > 10.0 && f32::from(file_bounds.size.height) > 10.0,
+            "file attachment chip collapsed: {file_bounds:?}"
+        );
+
+        // Clicking the rendered image attachment opens the lightbox modal.
+        vcx.simulate_click(img_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert_eq!(
+                app.state
+                    .image_lightbox
+                    .as_ref()
+                    .map(|a| a.name.as_str()),
+                Some("pixel.png")
+            );
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn outdated_daemon_blocks_attachment_send_and_preserves_draft(cx: &mut TestAppContext) {
+        let tmp =
+            std::env::temp_dir().join(format!("xqcode-outdated-att-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file_path = tmp.join("spec.md");
+        std::fs::write(&file_path, "# spec\n").unwrap();
+
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = XqcodeApp::new_headless_test(window, cx);
+            let sess = make_session(
+                "/Users/jason/Documents/projects/xqc",
+                SessionMode::Gui,
+                AgentKind::Agy,
+                "outdated-guard",
+            );
+            let sid = sess.id;
+            app.state.upsert_session(sess);
+            app.state.select_session(sid);
+            app.state.daemon_connected = true;
+            app.state.apply_bridge_notification(BridgeNotification::DaemonStatusLoaded(
+                xqcode_proto::DaemonStatusInfo {
+                    version: "0.1.0".into(),
+                    protocol_version: 0,
+                    pid: 42,
+                    socket_path: "/tmp/xqcd.sock".into(),
+                    artifact_server_url: None,
+                    active_sessions: 1,
+                    active_swarms: 0,
+                    uptime_secs: 10,
+                    providers: Vec::new(),
+                    remotes: Vec::new(),
+                },
+            ));
+            app.state.composer_insert("see attached");
+            app.state
+                .add_composer_attachment(DraftAttachment {
+                    id: uuid::Uuid::new_v4(),
+                    path: file_path.clone(),
+                    name: "spec.md".into(),
+                    kind: xqcode_proto::AttachmentKind::File,
+                    mime_type: "text/markdown".into(),
+                    size_bytes: 7,
+                    is_staged_temp: false,
+                })
+                .unwrap();
+            let _ = app.bridge.take_recorded_requests();
+            app
+        });
+        vcx.refresh().unwrap();
+
+        app.update(vcx, |app, cx| {
+            app.submit_composer(cx);
+        });
+        app.read_with(vcx, |app, _| {
+            assert!(
+                app.bridge.take_recorded_requests().is_empty(),
+                "must not send attachments to outdated daemon"
+            );
+            assert_eq!(app.state.composer_text, "see attached");
+            assert_eq!(app.state.composer_attachments.len(), 1);
+            assert!(
+                app.state
+                    .composer_attachment_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("outdated xqcd daemon")),
+                "expected outdated daemon error, got {:?}",
+                app.state.composer_attachment_error
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -7227,6 +7569,7 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
         let (app, vcx) = cx.add_window_view(XqcodeApp::new_headless_test);
 
         let mut sid = Uuid::nil();
+        let mut step_msg_id = Uuid::nil();
         app.update(vcx, |app, cx| {
             let mut sess = make_session(&ws, SessionMode::Gui, AgentKind::Agy, "Rich UI Thread");
             sess.state = AgentState::Blocked {
@@ -7281,6 +7624,7 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
                 },
             );
             let tc_id = Uuid::new_v4();
+            step_msg_id = tc_id;
             let tool_group_id = tc_id;
             app.state.messages.insert(
                 sid,
@@ -7334,6 +7678,13 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
             vcx.debug_bounds("tool-group-body-0").is_some(),
             "expanded tool group body must render"
         );
+        let step_toggle = vcx
+            .debug_bounds("tool-step-toggle-0-0")
+            .expect("tool step toggle must render");
+        vcx.simulate_click(step_toggle.center(), gpui::Modifiers::default());
+        app.read_with(vcx, |app, _| {
+            assert!(app.state.is_tool_step_expanded(step_msg_id));
+        });
 
         let opt_bounds = vcx
             .debug_bounds("interaction-opt-allow_once")
@@ -7364,5 +7715,480 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn sidebar_footer_usage_icon_toggles_usage_tab_and_shows_blocked_dot(cx: &mut TestAppContext) {
+        let ws = "/tmp/xqcode-sidebar-usage-icon-test".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+        vcx.refresh().unwrap();
+
+        let sidebar_bounds = vcx
+            .debug_bounds("left-sidebar")
+            .expect("left sidebar must render");
+        let usage_bounds = vcx
+            .debug_bounds("btn-footer-usage")
+            .expect("usage icon button must render in sidebar footer");
+        assert!(
+            usage_bounds.origin.x >= sidebar_bounds.origin.x
+                && usage_bounds.right() <= sidebar_bounds.right(),
+            "usage icon must sit horizontally inside left sidebar: usage={usage_bounds:?} sidebar={sidebar_bounds:?}"
+        );
+        assert!(
+            usage_bounds.top() >= sidebar_bounds.bottom() - px(42.0)
+                && usage_bounds.bottom() <= sidebar_bounds.bottom(),
+            "usage icon must sit in the 42px bottom footer of left sidebar: usage={usage_bounds:?} sidebar={sidebar_bounds:?}"
+        );
+        assert!(
+            vcx.debug_bounds("usage-footer-blocked-dot").is_none(),
+            "blocked indicator dot must be hidden when no provider is blocked"
+        );
+
+        // Clicking opens the floating Usage popover (without navigating away) and refreshes quota.
+        vcx.simulate_click(usage_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        assert!(
+            vcx.debug_bounds("usage-popover").is_some(),
+            "clicking footer usage icon must open floating usage popover"
+        );
+        app.update(vcx, |app, _| {
+            assert!(app.state.usage_popover_open);
+            assert_ne!(app.state.center_view, CenterView::Settings);
+            assert!(app.state.usage_refreshing);
+            let sent = app.bridge.take_recorded_requests();
+            assert!(sent.iter().any(|r| matches!(
+                r,
+                DaemonRequest::CheckProviderUsage {
+                    agent: None,
+                    refresh: true
+                }
+            )));
+        });
+
+        // Clicking again toggles the floating Usage popover closed.
+        let usage_bounds = vcx
+            .debug_bounds("btn-footer-usage")
+            .expect("usage icon button must remain visible");
+        vcx.simulate_click(usage_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        assert!(
+            vcx.debug_bounds("usage-popover").is_none(),
+            "second click on footer usage icon must close floating usage popover"
+        );
+        app.read_with(vcx, |app, _| {
+            assert!(!app.state.usage_popover_open);
+            assert_ne!(app.state.center_view, CenterView::Settings);
+        });
+
+        // Re-opening and clicking "Open Full View →" navigates to Settings -> Usage and closes popover.
+        vcx.simulate_click(usage_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        let full_view_bounds = vcx
+            .debug_bounds("btn-usage-popover-full-view")
+            .expect("Open Full View button must render inside usage popover");
+        vcx.simulate_click(full_view_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        assert!(vcx.debug_bounds("usage-popover").is_none());
+        app.read_with(vcx, |app, _| {
+            assert!(!app.state.usage_popover_open);
+            assert_eq!(app.state.center_view, CenterView::Settings);
+            assert_eq!(app.state.settings_tab, SettingsTab::Usage);
+        });
+        // Close Settings to return to main view for the blocked-dot assertion below.
+        app.update(vcx, |app, cx| app.close_settings(cx));
+        vcx.refresh().unwrap();
+
+        // A blocked provider snapshot lights up the subtle blocked dot.
+        app.update(vcx, |app, cx| {
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(
+                    DaemonEvent::UsageLimitsUpdated {
+                        config: xqcode_proto::ProviderUsageLimitsConfig::default(),
+                        snapshots: vec![xqcode_proto::ProviderUsageSnapshot {
+                            agent: AgentKind::Agy,
+                            windows: Vec::new(),
+                            source: "test".into(),
+                            checked_at: Utc::now(),
+                            blocked_reason: Some("5h quota below floor".into()),
+                        }],
+                    },
+                ));
+            assert!(app.drain_bridge_notifications());
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+        assert!(
+            vcx.debug_bounds("usage-footer-blocked-dot").is_some(),
+            "blocked indicator dot must appear when a provider is stopped by a usage limit"
+        );
+
+        // Footer MEGA button directly toggles Mega Mode ON -> OFF -> ON and remains visible.
+        app.read_with(vcx, |app, _| {
+            assert!(app.state.general_prefs.mega_mode);
+        });
+        let mega_bounds = vcx
+            .debug_bounds("btn-footer-mega")
+            .expect("MEGA button must render in sidebar footer");
+        vcx.simulate_click(mega_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert!(!app.state.general_prefs.mega_mode);
+        });
+        let mega_bounds = vcx
+            .debug_bounds("btn-footer-mega")
+            .expect("MEGA button must stay visible when OFF so user can re-enable it");
+        vcx.simulate_click(mega_bounds.center(), gpui::Modifiers::default());
+        vcx.refresh().unwrap();
+        app.read_with(vcx, |app, _| {
+            assert!(app.state.general_prefs.mega_mode);
+        });
+    }
+
+    fn make_solid_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if crc & 1 != 0 {
+                        crc = (crc >> 1) ^ 0xedb8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            !crc
+        }
+        fn adler32(data: &[u8]) -> u32 {
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in data {
+                a = (a + byte as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc_buf = Vec::with_capacity(4 + data.len());
+            crc_buf.extend_from_slice(kind);
+            crc_buf.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+        }
+        let mut raw = Vec::with_capacity(((width * 3 + 1) * height) as usize);
+        for _ in 0..height {
+            raw.push(0); // filter None
+            raw.resize(raw.len() + (width * 3) as usize, 0x33);
+        }
+        // Zlib wrapper with stored (uncompressed) deflate blocks.
+        let mut zlib = vec![0x78, 0x01];
+        let mut pos = 0;
+        while pos < raw.len() {
+            let end = (pos + 65535).min(raw.len());
+            let block = &raw[pos..end];
+            let is_final = if end == raw.len() { 1u8 } else { 0u8 };
+            zlib.push(is_final);
+            let len = block.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(block);
+            pos = end;
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[gpui::test]
+    fn user_msg_image_attachment_never_overflows_card(cx: &mut TestAppContext) {
+        let tmp = std::env::temp_dir().join(format!("xqcode-att-repro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cases = [
+            (1600u32, 900u32),
+            (1200, 300),
+            (600, 1200),
+            (2400, 600),
+            (800, 800),
+            (1, 1),
+        ];
+        for (w, h) in cases {
+            let png_bytes = make_solid_png(w, h);
+            let png_path = tmp.join(format!("img_{w}x{h}.png"));
+            std::fs::write(&png_path, &png_bytes).unwrap();
+            let (_app, vcx) = cx.add_window_view(|window, cx| {
+                let mut app = XqcodeApp::new_headless_test(window, cx);
+                let mut sess = make_session(
+                    "/Users/jason/Documents/projects/xqc",
+                    SessionMode::Gui,
+                    AgentKind::Agy,
+                    "att-repro",
+                );
+                sess.model = Some("gemini-helium-high".into());
+                let sid = sess.id;
+                app.state.upsert_session(sess);
+                app.state.select_session(sid);
+                app.state.add_message(ChatMessage {
+                    id: uuid::Uuid::new_v4(),
+                    session_id: sid,
+                    role: ChatRole::User,
+                    content: "why all split panels react to an action from a panel? I spilt, click swarm and all panel change to swarm?".into(),
+                    tool_name: None,
+                    attachments: vec![ChatAttachment {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Screenshot 2026-12-21 at 22.28.24.png".into(),
+                        kind: xqcode_proto::AttachmentKind::Image,
+                        mime_type: "image/png".into(),
+                        size_bytes: 219 * 1024,
+                        sha256: "deadbeef".into(),
+                        local_path: Some(png_path.display().to_string()),
+                        preview_url: None,
+                    }],
+                    metadata: None,
+                    created_at: chrono::Utc::now(),
+                });
+                app
+            });
+            vcx.run_until_parked();
+            vcx.refresh().unwrap();
+            let card = vcx
+                .debug_bounds("msg-att-img-0")
+                .expect("image attachment card must render");
+            let strip = vcx
+                .debug_bounds("msg-att-strip-0")
+                .expect("attachment strip must render");
+            let text = vcx
+                .debug_bounds("user-msg-text-0")
+                .expect("user message text must render");
+            let bubble = vcx
+                .debug_bounds("user-msg-bubble-0")
+                .expect("user message bubble must render");
+
+            let card_h = f32::from(card.size.height);
+            let card_w = f32::from(card.size.width);
+            let strip_h = f32::from(strip.size.height);
+            let card_bottom = f32::from(card.origin.y + card.size.height);
+            let text_top = f32::from(text.origin.y);
+            let bubble_bottom = f32::from(bubble.origin.y + bubble.size.height);
+            println!(
+                "{w}x{h}: card={card_w:.1}x{card_h:.1} strip_h={strip_h:.1} card_bottom={card_bottom:.1} text_top={text_top:.1} bubble_bottom={bubble_bottom:.1}"
+            );
+            assert!(
+                card_h <= strip_h + 0.5,
+                "{w}x{h}: card height {card_h} overflowed strip height {strip_h}"
+            );
+            assert!(
+                card_bottom <= text_top + 0.5,
+                "{w}x{h}: card bottom {card_bottom} overlapped text top {text_top}"
+            );
+            assert!(
+                card_bottom <= bubble_bottom + 0.5,
+                "{w}x{h}: card bottom {card_bottom} overflowed bubble bottom {bubble_bottom}"
+            );
+            assert!(
+                card_w <= 272.0 && card_h <= 236.0,
+                "{w}x{h}: card {card_w}x{card_h} exceeded thumbnail bounds"
+            );
+            let _ = vcx;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn split_new_agent_panes_render_independently_when_switching_swarm_and_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let ws_a = "/tmp/xqcode-split-new-agent-a".to_string();
+        let ws_b = "/tmp/xqcode-split-new-agent-b".to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws_a.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let (left_id, right_id) = app.update(vcx, |app, cx| {
+            let left_id = app.state.focused_pane_id;
+            app.state.composer_insert("left chat prompt");
+            let right_id = app.split_focused_pane(SplitAxis::Horizontal, None, cx);
+            assert_eq!(app.state.pane_count(), 2);
+            (left_id, right_id)
+        });
+        vcx.refresh().unwrap();
+
+        // Right pane switches to Swarm + ws_b + Claude; left pane remains Chat + ws_a + Agy.
+        app.update(vcx, |app, cx| {
+            app.set_new_agent_orchestrator(true, cx);
+            app.set_new_agent_project(Some(ws_b.clone()), cx);
+            app.select_model_with_effort(
+                AgentKind::Claude,
+                "claude-opus-5-5".to_string(),
+                EffortLevel::Max,
+                cx,
+            );
+            app.state.composer_insert("right swarm mission");
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            let left = app.state.new_agent_pane(left_id).unwrap();
+            let right = app.state.new_agent_pane(right_id).unwrap();
+            assert_eq!(left.mode, SessionMode::Gui);
+            assert!(!left.launch_as_orchestrator);
+            assert_eq!(left.project.as_deref(), Some(ws_a.as_str()));
+            assert_eq!(left.composer_text, "left chat prompt");
+            assert_eq!(right.mode, SessionMode::Gui);
+            assert!(right.launch_as_orchestrator);
+            assert_eq!(right.project.as_deref(), Some(ws_b.as_str()));
+            assert_eq!(right.provider, AgentKind::Claude);
+        });
+
+        // Focus left pane and switch it to Terminal; right pane stays Swarm.
+        app.update(vcx, |app, cx| {
+            app.focus_pane(left_id, cx);
+            assert_eq!(app.state.composer_text, "left chat prompt");
+            assert!(!app.state.launch_as_orchestrator);
+            app.set_new_agent_mode(SessionMode::Terminal, cx);
+        });
+        vcx.refresh().unwrap();
+
+        app.read_with(vcx, |app, _| {
+            assert_eq!(
+                app.state.new_agent_pane(left_id).unwrap().mode,
+                SessionMode::Terminal
+            );
+            assert_eq!(
+                app.state.new_agent_pane(right_id).unwrap().mode,
+                SessionMode::Gui
+            );
+            assert!(app.state.new_agent_pane(right_id).unwrap().launch_as_orchestrator);
+            assert_eq!(
+                app.state.new_agent_pane(right_id).unwrap().composer_text,
+                "right swarm mission"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_shift_enter_and_kitty_protocol_replies_end_to_end(cx: &mut gpui::TestAppContext) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+        let ws = std::env::temp_dir()
+            .join(format!("xqc-term-shift-enter-{}", uuid::Uuid::new_v4()))
+            .display()
+            .to_string();
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                ws.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let term = make_session(&ws, SessionMode::Terminal, AgentKind::Shell, "zsh");
+        let term_id = term.id;
+
+        app.update(vcx, |app, cx| {
+            app.bridge
+                .push_local_notification(BridgeNotification::ConnectionChanged(true));
+            app.bridge
+                .push_local_notification(BridgeNotification::SessionsLoaded(vec![term]));
+            app.drain_bridge_notifications();
+            app.state.select_session(term_id);
+            let _ = app.bridge.take_recorded_requests();
+            cx.notify();
+        });
+        vcx.refresh().unwrap();
+
+        let take_pty_inputs = |app: &XqcodeApp| -> Vec<Vec<u8>> {
+            app.bridge
+                .take_recorded_requests()
+                .into_iter()
+                .filter_map(|req| match req {
+                    DaemonRequest::PtyInput {
+                        session_id,
+                        data_b64,
+                    } if session_id == term_id => BASE64.decode(&data_b64).ok(),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // ScreenCaptured replay must NOT emit stale Kitty query replies.
+        app.update(vcx, |app, _| {
+            app.bridge
+                .push_local_notification(BridgeNotification::ScreenCaptured {
+                    session_id: term_id,
+                    bytes: b"\x1b[?u\x1b[c".to_vec(),
+                });
+            app.drain_bridge_notifications();
+            assert!(
+                take_pty_inputs(app).is_empty(),
+                "ScreenCaptured replay must not leak stale PTY replies"
+            );
+        });
+
+        // Legacy mode: Shift+Enter sends ESC+CR.
+        vcx.simulate_keystrokes("shift-enter");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(take_pty_inputs(app), vec![b"\x1b\r".to_vec()]);
+        });
+
+        // Live PtyOutput negotiates Kitty keyboard protocol and replies with CSI ? 0 u.
+        app.update(vcx, |app, _| {
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::PtyOutput {
+                    session_id: term_id,
+                    data_b64: BASE64.encode(b"\x1b[?u\x1b[>1u"),
+                }));
+            app.drain_bridge_notifications();
+            assert_eq!(take_pty_inputs(app), vec![b"\x1b[?0u".to_vec()]);
+        });
+
+        // Kitty disambiguate mode: Shift+Enter sends CSI 13 ; 2 u, plain Enter sends CR.
+        vcx.simulate_keystrokes("shift-enter");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(take_pty_inputs(app), vec![b"\x1b[13;2u".to_vec()]);
+        });
+        vcx.simulate_keystrokes("enter");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(take_pty_inputs(app), vec![b"\r".to_vec()]);
+        });
+
+        // Pop Kitty stack: falls back to legacy ESC+CR for Shift+Enter.
+        app.update(vcx, |app, _| {
+            app.bridge
+                .push_local_notification(BridgeNotification::Event(DaemonEvent::PtyOutput {
+                    session_id: term_id,
+                    data_b64: BASE64.encode(b"\x1b[<1u"),
+                }));
+            app.drain_bridge_notifications();
+            assert!(take_pty_inputs(app).is_empty());
+        });
+        vcx.simulate_keystrokes("shift-enter");
+        app.read_with(vcx, |app, _| {
+            assert_eq!(take_pty_inputs(app), vec![b"\x1b\r".to_vec()]);
+        });
     }
 }

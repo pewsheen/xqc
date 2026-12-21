@@ -570,6 +570,7 @@ impl DaemonState {
                 let remotes = self.merged_remotes().await?;
                 let info = DaemonStatusInfo {
                     version: env!("CARGO_PKG_VERSION").to_string(),
+                    protocol_version: xqcode_proto::DAEMON_PROTOCOL_VERSION,
                     pid: std::process::id(),
                     socket_path: self.config.socket_path.display().to_string(),
                     artifact_server_url: Some(self.artifact_server.base_url().to_string()),
@@ -2003,35 +2004,6 @@ impl DaemonState {
         validate_attachment_count(attachment_inputs.len())
             .map_err(|err| RpcError::invalid(err.to_string()))?;
 
-        if let Some((reason, reset_at)) = self
-            .check_provider_usage_guard(session.agent, session.model.as_deref())
-            .await
-        {
-            session.state = AgentState::Blocked {
-                kind: BlockedKind::QuotaLimit,
-                message: Some(reason.clone()),
-                resume_at: reset_at,
-            };
-            session.updated_at = Utc::now();
-            self.ledger.upsert_session(&session)?;
-            self.append_and_emit_message(
-                session_id,
-                ChatRole::System,
-                format!("Stopped by Usage Limit Guard: {reason}"),
-                None,
-                None,
-            )?;
-            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
-                session: session.clone(),
-            });
-            return Ok(serde_json::json!({
-                "session_id": session_id,
-                "blocked": true,
-                "reason": reason,
-                "session": session,
-            }));
-        }
-
         let norm = if prompt.is_empty() && !attachment_inputs.is_empty() {
             NormalizedPrompt {
                 original: String::new(),
@@ -2089,6 +2061,70 @@ impl DaemonState {
             .map_err(RpcError::invalid)?
         };
         let rollback = AttachmentRollbackGuard::new(ingested_attachments);
+
+        if let Some((reason, reset_at)) = self
+            .check_provider_usage_guard(session.agent, session.model.as_deref())
+            .await
+        {
+            self.append_and_emit_message_with_attachments(
+                session_id,
+                ChatRole::User,
+                norm.normalized.clone(),
+                None,
+                rollback.attachments.clone(),
+                Some(serde_json::json!({
+                    "original_prompt": norm.original,
+                    "directives": norm.directives,
+                    "target_model": norm.target_model,
+                })),
+            )?;
+            let attachments = rollback.into_attachments();
+            let retry_prompt = append_attachments_block(norm.normalized.clone(), &attachments);
+            let _ = self.ledger.clear_retry(session_id);
+            self.retry_attempts.lock().remove(&session_id);
+            self.last_prompts
+                .lock()
+                .insert(session_id, retry_prompt.clone());
+            if attachments.is_empty() {
+                self.last_attachments.lock().remove(&session_id);
+            } else {
+                self.last_attachments
+                    .lock()
+                    .insert(session_id, attachments.clone());
+            }
+            self.pending_retries.lock().insert(
+                session_id,
+                PendingRetryState {
+                    prompt: retry_prompt,
+                    attachments,
+                    attempt: 0,
+                },
+            );
+            session.state = AgentState::Blocked {
+                kind: BlockedKind::QuotaLimit,
+                message: Some(reason.clone()),
+                resume_at: reset_at,
+            };
+            session.telemetry.rate_limit_resets_at = reset_at;
+            session.updated_at = Utc::now();
+            self.ledger.upsert_session(&session)?;
+            self.append_and_emit_message(
+                session_id,
+                ChatRole::System,
+                format!("Stopped by Usage Limit Guard: {reason}"),
+                None,
+                None,
+            )?;
+            let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                session: session.clone(),
+            });
+            return Ok(serde_json::json!({
+                "session_id": session_id,
+                "blocked": true,
+                "reason": reason,
+                "session": session,
+            }));
+        }
 
         let ctx = OverlayContext {
             hook_point: OverlayHookPoint::PromptBeforeDispatch,
@@ -3154,6 +3190,12 @@ impl DaemonState {
                         attempt: prev_attempts,
                     },
                 );
+                if let Err(err) =
+                    self.ledger
+                        .schedule_retry(session_id, prev_attempts, resume_at, &reason)
+                {
+                    tracing::warn!(%session_id, "failed scheduling deferred quota retry in ledger: {err}");
+                }
                 self.merge_latest_user_fields(session);
                 session.state = AgentState::Blocked {
                     kind: BlockedKind::QuotaLimit,
@@ -3662,28 +3704,47 @@ impl DaemonState {
         if approved && was_quota_blocked {
             let _ = self.ledger.clear_retry(session_id);
             let pending = self.pending_retries.lock().remove(&session_id);
-            if let Some(pending) = pending
-                && session.mode == SessionMode::Gui
-            {
-                session.state = AgentState::Working {
-                    progress: None,
-                    message: Some("Manually resumed from quota wait".to_string()),
+            if session.mode == SessionMode::Gui {
+                let latest_user_msg = if pending.is_none() {
+                    self.ledger
+                        .list_messages(session_id)
+                        .ok()
+                        .and_then(|msgs| msgs.into_iter().rev().find(|m| m.role == ChatRole::User))
+                } else {
+                    None
                 };
-                session.telemetry.rate_limit_resets_at = None;
-                session.updated_at = Utc::now();
-                self.ledger.upsert_session(&session)?;
-                let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
-                    session: session.clone(),
-                });
-                self.spawn_gui_turn(
-                    session.clone(),
-                    pending.prompt,
-                    pending.attachments,
-                    0,
-                    0,
-                    true,
-                );
-                return Ok(serde_json::to_value(session)?);
+                let retry_prompt = pending
+                    .as_ref()
+                    .map(|p| p.prompt.clone())
+                    .or_else(|| self.last_prompts.lock().get(&session_id).cloned())
+                    .or_else(|| latest_user_msg.as_ref().map(|m| m.content.clone()));
+                if let Some(retry_prompt) = retry_prompt {
+                    let retry_attachments = pending
+                        .as_ref()
+                        .map(|p| p.attachments.clone())
+                        .or_else(|| self.last_attachments.lock().get(&session_id).cloned())
+                        .or_else(|| latest_user_msg.map(|m| m.attachments))
+                        .unwrap_or_default();
+                    session.state = AgentState::Working {
+                        progress: None,
+                        message: Some("Manually resumed from quota wait".to_string()),
+                    };
+                    session.telemetry.rate_limit_resets_at = None;
+                    session.updated_at = Utc::now();
+                    self.ledger.upsert_session(&session)?;
+                    let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                        session: session.clone(),
+                    });
+                    self.spawn_gui_turn(
+                        session.clone(),
+                        retry_prompt,
+                        retry_attachments,
+                        0,
+                        0,
+                        true,
+                    );
+                    return Ok(serde_json::to_value(session)?);
+                }
             }
         }
 
@@ -5967,15 +6028,40 @@ impl DaemonState {
 
         for mut session in candidates {
             let sid = session.id;
+            self.append_and_emit_message(
+                sid,
+                ChatRole::User,
+                user_msg.clone(),
+                None,
+                Some(serde_json::json!({
+                    "broadcast": true,
+                    "workspace_filter": ws_filter,
+                })),
+            )?;
+            let adapter_prompt = self.wrap_with_one_for_all(&session, user_msg.clone()).await;
+            let _ = self.ledger.clear_retry(sid);
+            self.retry_attempts.lock().remove(&sid);
+            self.last_prompts.lock().insert(sid, adapter_prompt.clone());
+            self.last_attachments.lock().remove(&sid);
+
             if let Some((reason, reset_at)) = self
                 .check_provider_usage_guard(session.agent, session.model.as_deref())
                 .await
             {
+                self.pending_retries.lock().insert(
+                    sid,
+                    PendingRetryState {
+                        prompt: adapter_prompt,
+                        attachments: Vec::new(),
+                        attempt: 0,
+                    },
+                );
                 session.state = AgentState::Blocked {
                     kind: BlockedKind::QuotaLimit,
                     message: Some(reason.clone()),
                     resume_at: reset_at,
                 };
+                session.telemetry.rate_limit_resets_at = reset_at;
                 session.updated_at = Utc::now();
                 self.ledger.upsert_session(&session)?;
                 self.append_and_emit_message(
@@ -5991,23 +6077,7 @@ impl DaemonState {
                 blocked_ids.push(sid);
                 continue;
             }
-            self.append_and_emit_message(
-                sid,
-                ChatRole::User,
-                user_msg.clone(),
-                None,
-                Some(serde_json::json!({
-                    "broadcast": true,
-                    "workspace_filter": ws_filter,
-                })),
-            )?;
-
-            let adapter_prompt = self.wrap_with_one_for_all(&session, user_msg.clone()).await;
-            let _ = self.ledger.clear_retry(sid);
             self.pending_retries.lock().remove(&sid);
-            self.retry_attempts.lock().remove(&sid);
-            self.last_prompts.lock().insert(sid, adapter_prompt.clone());
-            self.last_attachments.lock().remove(&sid);
 
             session.state = AgentState::Working {
                 progress: None,
@@ -10810,6 +10880,44 @@ mod phase3_tests {
                 ..
             }
         ));
+        // User's first prompt MUST be persisted and visible even when stopped by Usage Limit Guard.
+        let blocked_msgs = state.ledger().list_messages(sid).unwrap();
+        assert!(
+            blocked_msgs
+                .iter()
+                .any(|m| m.role == ChatRole::User && m.content == "Should be stopped by usage guard"),
+            "expected blocked user prompt to be persisted in ledger, got: {blocked_msgs:?}"
+        );
+        // Simulate daemon restart clearing in-memory pending_retries: "Retry now" must still resume!
+        state.pending_retries.lock().clear();
+        let retry_resp = state
+            .handle_request(DaemonRequest::ApproveAction {
+                session_id: sid,
+                approved: true,
+                note: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: retry_data } = retry_resp else {
+            panic!("ApproveAction retry failed: {retry_resp:?}");
+        };
+        let retried_sess: SessionInfo = serde_json::from_value(retry_data).unwrap();
+        assert!(
+            matches!(retried_sess.state, AgentState::Working { .. }),
+            "expected ApproveAction on usage-guard-blocked session to retry immediately, got: {:?}",
+            retried_sess.state
+        );
+        // Wait for Mock adapter retry turn to finish Done with an assistant reply.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_assistant = false;
+        while tokio::time::Instant::now() < deadline {
+            let msgs = state.ledger().list_messages(sid).unwrap();
+            if msgs.iter().any(|m| m.role == ChatRole::Assistant) {
+                saw_assistant = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_assistant, "expected assistant reply after retrying usage-guard-blocked prompt");
 
         // Lower floor to 40% (45% >= 40%) -> turn now runs normally!
         limits

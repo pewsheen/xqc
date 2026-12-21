@@ -1,8 +1,11 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 use alacritty_terminal::{
     Term,
-    event::VoidListener,
+    event::{Event as TermEvent, EventListener},
     grid::{Dimensions, Scroll},
     index::{Column, Line},
     term::{
@@ -96,9 +99,177 @@ impl TermSelection {
     }
 }
 
+const MAX_PENDING_PTY_WRITES: usize = 64;
+
+#[derive(Clone, Default)]
+struct PtyWriteCollector {
+    queue: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl PtyWriteCollector {
+    fn push(&self, bytes: Vec<u8>) {
+        if let Ok(mut q) = self.queue.lock() {
+            if q.len() >= MAX_PENDING_PTY_WRITES {
+                q.remove(0);
+            }
+            q.push(bytes);
+        }
+    }
+
+    fn take_all(&self) -> Vec<Vec<u8>> {
+        self.queue
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+}
+
+impl EventListener for PtyWriteCollector {
+    fn send_event(&self, event: TermEvent) {
+        if let TermEvent::PtyWrite(text) = event {
+            self.push(text.into_bytes());
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+enum ModifyOtherKeysState {
+    #[default]
+    Ground,
+    Esc,
+    Csi {
+        private: Option<u8>,
+        buf: [u8; 32],
+        len: usize,
+        overflow: bool,
+    },
+}
+
+/// Tracks xterm `modifyOtherKeys` (`CSI > 4 ; {0|1|2} m`, `CSI > 4 m`, `CSI ? 4 m`)
+/// because `alacritty_terminal`'s VTE parser ignores these sequences.
+#[derive(Debug, Default)]
+struct ModifyOtherKeysParser {
+    state: ModifyOtherKeysState,
+    mode: u8,
+}
+
+impl ModifyOtherKeysParser {
+    fn feed(&mut self, bytes: &[u8], pty_writes: &PtyWriteCollector) {
+        for &b in bytes {
+            match self.state {
+                ModifyOtherKeysState::Ground => {
+                    if b == 0x1b {
+                        self.state = ModifyOtherKeysState::Esc;
+                    }
+                }
+                ModifyOtherKeysState::Esc => match b {
+                    b'[' => {
+                        self.state = ModifyOtherKeysState::Csi {
+                            private: None,
+                            buf: [0; 32],
+                            len: 0,
+                            overflow: false,
+                        };
+                    }
+                    b'c' => {
+                        // RIS (hard reset) resets modifyOtherKeys.
+                        self.mode = 0;
+                        self.state = ModifyOtherKeysState::Ground;
+                    }
+                    0x1b => {
+                        self.state = ModifyOtherKeysState::Esc;
+                    }
+                    _ => {
+                        self.state = ModifyOtherKeysState::Ground;
+                    }
+                },
+                ModifyOtherKeysState::Csi {
+                    ref mut private,
+                    ref mut buf,
+                    ref mut len,
+                    ref mut overflow,
+                } => match b {
+                    0x1b => {
+                        self.state = ModifyOtherKeysState::Esc;
+                    }
+                    0x18 | 0x1a => {
+                        self.state = ModifyOtherKeysState::Ground;
+                    }
+                    b'>' | b'?' if private.is_none() && *len == 0 && !*overflow => {
+                        *private = Some(b);
+                    }
+                    b'0'..=b'9' | b';' => {
+                        if *len < buf.len() {
+                            buf[*len] = b;
+                            *len += 1;
+                        } else {
+                            *overflow = true;
+                        }
+                    }
+                    0x40..=0x7e => {
+                        if b == b'm' && !*overflow {
+                            let priv_marker = *private;
+                            let params = &buf[..*len];
+                            match (priv_marker, params) {
+                                (Some(b'>'), b"4") | (Some(b'>'), b"4;0") => {
+                                    self.mode = 0;
+                                }
+                                (Some(b'>'), b"4;1") => {
+                                    self.mode = 1;
+                                }
+                                (Some(b'>'), b"4;2") => {
+                                    self.mode = 2;
+                                }
+                                (Some(b'?'), b"4") => {
+                                    pty_writes.push(format!("\x1b[>4;{}m", self.mode).into_bytes());
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.state = ModifyOtherKeysState::Ground;
+                    }
+                    0x20..=0x3f => {
+                        *overflow = true;
+                    }
+                    _ => {
+                        self.state = ModifyOtherKeysState::Ground;
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyEncodingMode {
+    app_cursor: bool,
+    kitty_disambiguate: bool,
+    kitty_report_all: bool,
+    modify_other_keys: u8,
+}
+
+fn kitty_modifier_param(mods: gpui::Modifiers) -> u8 {
+    let mut mask = 0u8;
+    if mods.shift {
+        mask |= 1;
+    }
+    if mods.alt {
+        mask |= 2;
+    }
+    if mods.control {
+        mask |= 4;
+    }
+    if mods.platform {
+        mask |= 8;
+    }
+    mask + 1
+}
+
 pub struct TerminalPaneState {
-    term: Term<VoidListener>,
+    term: Term<PtyWriteCollector>,
     processor: Processor,
+    pty_writes: PtyWriteCollector,
+    modify_other_keys: ModifyOtherKeysParser,
     cols: u16,
     rows: u16,
     osc_parser: OscStreamParser,
@@ -118,10 +289,17 @@ impl TerminalPaneState {
             cols: cols as usize,
             rows: rows as usize,
         };
-        let term = Term::new(Config::default(), &size, VoidListener);
+        let pty_writes = PtyWriteCollector::default();
+        let config = Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let term = Term::new(config, &size, pty_writes.clone());
         Self {
             term,
             processor: Processor::new(),
+            pty_writes,
+            modify_other_keys: ModifyOtherKeysParser::default(),
             cols,
             rows,
             osc_parser: OscStreamParser::new(),
@@ -181,6 +359,22 @@ impl TerminalPaneState {
 
     pub fn is_app_cursor_mode(&self) -> bool {
         self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn is_kitty_keyboard_disambiguate(&self) -> bool {
+        self.term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES)
+    }
+
+    pub fn is_kitty_keyboard_report_all(&self) -> bool {
+        self.term.mode().contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+    }
+
+    pub fn modify_other_keys_mode(&self) -> u8 {
+        self.modify_other_keys.mode
+    }
+
+    pub fn take_pty_writes(&self) -> Vec<Vec<u8>> {
+        self.pty_writes.take_all()
     }
 
     pub fn is_bracketed_paste(&self) -> bool {
@@ -443,6 +637,7 @@ impl TerminalPaneState {
                 }
             }
         }
+        self.modify_other_keys.feed(bytes, &self.pty_writes);
         self.processor.advance(&mut self.term, bytes);
         events
     }
@@ -694,11 +889,19 @@ impl TerminalPaneState {
     }
 
     pub fn encode_key_event(ev: &KeyDownEvent) -> Option<Vec<u8>> {
-        encode_key_event_impl(ev, false)
+        encode_key_event_impl(ev, KeyEncodingMode::default())
     }
 
     pub fn encode_key_event_for_term(&self, ev: &KeyDownEvent) -> Option<Vec<u8>> {
-        encode_key_event_impl(ev, self.is_app_cursor_mode())
+        encode_key_event_impl(
+            ev,
+            KeyEncodingMode {
+                app_cursor: self.is_app_cursor_mode(),
+                kitty_disambiguate: self.is_kitty_keyboard_disambiguate(),
+                kitty_report_all: self.is_kitty_keyboard_report_all(),
+                modify_other_keys: self.modify_other_keys_mode(),
+            },
+        )
     }
 }
 
@@ -753,7 +956,8 @@ fn resolve_cell_style_for_theme(
     }
 }
 
-fn encode_key_event_impl(ev: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
+fn encode_key_event_impl(ev: &KeyDownEvent, mode: KeyEncodingMode) -> Option<Vec<u8>> {
+    let app_cursor = mode.app_cursor;
     let ks = &ev.keystroke;
     let mods = ks.modifiers;
 
@@ -771,7 +975,27 @@ fn encode_key_event_impl(ev: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>>
 
     // Special non-character keys first so simulated key_char ("\n", "\t") cannot override.
     match key_lower.as_str() {
-        "enter" | "return" => return Some(vec![b'\r']),
+        "enter" | "return" => {
+            let mod_param = kitty_modifier_param(mods);
+            if mode.kitty_disambiguate || mode.kitty_report_all {
+                if mod_param > 1 {
+                    return Some(format!("\x1b[13;{mod_param}u").into_bytes());
+                }
+                if mode.kitty_report_all {
+                    return Some(b"\x1b[13u".to_vec());
+                }
+                return Some(vec![b'\r']);
+            }
+            if mode.modify_other_keys > 0 && mod_param > 1 {
+                return Some(format!("\x1b[27;{mod_param};13~").into_bytes());
+            }
+            // In legacy mode, ESC+CR inserts a newline in zsh (`self-insert-unmeta`)
+            // and is accepted as a newline by Claude Code, Codex, and Gemini CLI.
+            if mods.shift || mods.alt {
+                return Some(b"\x1b\r".to_vec());
+            }
+            return Some(vec![b'\r']);
+        }
         "backspace" => return Some(vec![0x7f]),
         "tab" => {
             return Some(if mods.shift {
@@ -1497,5 +1721,152 @@ mod tests {
             term.encode_mouse_event(64, 10, 5, true, false),
             b"\x1b[<64;11;6M"
         );
+    }
+
+    #[test]
+    fn encodes_shift_enter_across_legacy_modify_other_keys_and_kitty_protocols() {
+        let mut term = TerminalPaneState::new(80, 24);
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+
+        // 1. Legacy mode: Shift+Enter and Alt+Enter send ESC+CR; plain Enter sends CR.
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", Some("\n"), Modifiers::none())),
+            Some(vec![b'\r'])
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event(
+                "enter",
+                Some("\r"),
+                Modifiers::shift()
+            )),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::alt())),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::control())),
+            Some(vec![b'\r'])
+        );
+
+        // 2. Kitty query + DA1 reply work out of the box when kitty_keyboard is enabled.
+        term.feed_bytes(b"\x1b[?u\x1b[c");
+        assert_eq!(
+            term.take_pty_writes(),
+            vec![b"\x1b[?0u".to_vec(), b"\x1b[?6c".to_vec()]
+        );
+
+        // 3. Push Kitty disambiguate mode (CSI > 1 u).
+        term.feed_bytes(b"\x1b[>1u\x1b[?u");
+        assert!(term.is_kitty_keyboard_disambiguate());
+        assert!(!term.is_kitty_keyboard_report_all());
+        assert_eq!(term.take_pty_writes(), vec![b"\x1b[?1u".to_vec()]);
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", Some("\n"), Modifiers::none())),
+            Some(vec![b'\r'])
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event(
+                "enter",
+                Some("\n"),
+                Modifiers::shift()
+            )),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::alt())),
+            Some(b"\x1b[13;3u".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, shift_alt)),
+            Some(b"\x1b[13;4u".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::control())),
+            Some(b"\x1b[13;5u".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("return", None, ctrl_shift)),
+            Some(b"\x1b[13;6u".to_vec())
+        );
+
+        // 4. Push Kitty report-all-keys mode (CSI > 8 u): plain Enter becomes CSI 13 u.
+        term.feed_bytes(b"\x1b[>8u");
+        assert!(term.is_kitty_keyboard_report_all());
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::none())),
+            Some(b"\x1b[13u".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::shift())),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+
+        // 5. xterm modifyOtherKeys (split across chunks) works when Kitty mode is popped.
+        term.feed_bytes(b"\x1b[>4;");
+        term.feed_bytes(b"2m\x1b[?4m");
+        assert_eq!(term.modify_other_keys_mode(), 2);
+        assert_eq!(term.take_pty_writes(), vec![b"\x1b[>4;2m".to_vec()]);
+        // Kitty still takes precedence while active.
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::shift())),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        // Pop both Kitty stack frames -> falls back to modifyOtherKeys.
+        term.feed_bytes(b"\x1b[<2u");
+        assert!(!term.is_kitty_keyboard_disambiguate());
+        assert!(!term.is_kitty_keyboard_report_all());
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::shift())),
+            Some(b"\x1b[27;2;13~".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::alt())),
+            Some(b"\x1b[27;3;13~".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::control())),
+            Some(b"\x1b[27;5;13~".to_vec())
+        );
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::none())),
+            Some(vec![b'\r'])
+        );
+
+        // 6. Disable modifyOtherKeys via CSI > 4 m -> falls back to legacy ESC+CR.
+        term.feed_bytes(b"\x1b[>4m\x1b[?4m");
+        assert_eq!(term.modify_other_keys_mode(), 0);
+        assert_eq!(term.take_pty_writes(), vec![b"\x1b[>4;0m".to_vec()]);
+        assert_eq!(
+            term.encode_key_event_for_term(&make_key_event("enter", None, Modifiers::shift())),
+            Some(b"\x1b\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn pty_write_collector_is_bounded_and_modify_other_keys_resets_on_ris() {
+        let mut term = TerminalPaneState::new(80, 24);
+        term.feed_bytes(b"\x1b[>4;2m");
+        assert_eq!(term.modify_other_keys_mode(), 2);
+        term.feed_bytes(b"\x1bc");
+        assert_eq!(term.modify_other_keys_mode(), 0);
+
+        // Feed > MAX_PENDING_PTY_WRITES queries without draining.
+        for _ in 0..100 {
+            term.feed_bytes(b"\x1b[?u");
+        }
+        let replies = term.take_pty_writes();
+        assert_eq!(replies.len(), MAX_PENDING_PTY_WRITES);
+        assert!(term.take_pty_writes().is_empty());
     }
 }

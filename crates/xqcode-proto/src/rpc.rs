@@ -385,9 +385,15 @@ pub enum DaemonEvent {
     },
 }
 
+/// Monotonically bumped when daemon RPC/event payloads gain semantics that older running
+/// `xqcd` binaries would silently drop (for example `effort_levels` and message `attachments`).
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatusInfo {
     pub version: String,
+    #[serde(default)]
+    pub protocol_version: u32,
     pub pid: u32,
     pub socket_path: String,
     pub artifact_server_url: Option<String>,

@@ -6,14 +6,15 @@ use crate::state::{
     CenterView, ContextMenuTarget, DraftAttachment, EffortLevel, ModelOption, PaneId, ProjectEntry,
     RightTab, SettingsTab, SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState,
     canonical_project_root, format_step_duration, format_worked_duration,
-    is_empty_json_object_text, model_provider_group_label, quota_countdown_secs,
-    summarize_tool_call_args,
+    full_tool_call_summary_in_workspace, is_empty_json_object_text, model_provider_group_label,
+    quota_countdown_secs, summarize_tool_call_args_in_workspace, tool_call_detail_body,
 };
 use crate::theme::{self, CursorStyle, ModelGroupBy, ProjectGroup};
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, Context, ExternalPaths, FontStyle, FontWeight, MouseButton, ObjectFit,
-    SharedString, StyledText, canvas, deferred, div, img, prelude::*, px, relative, rgb, rgba, svg,
+    AnyElement, Bounds, Context, ExternalPaths, FontStyle, FontWeight, MouseButton, ObjectFit,
+    Pixels, SharedString, StyledText, canvas, deferred, div, img, prelude::*, px, relative, rgb,
+    rgba, svg,
 };
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -98,6 +99,10 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
 
     root = root.child(sheet);
 
+    if app.state.usage_popover_open {
+        root = root.child(deferred(render_usage_popover(app, cx)).with_priority(1));
+    }
+
     // Floating right-click context menu overlay
     if let Some(menu) = &app.state.context_menu {
         root = root.child(render_sidebar_context_menu(app, menu, cx));
@@ -136,6 +141,13 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
 
     let is_new_agent_view = state.center_view == CenterView::NewAgent;
     let is_settings_view = state.center_view == CenterView::Settings;
+    let is_usage_view = is_settings_view && state.settings_tab == SettingsTab::Usage;
+    let is_usage_active = is_usage_view || state.usage_popover_open;
+    let is_general_settings_view = is_settings_view && !is_usage_view;
+    let usage_blocked = state
+        .usage_snapshots
+        .iter()
+        .any(|s| s.blocked_reason.is_some());
     let assistant_session = state.assistant_session();
     let is_assistant_selected = assistant_session.is_some_and(|s| selected_id == Some(s.id));
     let assistant_state = assistant_session.map(|s| s.state.clone());
@@ -155,6 +167,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
 
     div()
         .id("left-sidebar")
+        .debug_selector(|| "left-sidebar".into())
         .w(px(262.))
         .h_full()
         .flex_shrink_0()
@@ -478,7 +491,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
             el.child(render_sidebar_multi_select_bar(app, cx))
         })
         .child(
-            // 42px Footer Strip: clean Settings button on left, Mega badge + ⌘ icon on right
+            // 42px Footer Strip: Settings + Usage icon on left, Mega badge + ⌘ icon on right
             div()
                 .h(px(42.))
                 .px_2p5()
@@ -488,7 +501,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     div()
                         .flex_1()
@@ -497,14 +510,14 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             div()
                                 .id("btn-footer-settings")
                                 .h(px(28.))
-                                .px_2()
+                                .px_1p5()
                                 .rounded(px(6.))
-                                .bg(if is_settings_view {
+                                .bg(if is_general_settings_view {
                                     rgb(theme::BG_ELEVATED)
                                 } else {
                                     rgba(0x00000000)
@@ -515,7 +528,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                 .gap_1p5()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_settings_view {
+                                .text_color(if is_general_settings_view {
                                     rgb(theme::TEXT_PRIMARY)
                                 } else {
                                     rgb(theme::TEXT_SECONDARY)
@@ -537,7 +550,7 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                         .path(icons::ICON_SETTINGS)
                                         .size(px(14.))
                                         .flex_shrink_0()
-                                        .text_color(if is_settings_view {
+                                        .text_color(if is_general_settings_view {
                                             rgb(theme::TEXT_PRIMARY)
                                         } else {
                                             rgb(theme::TEXT_SECONDARY)
@@ -545,6 +558,75 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                                 )
                                 .child("Settings"),
                         )
+                        .child({
+                            let usage_btn_bounds_cell = app.usage_button_bounds.clone();
+                            div()
+                                .id("btn-footer-usage")
+                                .debug_selector(|| "btn-footer-usage".into())
+                                .relative()
+                                .flex_shrink_0()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .rounded(px(6.))
+                                .bg(if is_usage_active {
+                                    rgb(theme::BG_ELEVATED)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(if is_usage_active {
+                                    rgb(theme::TEXT_PRIMARY)
+                                } else if usage_blocked {
+                                    rgb(theme::STATUS_BLOCKED)
+                                } else {
+                                    rgb(theme::TEXT_SECONDARY)
+                                })
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_usage_popover(cx);
+                                }))
+                                .child(
+                                    canvas(
+                                        move |bounds, _window, _cx| {
+                                            usage_btn_bounds_cell.set(Some(bounds));
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(
+                                    svg()
+                                        .path(icons::ICON_USAGE)
+                                        .size(px(14.))
+                                        .text_color(if is_usage_active {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else if usage_blocked {
+                                            rgb(theme::STATUS_BLOCKED)
+                                        } else {
+                                            rgb(theme::TEXT_SECONDARY)
+                                        }),
+                                )
+                                .when(usage_blocked, |el| {
+                                    el.child(
+                                        div()
+                                            .debug_selector(|| "usage-footer-blocked-dot".into())
+                                            .absolute()
+                                            .top(px(4.))
+                                            .right(px(4.))
+                                            .w(px(5.))
+                                            .h(px(5.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::STATUS_BLOCKED)),
+                                    )
+                                })
+                        })
                         .when(!state.daemon_connected, |el| {
                             el.child(
                                 div()
@@ -567,24 +649,44 @@ fn render_sidebar(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElem
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .when(state.general_prefs.mega_mode, |el| {
-                            el.child(
-                                div()
-                                    .id("btn-footer-mega")
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(6.))
-                                    .bg(rgb(theme::BG_SURFACE))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::ACCENT_BLUE))
-                                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings(SettingsTab::General, cx);
+                        .child({
+                            let mega_on = state.general_prefs.mega_mode;
+                            div()
+                                .id("btn-footer-mega")
+                                .debug_selector(|| "btn-footer-mega".into())
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .bg(if mega_on {
+                                    rgba(0x4c8bf51f)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .border_1()
+                                .border_color(if mega_on {
+                                    rgba(0x4c8bf544)
+                                } else {
+                                    rgb(theme::BORDER_HAIRLINE)
+                                })
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if mega_on {
+                                    theme::ACCENT_BLUE
+                                } else {
+                                    theme::TEXT_MUTED
+                                }))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_ELEVATED)).text_color(rgb(if mega_on {
+                                        theme::ACCENT_BLUE
+                                    } else {
+                                        theme::TEXT_SECONDARY
                                     }))
-                                    .child("MEGA"),
-                            )
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_mega_mode(cx);
+                                }))
+                                .child("MEGA")
                         })
                         .child(
                             div()
@@ -4514,18 +4616,35 @@ fn render_new_agent_page(
 ) -> impl IntoElement {
     let pk = pane_id.as_u64();
     let state = &app.state;
-    let mode = state.new_session_mode;
-    let is_swarm_mode = mode == SessionMode::Gui && state.launch_as_orchestrator;
-    let is_chat_mode = mode == SessionMode::Gui && !state.launch_as_orchestrator;
-    let project_label = match &state.new_agent_project {
+    let pane_state = state.new_agent_pane(pane_id);
+    let mode = pane_state
+        .map(|p| p.mode)
+        .unwrap_or(state.new_session_mode);
+    let launch_as_orchestrator = pane_state
+        .map(|p| p.launch_as_orchestrator)
+        .unwrap_or(state.launch_as_orchestrator);
+    let is_swarm_mode = mode == SessionMode::Gui && launch_as_orchestrator;
+    let is_chat_mode = mode == SessionMode::Gui && !launch_as_orchestrator;
+    let pane_project = pane_state
+        .map(|p| p.project.as_deref())
+        .unwrap_or(state.new_agent_project.as_deref());
+    let project_label = match pane_project {
         Some(p) => project_basename(p),
         None => "No project (~)".to_string(),
     };
-    let resolved_dir = state.resolved_new_agent_workspace();
-    let branch = if state.new_agent_project.is_some() {
-        state.git_status.branch.clone()
-    } else {
-        None
+    let resolved_dir = state.resolved_new_agent_workspace_for_pane(pane_id);
+    let branch = match pane_project {
+        Some(p)
+            if state
+                .git_status
+                .repo_root
+                .as_deref()
+                .is_some_and(|root| Path::new(p).starts_with(Path::new(root)))
+                || pane_project == state.new_agent_project.as_deref() =>
+        {
+            state.git_status.branch.clone()
+        }
+        _ => None,
     };
 
     div()
@@ -4628,7 +4747,7 @@ fn render_new_agent_page(
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.reveal_path_in_finder(resolved_dir.clone(), cx);
                                 }))
-                                .child(state.resolved_new_agent_workspace()),
+                                .child(state.resolved_new_agent_workspace_for_pane(pane_id)),
                         ),
                 )
                 .child(
@@ -4709,8 +4828,12 @@ fn render_new_agent_page(
                                 })
                                 .when(is_focused && state.project_menu_open, |el| {
                                     el.child(
-                                        deferred(render_project_dropdown_menu(app, cx))
-                                            .with_priority(1),
+                                        deferred(render_project_dropdown_menu(
+                                            app,
+                                            pane_project,
+                                            cx,
+                                        ))
+                                        .with_priority(1),
                                     )
                                 }),
                         )
@@ -4831,8 +4954,11 @@ fn render_new_agent_page(
         )
 }
 
-fn render_project_dropdown_menu(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
-    let current = app.state.new_agent_project.as_deref();
+fn render_project_dropdown_menu(
+    app: &XqcodeApp,
+    current: Option<&str>,
+    cx: &mut Context<XqcodeApp>,
+) -> impl IntoElement {
 
     div()
         .id("project-dropdown-menu")
@@ -5250,6 +5376,340 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
                                             }
                                         }),
                                 ),
+                        ),
+                ),
+        )
+}
+
+fn render_usage_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    let state = &app.state;
+    let refreshing = state.usage_refreshing;
+    let providers: &[(AgentKind, &str)] = &[
+        (AgentKind::Agy, "Antigravity"),
+        (AgentKind::Claude, "Claude"),
+        (AgentKind::Codex, "Codex"),
+        (AgentKind::Pi, "Pi"),
+        (AgentKind::OpenCode, "OpenCode"),
+    ];
+
+    let rows: Vec<AnyElement> = providers
+        .iter()
+        .map(|&(agent, name)| {
+            let limit = state.usage_limits.limit_for(agent);
+            let snap = state.usage_snapshot_for(agent);
+            let blocked_reason = snap.and_then(|s| s.blocked_reason.clone());
+            let is_blocked = blocked_reason.is_some();
+
+            let pill: AnyElement = if is_blocked {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(rgb(theme::BG_BLOCKED_TINT))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_BLOCKED))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::STATUS_BLOCKED))
+                    .child("STOPPED")
+                    .into_any_element()
+            } else if limit.enabled {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(rgb(theme::DIFF_ADD_BG))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::STATUS_DONE))
+                    .child("GUARD ON")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(rgb(theme::BG_SURFACE))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("OFF")
+                    .into_any_element()
+            };
+
+            let mut row = div()
+                .flex_shrink_0()
+                .px_2p5()
+                .py_2()
+                .rounded(px(7.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(if is_blocked {
+                    theme::BORDER_BLOCKED
+                } else {
+                    theme::BORDER_HAIRLINE
+                }))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(theme::provider_color(agent))),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(name),
+                                ),
+                        )
+                        .child(pill),
+                );
+
+            if let Some(reason) = blocked_reason {
+                row = row.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::STATUS_BLOCKED))
+                        .child(reason),
+                );
+            }
+
+            if let Some(s) = snap.filter(|s| !s.windows.is_empty()) {
+                for w in &s.windows {
+                    let pct = w.remaining_pct.clamp(0.0, 100.0);
+                    let floor = match w.window.as_str() {
+                        "5h" => limit.min_remaining_5h_pct,
+                        "weekly" => limit.min_remaining_weekly_pct,
+                        _ => None,
+                    };
+                    let breached = limit.enabled && floor.is_some_and(|f| pct < f32::from(f));
+                    let bar_color = if breached {
+                        theme::STATUS_BLOCKED
+                    } else if pct < 20.0 {
+                        theme::STATUS_ERROR
+                    } else {
+                        theme::STATUS_DONE
+                    };
+                    let floor_note = floor.map(|f| format!(" (≥{f}%)")).unwrap_or_default();
+                    let reset_note = w
+                        .reset_at
+                        .map(|ts| format!(" · {}", ts.format("%m/%d %H:%M")))
+                        .unwrap_or_default();
+
+                    row = row.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(format!("{} · {}", w.group, w.window)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(if breached {
+                                                theme::STATUS_BLOCKED
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            }))
+                                            .child(format!("{pct:.0}% left{floor_note}{reset_note}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded(px(2.))
+                                    .bg(rgb(theme::BG_CANVAS))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(pct / 100.0))
+                                            .rounded(px(2.))
+                                            .bg(rgb(bar_color)),
+                                    ),
+                            ),
+                    );
+                }
+            } else {
+                let floor_parts: Vec<String> = [
+                    limit.min_remaining_5h_pct.map(|p| format!("5h ≥{p}%")),
+                    limit
+                        .min_remaining_weekly_pct
+                        .map(|p| format!("weekly ≥{p}%")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let meta = if limit.enabled && !floor_parts.is_empty() {
+                    format!("No live quota data · Floor {}", floor_parts.join(", "))
+                } else {
+                    "No live quota data yet".to_string()
+                };
+                row = row.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(meta),
+                );
+            }
+
+            row.into_any_element()
+        })
+        .collect();
+
+    div()
+        .id("usage-popover")
+        .debug_selector(|| "usage-popover".into())
+        .absolute()
+        .bottom(px(46.))
+        .left(px(12.))
+        .w(px(336.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down_out(cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+            // Keep the toggle button click clean so clicking it closes instead of close+reopen.
+            if this
+                .usage_button_bounds
+                .get()
+                .is_some_and(|b| b.contains(&ev.position))
+            {
+                return;
+            }
+            this.close_popovers(cx);
+        }))
+        .child(
+            div()
+                .w_full()
+                .rounded(px(10.))
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .shadow_lg()
+                .occlude()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .bg(rgb(theme::BG_CHROME))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Usage Limits"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-usage-popover-refresh")
+                                .debug_selector(|| "btn-usage-popover-refresh".into())
+                                .px_2()
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .bg(rgb(theme::BG_SURFACE))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_ELEVATED))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_usage_limits(cx);
+                                }))
+                                .child(if refreshing { "Refreshing…" } else { "Refresh" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("usage-popover-body")
+                        .max_h(px(340.))
+                        .overflow_y_scroll()
+                        .p_2p5()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .bg(rgb(theme::BG_CHROME))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("btn-usage-popover-full-view")
+                                .debug_selector(|| "btn-usage-popover-full-view".into())
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_SURFACE))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_SUBTLE))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings(SettingsTab::Usage, cx);
+                                }))
+                                .child("Open Full View →"),
                         ),
                 ),
         )
@@ -8681,6 +9141,7 @@ fn render_gui_session_pane(
                                     pk,
                                     *id,
                                     items,
+                                    &session.workspace_path,
                                     &mono_font,
                                     trailing_turn_ms,
                                     idx,
@@ -9499,6 +9960,7 @@ fn render_chat_message(
                 .justify_end()
                 .child(
                     div()
+                        .debug_selector(move || format!("user-msg-bubble-{idx}"))
                         .max_w(relative(0.88))
                         .min_w(px(0.))
                         .flex_shrink(1.0)
@@ -9530,13 +9992,17 @@ fn render_chat_message(
                             ))
                         })
                         .when(has_text, |el| {
-                            el.child(markdown::render_markdown(
-                                &msg.content,
-                                mono_font.clone(),
-                                pane_key.wrapping_add(0x5553_4552),
-                                idx,
-                                cx,
-                            ))
+                            el.child(
+                                div()
+                                    .debug_selector(move || format!("user-msg-text-{idx}"))
+                                    .child(markdown::render_markdown(
+                                        &msg.content,
+                                        mono_font.clone(),
+                                        pane_key.wrapping_add(0x5553_4552),
+                                        idx,
+                                        cx,
+                                    )),
+                            )
                         }),
                 )
                 .into_any_element()
@@ -9612,6 +10078,156 @@ fn render_chat_message(
     }
 }
 
+fn fit_within(nat_w: u32, nat_h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let nw = nat_w.max(1) as f32;
+    let nh = nat_h.max(1) as f32;
+    let scale = (max_w / nw).min(max_h / nh).min(1.0);
+    ((nw * scale).max(1.0), (nh * scale).max(1.0))
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
+        return None;
+    }
+    let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" => {
+            let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
+            let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8 " if bytes[23..26] == [0x9D, 0x01, 0x2A] => {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn read_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(64);
+    file.by_ref().take(64).read_to_end(&mut buf).ok()?;
+    if let Some(dims) = parse_png_dimensions(&buf)
+        .or_else(|| parse_gif_dimensions(&buf))
+        .or_else(|| parse_webp_dimensions(&buf))
+    {
+        return Some(dims);
+    }
+    if buf.starts_with(&[0xFF, 0xD8]) {
+        // Read up to 256 KB to locate JPEG SOF past EXIF/ICC metadata blocks.
+        buf.reserve(256 * 1024);
+        file.take(256 * 1024).read_to_end(&mut buf).ok()?;
+        return parse_jpeg_dimensions(&buf);
+    }
+    None
+}
+
+fn cached_image_dimensions(path: &Path, len: u64, modified: Option<std::time::SystemTime>) -> Option<(u32, u32)> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+    thread_local! {
+        static CACHE: RefCell<HashMap<CacheKey, Option<(u32, u32)>>> = RefCell::new(HashMap::new());
+    }
+    let key = (path.to_path_buf(), len, modified);
+    CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(&dims) = map.get(&key) {
+            return dims;
+        }
+        if map.len() >= 512 {
+            map.clear();
+        }
+        let dims = read_image_dimensions(path);
+        map.insert(key, dims);
+        dims
+    })
+}
+
+/// Returns `(meta_exists, fitted_size)` for a raster image attachment.
+/// Explicit width and height work around GPUI 0.3 / Taffy 0.16 inflating a flex_col
+/// container to the image's raw pixel height when only `max_w`/`max_h` are set.
+fn resolved_fitted_image(path_str: Option<&str>, max_w: f32, max_h: f32) -> Option<(PathBuf, f32, f32)> {
+    let path = Path::new(path_str?);
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let dims = cached_image_dimensions(path, meta.len(), meta.modified().ok());
+    let (w, h) = match dims {
+        Some((nw, nh)) => fit_within(nw, nh, max_w, max_h),
+        None => (max_w.min(260.), max_h.min(160.)),
+    };
+    Some((path.to_path_buf(), w, h))
+}
+
 fn render_message_attachments(
     attachments: &[ChatAttachment],
     pane_key: u64,
@@ -9619,6 +10235,7 @@ fn render_message_attachments(
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
     div()
+        .debug_selector(move || format!("msg-att-strip-{msg_idx}"))
         .w_full()
         .min_w(px(0.))
         .flex()
@@ -9627,12 +10244,12 @@ fn render_message_attachments(
         .gap_2()
         .children(attachments.iter().enumerate().map(|(att_idx, att)| {
             let size_label = xqcode_core::format_attachment_size(att.size_bytes);
-            let local_exists = att
-                .local_path
-                .as_deref()
-                .is_some_and(|p| Path::new(p).is_file());
-            if att.is_raster_image() && local_exists {
-                let path = PathBuf::from(att.local_path.as_deref().unwrap_or_default());
+            let fitted_img = if att.is_raster_image() {
+                resolved_fitted_image(att.local_path.as_deref(), 260., 200.)
+            } else {
+                None
+            };
+            if let Some((path, fit_w, fit_h)) = fitted_img {
                 let att_for_modal = att.clone();
                 let elem_id = pane_key
                     .wrapping_mul(31)
@@ -9640,8 +10257,13 @@ fn render_message_attachments(
                     .wrapping_add(att_idx as u64);
                 div()
                     .id(("msg-att-img", elem_id))
+                    .debug_selector(move || format!("msg-att-img-{att_idx}"))
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .items_center()
                     .gap_1()
                     .p_1()
                     .rounded(px(8.))
@@ -9655,13 +10277,15 @@ fn render_message_attachments(
                     }))
                     .child(
                         img(path)
-                            .max_w(px(260.))
-                            .max_h(px(200.))
+                            .w(px(fit_w))
+                            .h(px(fit_h))
+                            .flex_shrink_0()
                             .object_fit(ObjectFit::Contain)
                             .rounded(px(6.)),
                     )
                     .child(
                         div()
+                            .w_full()
                             .max_w(px(260.))
                             .flex()
                             .flex_row()
@@ -9699,6 +10323,7 @@ fn render_message_attachments(
                         .unwrap_or("file")
                 };
                 div()
+                    .debug_selector(move || format!("msg-att-file-{att_idx}"))
                     .max_w(px(280.))
                     .px_2p5()
                     .py_1p5()
@@ -9800,6 +10425,7 @@ fn render_tool_group_accordion(
     pane_key: u64,
     id: Uuid,
     items: &[&ChatMessage],
+    workspace_path: &str,
     mono_font: &gpui::Font,
     trailing_turn_duration_ms: Option<u64>,
     idx: usize,
@@ -9939,22 +10565,46 @@ fn render_tool_group_accordion(
                             )
                             .into_any_element(),
                         ToolStepEntry::Tool { call, result } => {
+                            let step_id = call.or(result).map(|m| m.id).unwrap_or(id);
+                            let step_expanded = app.state.is_tool_step_expanded(step_id);
                             let tool_name = call
                                 .and_then(|c| c.tool_name.as_deref())
                                 .or_else(|| result.and_then(|r| r.tool_name.as_deref()))
                                 .unwrap_or("tool")
                                 .to_string();
                             let args_summary = call.and_then(|c| {
-                                summarize_tool_call_args(
-                                    &tool_name,
-                                    &c.content,
-                                    c.metadata.as_ref(),
-                                )
+                                if step_expanded {
+                                    full_tool_call_summary_in_workspace(
+                                        &tool_name,
+                                        &c.content,
+                                        c.metadata.as_ref(),
+                                        Some(workspace_path),
+                                    )
+                                } else {
+                                    summarize_tool_call_args_in_workspace(
+                                        &tool_name,
+                                        &c.content,
+                                        c.metadata.as_ref(),
+                                        Some(workspace_path),
+                                    )
+                                }
                             });
                             let raw_args = call
-                                .map(|c| c.content.trim())
-                                .filter(|s| !is_empty_json_object_text(s))
-                                .map(|s| truncate_chars(s, 1200));
+                                .and_then(|c| {
+                                    tool_call_detail_body(
+                                        &tool_name,
+                                        &c.content,
+                                        c.metadata.as_ref(),
+                                        args_summary.is_some(),
+                                    )
+                                })
+                                .map(|s| {
+                                    if step_expanded {
+                                        truncate_chars(&s, 16_000)
+                                    } else {
+                                        truncate_chars(&s, 1200)
+                                    }
+                                });
                             let is_error = result
                                 .and_then(|r| r.metadata.as_ref())
                                 .and_then(|v| v.get("is_error"))
@@ -9966,11 +10616,8 @@ fn render_tool_group_accordion(
                                 .and_then(|v| v.as_u64());
                             let output_text = result.map(|r| r.content.trim()).unwrap_or("");
                             let has_output = !output_text.is_empty();
-                            let show_args_box = raw_args.is_some()
-                                && args_summary.as_deref().is_none_or(|s| {
-                                    s.chars().count() > 80
-                                        || raw_args.as_deref().is_some_and(|a| a.contains('\n'))
-                                });
+                            let show_args_box =
+                                raw_args.is_some() && (step_expanded || args_summary.is_none());
 
                             div()
                                 .w_full()
@@ -9988,23 +10635,50 @@ fn render_tool_group_accordion(
                                 .flex_col()
                                 .child(
                                     div()
+                                        .id((
+                                            "tool-step-toggle",
+                                            pane_key
+                                                .wrapping_mul(127)
+                                                .wrapping_add((idx as u64).wrapping_mul(29))
+                                                .wrapping_add(step_idx as u64),
+                                        ))
+                                        .debug_selector(move || {
+                                            format!("tool-step-toggle-{idx}-{step_idx}")
+                                        })
                                         .w_full()
                                         .min_w(px(0.))
                                         .px_2p5()
                                         .py_1p5()
                                         .flex()
                                         .flex_row()
-                                        .items_center()
+                                        .items_start()
                                         .justify_between()
                                         .gap_2()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_tool_step(step_id, cx);
+                                        }))
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w(px(0.))
                                                 .flex()
                                                 .flex_row()
-                                                .items_center()
+                                                .items_start()
                                                 .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .pt_0p5()
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme::TEXT_MUTED))
+                                                        .child(if step_expanded {
+                                                            "▾"
+                                                        } else {
+                                                            "▸"
+                                                        }),
+                                                )
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
@@ -10027,9 +10701,10 @@ fn render_tool_group_accordion(
                                                         div()
                                                             .flex_1()
                                                             .min_w(px(0.))
-                                                            .truncate()
+                                                            .when(!step_expanded, |d| d.truncate())
                                                             .font(mono_font.clone())
                                                             .text_size(px(11.))
+                                                            .line_height(relative(1.35))
                                                             .text_color(rgb(theme::TEXT_SECONDARY))
                                                             .child(preview),
                                                     )
@@ -10099,8 +10774,9 @@ fn render_tool_group_accordion(
                                             ))
                                             .w_full()
                                             .min_w(px(0.))
-                                            .max_h(px(220.))
-                                            .overflow_y_scroll()
+                                            .when(!step_expanded, |d| {
+                                                d.max_h(px(220.)).overflow_y_scroll()
+                                            })
                                             .px_2p5()
                                             .py_1p5()
                                             .border_t_1()
@@ -10121,7 +10797,11 @@ fn render_tool_group_accordion(
                                                 theme::TEXT_MUTED
                                             }))
                                             .child(if has_output {
-                                                truncate_chars(output_text, 2400)
+                                                if step_expanded {
+                                                    truncate_chars(output_text, 16_000)
+                                                } else {
+                                                    truncate_chars(output_text, 2400)
+                                                }
                                             } else {
                                                 "No output".to_string()
                                             }),
@@ -10159,21 +10839,52 @@ fn render_composer_card(
     cx: &mut Context<XqcodeApp>,
 ) -> impl IntoElement {
     let pk = pane_id.as_u64();
+    let new_agent_pane = if session.is_none() {
+        app.state.new_agent_pane(pane_id)
+    } else {
+        None
+    };
+    let pane_launch_as_orchestrator = new_agent_pane
+        .map(|p| p.launch_as_orchestrator)
+        .unwrap_or(app.state.launch_as_orchestrator);
     let active_agent = session
         .map(|s| s.agent)
-        .unwrap_or_else(|| app.preferred_gui_agent());
+        .unwrap_or_else(|| {
+            new_agent_pane
+                .map(|p| app.preferred_gui_agent_for(p.provider))
+                .unwrap_or_else(|| app.preferred_gui_agent())
+        });
     let installed = app.is_provider_installed(active_agent);
-    let (model_name, effort_label) = app.state.resolve_display_model_and_effort(session);
+    let (model_name, effort_label) = match session {
+        Some(_) => app.state.resolve_display_model_and_effort(session),
+        None => app
+            .state
+            .resolve_display_model_and_effort_for_new_agent_pane(pane_id),
+    };
 
     if !is_focused {
-        let draft = session
-            .and_then(|s| app.state.composer_drafts.get(&s.id))
-            .map(String::as_str)
-            .unwrap_or("");
-        let draft_att_count = session
-            .and_then(|s| app.state.composer_attachment_drafts.get(&s.id))
-            .map(Vec::len)
-            .unwrap_or(0);
+        let (draft, draft_att_count) = match session {
+            Some(s) => (
+                app.state
+                    .composer_drafts
+                    .get(&s.id)
+                    .map(String::as_str)
+                    .unwrap_or(""),
+                app.state
+                    .composer_attachment_drafts
+                    .get(&s.id)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+            ),
+            None => (
+                new_agent_pane
+                    .map(|p| p.composer_text.as_str())
+                    .unwrap_or(""),
+                new_agent_pane
+                    .map(|p| p.composer_attachments.len())
+                    .unwrap_or(0),
+            ),
+        };
         let label = if !draft.trim().is_empty() && draft_att_count > 0 {
             format!(
                 "Draft ({draft_att_count} att): {}",
@@ -10189,7 +10900,12 @@ fn render_composer_card(
         } else {
             "Click to focus this pane and type a prompt…".to_string()
         };
-        let compact_model = app.state.format_composer_model_label(session);
+        let compact_model = match session {
+            Some(_) => app.state.format_composer_model_label(session),
+            None => app
+                .state
+                .format_composer_model_label_for_new_agent_pane(pane_id),
+        };
         return div()
             .id(("composer-unfocused", pk))
             .w_full()
@@ -10256,7 +10972,7 @@ fn render_composer_card(
     let attachment_error = app.state.composer_attachment_error.as_deref();
     let has_content = !text.trim().is_empty() || !attachments.is_empty();
     let is_chat_attach_mode = session.is_some_and(|s| s.mode == SessionMode::Gui)
-        || (session.is_none() && !app.state.launch_as_orchestrator);
+        || (session.is_none() && !pane_launch_as_orchestrator);
 
     let telemetry_note = session.and_then(|s| {
         let total = s.telemetry.input_tokens + s.telemetry.output_tokens;
@@ -10282,7 +10998,7 @@ fn render_composer_card(
             "Direct the orchestrator, delegate tasks, or say \"emergency meeting\"…"
         }
         Some(SessionRole::Meeting) => "Ask status, blockers, or reassign tasks across the swarm…",
-        _ if session.is_none() && app.state.launch_as_orchestrator => {
+        _ if session.is_none() && pane_launch_as_orchestrator => {
             "Describe a mission for the root orchestrator and its parallel child swarm…"
         }
         _ => "Describe a task or ask a question…",
@@ -10782,12 +11498,397 @@ fn render_rec_pill(pk: u64, anim_frame: u64) -> AnyElement {
         .into_any_element()
 }
 
+const MODEL_POPOVER_WIDTH_PX: f32 = 368.0;
+const EFFORT_SUBMENU_WIDTH_PX: f32 = 188.0;
+const EFFORT_SUBMENU_BRIDGE_PX: f32 = 8.0;
+
+fn compute_effort_submenu_offset(
+    popover_bounds: Option<Bounds<Pixels>>,
+    row_bounds: Option<Bounds<Pixels>>,
+    submenu_w: f32,
+    submenu_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, bool) {
+    let (Some(pop), Some(row)) = (popover_bounds, row_bounds) else {
+        return (0.0, false);
+    };
+    let pop_left = f32::from(pop.origin.x);
+    let pop_top = f32::from(pop.origin.y);
+    let pop_right = f32::from(pop.right());
+    let pop_h = f32::from(pop.size.height);
+    let row_top = f32::from(row.origin.y);
+
+    let flip_left = pop_right + submenu_w + 10.0 > viewport_w && pop_left >= submenu_w + 10.0;
+
+    let max_screen_top = (viewport_h - submenu_h - 8.0).max(8.0);
+    let desired_screen_top = (row_top - 6.0).clamp(8.0, max_screen_top);
+    let mut top_rel = desired_screen_top - pop_top;
+    // Keep the submenu visually anchored near the popover even if its row scrolled away.
+    let min_rel = -48.0;
+    let max_rel = (pop_h - 36.0).max(min_rel);
+    top_rel = top_rel.clamp(min_rel, max_rel);
+
+    (top_rel, flip_left)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_model_row(
+    app: &XqcodeApp,
+    row_elem_id: (&'static str, usize),
+    trigger_id: usize,
+    row_key: String,
+    model: &ModelOption,
+    show_provider_pill: bool,
+    active_provider: AgentKind,
+    active_model_id: &str,
+    active_effort: Option<EffortLevel>,
+    active_submenu_row_key: Option<&str>,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let provider = model.provider;
+    let installed = app.is_provider_installed(provider);
+    let is_sel = provider == active_provider && model.id == active_model_id;
+    let efforts = model.available_efforts();
+    let has_efforts = !efforts.is_empty();
+    let is_submenu_open = active_submenu_row_key == Some(row_key.as_str());
+    let mid_click = model.id.clone();
+    let mid_hover = model.id.clone();
+    let mid_trigger = model.id.clone();
+    let rk_bounds = row_key.clone();
+    let rk_hover = row_key.clone();
+    let rk_trigger = row_key.clone();
+    let rk_dbg = row_key.clone();
+    let row_bounds_map = app.model_row_bounds.clone();
+    let (icon_path, icon_color) = icons::thread_icon(provider, SessionRole::Standard);
+    let provider_pill = model_provider_group_label(provider);
+    let effort_badge = if is_sel && has_efforts {
+        active_effort.map(|level| match level {
+            EffortLevel::XHigh => "XHigh",
+            other => other.label(),
+        })
+    } else {
+        None
+    };
+
+    div()
+        .id(row_elem_id)
+        .debug_selector(move || format!("model-row-{rk_dbg}"))
+        .relative()
+        .h(px(28.))
+        .px(if show_provider_pill { px(8.) } else { px(10.) })
+        .rounded(px(6.))
+        .bg(if is_sel || is_submenu_open {
+            rgb(theme::BG_SURFACE)
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .text_color(if installed {
+            rgb(theme::TEXT_PRIMARY)
+        } else {
+            rgb(theme::TEXT_MUTED)
+        })
+        .cursor_pointer()
+        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+            if *hovered {
+                if has_efforts {
+                    this.open_model_effort_submenu(rk_hover.clone(), provider, mid_hover.clone(), cx);
+                } else {
+                    this.close_model_effort_submenu(cx);
+                }
+            }
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select_model(provider, mid_click.clone(), cx);
+        }))
+        .child(
+            canvas(
+                move |bounds, _window, _cx| {
+                    row_bounds_map.borrow_mut().insert(rk_bounds.clone(), bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .when(show_provider_pill, |el| {
+                    el.child(
+                        svg()
+                            .path(icon_path)
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(rgb(if installed {
+                                icon_color
+                            } else {
+                                theme::TEXT_MUTED
+                            })),
+                    )
+                })
+                .child(div().min_w(px(0.)).truncate().child(model.label.clone())),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .when(show_provider_pill, |el| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgb(theme::BG_CHROME))
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(provider_pill),
+                    )
+                })
+                .when_some(effort_badge, |el, eff| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgb(theme::BG_CHROME))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(eff),
+                    )
+                })
+                .when(is_sel, |el| {
+                    el.child(div().text_color(rgb(theme::ACCENT_BLUE)).child("✓"))
+                })
+                .when(has_efforts, |el| {
+                    let rk_trig_dbg = row_key.clone();
+                    el.child(
+                        div()
+                            .id(("model-effort-trigger", trigger_id))
+                            .debug_selector(move || {
+                                format!("model-effort-trigger-{rk_trig_dbg}")
+                            })
+                            .w(px(18.))
+                            .h(px(20.))
+                            .rounded(px(4.))
+                            .bg(if is_submenu_open {
+                                rgb(theme::BG_ELEVATED)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| {
+                                s.bg(rgb(theme::BG_ELEVATED))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(if is_submenu_open {
+                                rgb(theme::TEXT_PRIMARY)
+                            } else {
+                                rgb(theme::TEXT_MUTED)
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_model_effort_submenu(
+                                    rk_trigger.clone(),
+                                    provider,
+                                    mid_trigger.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child("›"),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_model_effort_submenu(
+    app: &XqcodeApp,
+    row_key: &str,
+    model: &ModelOption,
+    active_provider: AgentKind,
+    active_model_id: &str,
+    active_effort: Option<EffortLevel>,
+    cx: &mut Context<XqcodeApp>,
+) -> Option<AnyElement> {
+    let efforts = model.available_efforts();
+    if efforts.is_empty() {
+        return None;
+    }
+
+    let submenu_h = 38.0 + (efforts.len() as f32) * 30.0 + 12.0;
+    let popover_bounds = app.model_popover_bounds.get();
+    let row_bounds = app.model_row_bounds.borrow().get(row_key).copied();
+    let (viewport_w, viewport_h) = app.last_viewport_size;
+    let (top_rel, flip_left) = compute_effort_submenu_offset(
+        popover_bounds,
+        row_bounds,
+        EFFORT_SUBMENU_WIDTH_PX,
+        submenu_h,
+        viewport_w,
+        viewport_h,
+    );
+
+    let sub_provider = model.provider;
+    let sub_model_id = model.id.clone();
+    let is_active_model = sub_provider == active_provider && sub_model_id == active_model_id;
+    let submenu_bounds_cell = app.model_submenu_bounds.clone();
+
+    let outer = div()
+        .id("model-effort-submenu")
+        .debug_selector(|| "model-effort-submenu".into())
+        .absolute()
+        .top(px(top_rel))
+        .when(!flip_left, |el| {
+            el.left(px(MODEL_POPOVER_WIDTH_PX - 2.0))
+                .pl(px(EFFORT_SUBMENU_BRIDGE_PX))
+        })
+        .when(flip_left, |el| {
+            el.right(px(MODEL_POPOVER_WIDTH_PX - 2.0))
+                .pr(px(EFFORT_SUBMENU_BRIDGE_PX))
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            canvas(
+                move |bounds, _window, _cx| {
+                    submenu_bounds_cell.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+
+    Some(
+        outer
+            .child(
+                div()
+                    .w(px(EFFORT_SUBMENU_WIDTH_PX))
+                    .rounded(px(10.))
+                    .bg(rgb(theme::BG_ELEVATED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .shadow_lg()
+                    .occlude()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .border_b_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .bg(rgb(theme::BG_CHROME))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(model.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("Reasoning effort"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_1p5()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(efforts.iter().copied().enumerate().map(|(idx, level)| {
+                                let is_sel = is_active_model && active_effort == Some(level);
+                                let slug = level.slug();
+                                let mid = sub_model_id.clone();
+                                div()
+                                    .id(("effort-opt", idx))
+                                    .debug_selector(move || format!("effort-opt-{slug}"))
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .bg(if is_sel {
+                                        rgb(theme::BG_SURFACE)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(if is_sel {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_sel {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    } else {
+                                        rgb(theme::TEXT_SECONDARY)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_model_with_effort(
+                                            sub_provider,
+                                            mid.clone(),
+                                            level,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(match level {
+                                        EffortLevel::XHigh => "XHigh",
+                                        other => other.label(),
+                                    })
+                                    .when(is_sel, |el| {
+                                        el.child(
+                                            div().text_color(rgb(theme::ACCENT_BLUE)).child("✓"),
+                                        )
+                                    })
+                            })),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
 fn render_model_effort_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
     let state = &app.state;
     let active_provider = state.selected_provider;
     let active_model_id = state.selected_model_id.as_str();
     let active_effort = state.effective_selected_effort();
-    let available_efforts = state.available_efforts();
+    let active_submenu = state.model_effort_submenu.as_ref();
+    let active_submenu_row_key = active_submenu.map(|s| s.row_key.as_str());
     let group_by = state.model_prefs.group_by;
 
     let provider_order = [
@@ -10810,327 +11911,265 @@ fn render_model_effort_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
         .filter(|m| !recent_keys.contains(&WorkspaceState::model_key(m.provider, &m.id)))
         .collect();
 
+    let popover_bounds_cell = app.model_popover_bounds.clone();
+    let submenu_el = active_submenu.and_then(|sub| {
+        let model = state
+            .models
+            .iter()
+            .find(|m| m.provider == sub.provider && m.id == sub.model_id)?;
+        render_model_effort_submenu(
+            app,
+            &sub.row_key,
+            model,
+            active_provider,
+            active_model_id,
+            active_effort,
+            cx,
+        )
+    });
+    if submenu_el.is_none() {
+        app.model_submenu_bounds.set(None);
+    }
+
     div()
         .id("model-effort-popover")
+        .debug_selector(|| "model-effort-popover".into())
         .absolute()
         .bottom(px(46.))
         .left(px(12.))
-        .w(px(368.))
-        .rounded(px(10.))
-        .bg(rgb(theme::BG_ELEVATED))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .shadow_lg()
-        .occlude()
-        .overflow_hidden()
+        .w(px(MODEL_POPOVER_WIDTH_PX))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_popovers(cx)))
-        .flex()
-        .flex_col()
+        .on_mouse_down_out(cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+            // The effort flyout overflows horizontally outside the 368px popover box; keep the
+            // popover open when clicking inside the submenu or its hover bridge.
+            if this.state.model_effort_submenu.is_some()
+                && this
+                    .model_submenu_bounds
+                    .get()
+                    .is_some_and(|b| b.contains(&ev.position))
+            {
+                return;
+            }
+            this.close_popovers(cx);
+        }))
         .child(
-            // Compact popover header: Group toggle + Settings -> Models shortcut
+            canvas(
+                move |bounds, _window, _cx| {
+                    popover_bounds_cell.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
             div()
-                .px_2p5()
-                .py_1p5()
-                .border_b_1()
-                .border_color(rgb(theme::BORDER_HAIRLINE))
-                .bg(rgb(theme::BG_CHROME))
+                .w(px(MODEL_POPOVER_WIDTH_PX))
+                .rounded(px(10.))
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .shadow_lg()
+                .occlude()
+                .overflow_hidden()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .flex_col()
                 .child(
+                    // Compact popover header: Group toggle + Settings -> Models shortcut
                     div()
+                        .id("model-popover-header")
+                        .px_2p5()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .bg(rgb(theme::BG_CHROME))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_1p5()
+                        .justify_between()
+                        .gap_2()
+                        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                            if *hovered {
+                                this.close_model_effort_submenu(cx);
+                            }
+                        }))
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Group"),
-                        )
-                        .child(
-                            div()
-                                .p(px(2.))
-                                .rounded(px(5.))
-                                .bg(rgb(theme::BG_CANVAS))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER_HAIRLINE))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_0p5()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .id("model-popover-group-provider")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(3.))
-                                        .bg(if group_by == ModelGroupBy::Provider {
-                                            rgb(theme::BG_ELEVATED)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
                                         .text_size(px(10.5))
-                                        .font_weight(if group_by == ModelGroupBy::Provider {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if group_by == ModelGroupBy::Provider {
-                                            rgb(theme::TEXT_PRIMARY)
-                                        } else {
-                                            rgb(theme::TEXT_SECONDARY)
-                                        })
-                                        .when(group_by != ModelGroupBy::Provider, |el| {
-                                            el.hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_model_group_by(ModelGroupBy::Provider, cx);
-                                        }))
-                                        .child(ModelGroupBy::Provider.label()),
-                                )
-                                .child(
-                                    div()
-                                        .id("model-popover-group-none")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(3.))
-                                        .bg(if group_by == ModelGroupBy::None {
-                                            rgb(theme::BG_ELEVATED)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_size(px(10.5))
-                                        .font_weight(if group_by == ModelGroupBy::None {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if group_by == ModelGroupBy::None {
-                                            rgb(theme::TEXT_PRIMARY)
-                                        } else {
-                                            rgb(theme::TEXT_SECONDARY)
-                                        })
-                                        .when(group_by != ModelGroupBy::None, |el| {
-                                            el.hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_model_group_by(ModelGroupBy::None, cx);
-                                        }))
-                                        .child(ModelGroupBy::None.label()),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("model-popover-manage")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.))
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .hover(|s| {
-                            s.bg(rgb(theme::BG_SURFACE))
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings(SettingsTab::Models, cx);
-                        }))
-                        .child("Manage…"),
-                ),
-        )
-        .child(
-            // Available models list (Recently Used pinned on top, then grouped by Provider or Flat)
-            div()
-                .id("model-popover-list")
-                .max_h(px(310.))
-                .overflow_y_scroll()
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .map(|el| {
-                    if visible_models.is_empty() {
-                        el.child(
-                            div()
-                                .py_6()
-                                .px_3()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child("All models are disabled"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
                                         .text_color(rgb(theme::TEXT_MUTED))
-                                        .child("Enable models here or in Settings → Models."),
+                                        .child("Group"),
                                 )
                                 .child(
                                     div()
-                                        .id("model-popover-restore-all")
-                                        .mt_1()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .bg(rgb(theme::BG_SURFACE))
+                                        .p(px(2.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(theme::BG_CANVAS))
                                         .border_1()
-                                        .border_color(rgb(theme::BORDER_SUBTLE))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .hover(|s| {
-                                            s.bg(rgb(theme::BG_CANVAS))
-                                                .border_color(rgb(theme::BORDER_FOCUS))
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.unhide_all_models(cx);
-                                        }))
-                                        .child("Restore all models"),
-                                ),
-                        )
-                    } else {
-                        let has_recent = !recent_models.is_empty();
-                        let has_remaining = !remaining_models.is_empty();
-
-                        el.when(has_recent, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("RECENTLY USED"),
-                                    )
-                                    .children(recent_models.iter().enumerate().map(
-                                        |(r_idx, m)| {
-                                            let provider = m.provider;
-                                            let installed = app.is_provider_installed(provider);
-                                            let is_sel = provider == active_provider
-                                                && m.id == active_model_id;
-                                            let mid = m.id.clone();
-                                            let (icon_path, icon_color) =
-                                                icons::thread_icon(provider, SessionRole::Standard);
-                                            let provider_pill =
-                                                model_provider_group_label(provider);
-
+                                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .child(
                                             div()
-                                                .id(("model-recent-opt", r_idx))
-                                                .h(px(28.))
-                                                .px_2()
-                                                .rounded(px(6.))
-                                                .bg(if is_sel {
-                                                    rgb(theme::BG_SURFACE)
+                                                .id("model-popover-group-provider")
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(3.))
+                                                .bg(if group_by == ModelGroupBy::Provider {
+                                                    rgb(theme::BG_ELEVATED)
                                                 } else {
                                                     rgba(0x00000000)
                                                 })
-                                                .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .text_xs()
-                                                .text_color(if installed {
+                                                .text_size(px(10.5))
+                                                .font_weight(if group_by == ModelGroupBy::Provider {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if group_by == ModelGroupBy::Provider {
                                                     rgb(theme::TEXT_PRIMARY)
                                                 } else {
-                                                    rgb(theme::TEXT_MUTED)
+                                                    rgb(theme::TEXT_SECONDARY)
+                                                })
+                                                .when(group_by != ModelGroupBy::Provider, |el| {
+                                                    el.hover(|s| {
+                                                        s.text_color(rgb(theme::TEXT_PRIMARY))
+                                                    })
                                                 })
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_model(provider, mid.clone(), cx);
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_model_group_by(
+                                                        ModelGroupBy::Provider,
+                                                        cx,
+                                                    );
                                                 }))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            svg()
-                                                                .path(icon_path)
-                                                                .size(px(12.))
-                                                                .text_color(rgb(if installed {
-                                                                    icon_color
-                                                                } else {
-                                                                    theme::TEXT_MUTED
-                                                                })),
-                                                        )
-                                                        .child(m.label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            div()
-                                                                .px_1p5()
-                                                                .py_0p5()
-                                                                .rounded(px(4.))
-                                                                .bg(rgb(theme::BG_CHROME))
-                                                                .text_size(px(9.5))
-                                                                .text_color(rgb(theme::TEXT_MUTED))
-                                                                .child(provider_pill),
-                                                        )
-                                                        .when(is_sel, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_color(rgb(
-                                                                        theme::ACCENT_BLUE,
-                                                                    ))
-                                                                    .child("✓"),
-                                                            )
-                                                        }),
-                                                )
-                                        },
-                                    )),
-                            )
-                        })
-                        .when(has_recent && has_remaining, |el| {
-                            el.child(div().h(px(1.)).bg(rgb(theme::BORDER_HAIRLINE)))
-                        })
-                        .when(has_remaining && group_by == ModelGroupBy::Provider, |el| {
-                            el.children(provider_order.into_iter().enumerate().filter_map(
-                                |(p_idx, provider)| {
-                                    let models: Vec<&ModelOption> = remaining_models
-                                        .iter()
-                                        .copied()
-                                        .filter(|m| m.provider == provider)
-                                        .collect();
-                                    if models.is_empty() {
-                                        return None;
-                                    }
-                                    let installed = app.is_provider_installed(provider);
-                                    let (icon_path, icon_color) =
-                                        icons::thread_icon(provider, SessionRole::Standard);
-                                    let group_label = model_provider_group_label(provider);
+                                                .child(ModelGroupBy::Provider.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("model-popover-group-none")
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(3.))
+                                                .bg(if group_by == ModelGroupBy::None {
+                                                    rgb(theme::BG_ELEVATED)
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(if group_by == ModelGroupBy::None {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if group_by == ModelGroupBy::None {
+                                                    rgb(theme::TEXT_PRIMARY)
+                                                } else {
+                                                    rgb(theme::TEXT_SECONDARY)
+                                                })
+                                                .when(group_by != ModelGroupBy::None, |el| {
+                                                    el.hover(|s| {
+                                                        s.text_color(rgb(theme::TEXT_PRIMARY))
+                                                    })
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_model_group_by(ModelGroupBy::None, cx);
+                                                }))
+                                                .child(ModelGroupBy::None.label()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("model-popover-manage")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings(SettingsTab::Models, cx);
+                                }))
+                                .child("Manage…"),
+                        ),
+                )
+                .child(
+                    // Available models list (Recently Used pinned on top, then grouped by Provider or Flat)
+                    div()
+                        .id("model-popover-list")
+                        .max_h(px(340.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .map(|el| {
+                            if visible_models.is_empty() {
+                                el.child(
+                                    div()
+                                        .py_6()
+                                        .px_3()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child("All models are disabled"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child("Enable models here or in Settings → Models."),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("model-popover-restore-all")
+                                                .mt_1()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(6.))
+                                                .bg(rgb(theme::BG_SURFACE))
+                                                .border_1()
+                                                .border_color(rgb(theme::BORDER_SUBTLE))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .hover(|s| {
+                                                    s.bg(rgb(theme::BG_CANVAS))
+                                                        .border_color(rgb(theme::BORDER_FOCUS))
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.unhide_all_models(cx);
+                                                }))
+                                                .child("Restore all models"),
+                                        ),
+                                )
+                            } else {
+                                let has_recent = !recent_models.is_empty();
+                                let has_remaining = !remaining_models.is_empty();
 
-                                    Some(
+                                el.when(has_recent, |el| {
+                                    el.child(
                                         div()
                                             .flex()
                                             .flex_col()
@@ -11139,284 +12178,149 @@ fn render_model_effort_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                                                 div()
                                                     .px_2()
                                                     .py_0p5()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .child(
-                                                                svg()
-                                                                    .path(icon_path)
-                                                                    .size(px(12.))
-                                                                    .text_color(rgb(
-                                                                        if installed {
-                                                                            icon_color
-                                                                        } else {
-                                                                            theme::TEXT_MUTED
-                                                                        },
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(10.5))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(rgb(
-                                                                        theme::TEXT_MUTED,
-                                                                    ))
-                                                                    .child(group_label),
-                                                            ),
-                                                    )
-                                                    .when(!installed, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(px(10.))
-                                                                .text_color(rgb(theme::TEXT_MUTED))
-                                                                .child("not installed"),
-                                                        )
-                                                    }),
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT_MUTED))
+                                                    .child("RECENTLY USED"),
                                             )
-                                            .children(models.into_iter().enumerate().map(
-                                                |(m_idx, m)| {
-                                                    let is_sel = provider == active_provider
-                                                        && m.id == active_model_id;
-                                                    let mid = m.id.clone();
-                                                    div()
-                                                        .id(("model-opt", p_idx * 100 + m_idx))
-                                                        .h(px(28.))
-                                                        .px_2p5()
-                                                        .rounded(px(6.))
-                                                        .bg(if is_sel {
-                                                            rgb(theme::BG_SURFACE)
-                                                        } else {
-                                                            rgba(0x00000000)
-                                                        })
-                                                        .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .text_xs()
-                                                        .text_color(if installed {
-                                                            rgb(theme::TEXT_PRIMARY)
-                                                        } else {
-                                                            rgb(theme::TEXT_MUTED)
-                                                        })
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.select_model(
-                                                                    provider,
-                                                                    mid.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(m.label.clone())
-                                                        .when(is_sel, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_color(rgb(
-                                                                        theme::ACCENT_BLUE,
-                                                                    ))
-                                                                    .child("✓"),
-                                                            )
-                                                        })
+                                            .children(recent_models.iter().enumerate().map(
+                                                |(r_idx, m)| {
+                                                    render_model_row(
+                                                        app,
+                                                        ("model-recent-opt", r_idx),
+                                                        10_000 + r_idx,
+                                                        format!("recent-{r_idx}"),
+                                                        m,
+                                                        true,
+                                                        active_provider,
+                                                        active_model_id,
+                                                        active_effort,
+                                                        active_submenu_row_key,
+                                                        cx,
+                                                    )
                                                 },
                                             )),
                                     )
-                                },
-                            ))
-                        })
-                        .when(
-                            has_remaining && group_by == ModelGroupBy::None,
-                            |el| {
-                                el.child(div().flex().flex_col().gap_0p5().children(
-                                    remaining_models.iter().enumerate().map(|(f_idx, m)| {
-                                        let provider = m.provider;
-                                        let installed = app.is_provider_installed(provider);
-                                        let is_sel =
-                                            provider == active_provider && m.id == active_model_id;
-                                        let mid = m.id.clone();
-                                        let (icon_path, icon_color) =
-                                            icons::thread_icon(provider, SessionRole::Standard);
-                                        let provider_pill = model_provider_group_label(provider);
+                                })
+                                .when(has_recent && has_remaining, |el| {
+                                    el.child(div().h(px(1.)).bg(rgb(theme::BORDER_HAIRLINE)))
+                                })
+                                .when(has_remaining && group_by == ModelGroupBy::Provider, |el| {
+                                    el.children(provider_order.into_iter().enumerate().filter_map(
+                                        |(p_idx, provider)| {
+                                            let models: Vec<&ModelOption> = remaining_models
+                                                .iter()
+                                                .copied()
+                                                .filter(|m| m.provider == provider)
+                                                .collect();
+                                            if models.is_empty() {
+                                                return None;
+                                            }
+                                            let installed = app.is_provider_installed(provider);
+                                            let (icon_path, icon_color) =
+                                                icons::thread_icon(provider, SessionRole::Standard);
+                                            let group_label = model_provider_group_label(provider);
 
-                                        div()
-                                            .id(("model-flat-opt", f_idx))
-                                            .h(px(28.))
-                                            .px_2()
-                                            .rounded(px(6.))
-                                            .bg(if is_sel {
-                                                rgb(theme::BG_SURFACE)
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .hover(|s| s.bg(rgb(theme::BG_SURFACE)))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .text_xs()
-                                            .text_color(if installed {
-                                                rgb(theme::TEXT_PRIMARY)
-                                            } else {
-                                                rgb(theme::TEXT_MUTED)
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select_model(provider, mid.clone(), cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        svg()
-                                                            .path(icon_path)
-                                                            .size(px(12.))
-                                                            .text_color(rgb(if installed {
-                                                                icon_color
-                                                            } else {
-                                                                theme::TEXT_MUTED
-                                                            })),
-                                                    )
-                                                    .child(m.label.clone()),
-                                            )
-                                            .child(
+                                            Some(
                                                 div()
                                                     .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_1p5()
+                                                    .flex_col()
+                                                    .gap_0p5()
                                                     .child(
                                                         div()
-                                                            .px_1p5()
+                                                            .px_2()
                                                             .py_0p5()
-                                                            .rounded(px(4.))
-                                                            .bg(rgb(theme::BG_CHROME))
-                                                            .text_size(px(9.5))
-                                                            .text_color(rgb(theme::TEXT_MUTED))
-                                                            .child(provider_pill),
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        svg()
+                                                                            .path(icon_path)
+                                                                            .size(px(12.))
+                                                                            .text_color(rgb(
+                                                                                if installed {
+                                                                                    icon_color
+                                                                                } else {
+                                                                                    theme::TEXT_MUTED
+                                                                                },
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(rgb(
+                                                                                theme::TEXT_MUTED,
+                                                                            ))
+                                                                            .child(group_label),
+                                                                    ),
+                                                            )
+                                                            .when(!installed, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_size(px(10.))
+                                                                        .text_color(rgb(
+                                                                            theme::TEXT_MUTED,
+                                                                        ))
+                                                                        .child("not installed"),
+                                                                )
+                                                            }),
                                                     )
-                                                    .when(is_sel, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_color(rgb(theme::ACCENT_BLUE))
-                                                                .child("✓"),
-                                                        )
-                                                    }),
+                                                    .children(models.into_iter().enumerate().map(
+                                                        |(m_idx, m)| {
+                                                            let slot = p_idx * 100 + m_idx;
+                                                            render_model_row(
+                                                                app,
+                                                                ("model-opt", slot),
+                                                                slot,
+                                                                format!("group-{p_idx}-{m_idx}"),
+                                                                m,
+                                                                false,
+                                                                active_provider,
+                                                                active_model_id,
+                                                                active_effort,
+                                                                active_submenu_row_key,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
                                             )
-                                    }),
-                                ))
-                            },
-                        )
-                    }
-                }),
+                                        },
+                                    ))
+                                })
+                                .when(has_remaining && group_by == ModelGroupBy::None, |el| {
+                                    el.child(div().flex().flex_col().gap_0p5().children(
+                                        remaining_models.iter().enumerate().map(|(f_idx, m)| {
+                                            render_model_row(
+                                                app,
+                                                ("model-flat-opt", f_idx),
+                                                20_000 + f_idx,
+                                                format!("flat-{f_idx}"),
+                                                m,
+                                                true,
+                                                active_provider,
+                                                active_model_id,
+                                                active_effort,
+                                                active_submenu_row_key,
+                                                cx,
+                                            )
+                                        }),
+                                    ))
+                                })
+                            }
+                        }),
+                ),
         )
-        .child(
-            // Effort level selector bar
-            div()
-                .debug_selector(|| "effort-selector-bar".into())
-                .p_2p5()
-                .border_t_1()
-                .border_color(rgb(theme::BORDER_HAIRLINE))
-                .bg(rgb(theme::BG_CHROME))
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("REASONING EFFORT"),
-                )
-                .child(if available_efforts.is_empty() {
-                    div()
-                        .debug_selector(|| "effort-fixed-notice".into())
-                        .h(px(26.))
-                        .px_2()
-                        .rounded(px(6.))
-                        .bg(rgb(theme::BG_SURFACE))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_HAIRLINE))
-                        .flex()
-                        .items_center()
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Fixed reasoning budget")
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_1()
-                        .children(available_efforts.iter().copied().enumerate().map(
-                            |(idx, level)| {
-                                let is_sel = active_effort == Some(level);
-                                let slug = level.slug();
-                                div()
-                                    .id(("effort-opt", idx))
-                                    .debug_selector(move || format!("effort-opt-{slug}"))
-                                    .flex_1()
-                                    .h(px(26.))
-                                    .rounded(px(6.))
-                                    .bg(if is_sel {
-                                        rgb(theme::BG_ELEVATED)
-                                    } else {
-                                        rgb(theme::BG_SURFACE)
-                                    })
-                                    .border_1()
-                                    .border_color(if is_sel {
-                                        rgb(theme::BORDER_FOCUS)
-                                    } else {
-                                        rgb(theme::BORDER_HAIRLINE)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.5))
-                                    .font_weight(if is_sel {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_sel {
-                                        rgb(theme::TEXT_PRIMARY)
-                                    } else {
-                                        rgb(theme::TEXT_SECONDARY)
-                                    })
-                                    .when(!is_sel, |el| {
-                                        el.hover(|s| {
-                                            s.bg(rgb(theme::BG_ELEVATED))
-                                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                        })
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_effort(level, cx);
-                                    }))
-                                    .child(match level {
-                                        EffortLevel::XHigh => "XHigh",
-                                        other => other.label(),
-                                    })
-                            },
-                        ))
-                        .into_any_element()
-                }),
-        )
+        .when_some(submenu_el, |el, sub| el.child(sub))
 }
 
 // ---------------------------------------------------------------------------
@@ -12637,11 +13541,7 @@ fn render_info_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEle
 
 fn render_image_lightbox(att: &ChatAttachment, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
     let size_label = xqcode_core::format_attachment_size(att.size_bytes);
-    let existing_path = att
-        .local_path
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
+    let fitted_img = resolved_fitted_image(att.local_path.as_deref(), 960., 680.);
 
     div()
         .id("image-lightbox-backdrop")
@@ -12737,10 +13637,11 @@ fn render_image_lightbox(att: &ChatAttachment, cx: &mut Context<XqcodeApp>) -> i
                         .items_center()
                         .justify_center()
                         .bg(rgb(theme::BG_CANVAS))
-                        .child(match existing_path {
-                            Some(path) => img(path)
-                                .max_w(px(960.))
-                                .max_h(px(680.))
+                        .child(match fitted_img {
+                            Some((path, fit_w, fit_h)) => img(path)
+                                .w(px(fit_w))
+                                .h(px(fit_h))
+                                .flex_shrink_0()
                                 .object_fit(ObjectFit::Contain)
                                 .rounded(px(8.))
                                 .into_any_element(),
@@ -12937,7 +13838,65 @@ fn _unused_font_style_ref(_: FontStyle) {}
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_context_menu_position;
+    use super::{
+        clamp_context_menu_position, compute_effort_submenu_offset, fit_within,
+        parse_gif_dimensions, parse_jpeg_dimensions, parse_png_dimensions, parse_webp_dimensions,
+    };
+    use gpui::{Bounds, Pixels, Point, Size, px};
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: Point { x: px(x), y: px(y) },
+            size: Size {
+                width: px(w),
+                height: px(h),
+            },
+        }
+    }
+
+    #[test]
+    fn effort_submenu_offset_clamps_and_flips_inside_viewport() {
+        // Wide viewport: opens to the right aligned near the hovered row.
+        let (top_rel, flip_left) = compute_effort_submenu_offset(
+            Some(rect(300.0, 400.0, 368.0, 320.0)),
+            Some(rect(308.0, 500.0, 352.0, 28.0)),
+            188.0,
+            170.0,
+            1280.0,
+            800.0,
+        );
+        assert!(!flip_left);
+        assert!((top_rel - 94.0).abs() < 0.01, "top_rel={top_rel}");
+
+        // Narrow right edge: flips cleanly to the left of the popover.
+        let (_, flip_left) = compute_effort_submenu_offset(
+            Some(rect(520.0, 400.0, 368.0, 320.0)),
+            Some(rect(528.0, 500.0, 352.0, 28.0)),
+            188.0,
+            170.0,
+            960.0,
+            800.0,
+        );
+        assert!(flip_left);
+
+        // Near bottom of viewport: clamped so bottom edge stays >= 8px inside viewport.
+        let (top_rel, _) = compute_effort_submenu_offset(
+            Some(rect(300.0, 450.0, 368.0, 320.0)),
+            Some(rect(308.0, 740.0, 352.0, 28.0)),
+            188.0,
+            170.0,
+            1280.0,
+            800.0,
+        );
+        let screen_top = 450.0 + top_rel;
+        assert!(screen_top + 170.0 <= 800.0 - 8.0 + 0.01, "screen_top={screen_top}");
+
+        // Missing bounds fallback safely.
+        assert_eq!(
+            compute_effort_submenu_offset(None, None, 188.0, 170.0, 1280.0, 800.0),
+            (0.0, false)
+        );
+    }
 
     #[test]
     fn context_menu_never_overflows_any_viewport_edge() {
@@ -12960,5 +13919,76 @@ mod tests {
         assert!(x >= 8.0 && x + menu_w <= 420.0 - 8.0, "x={x}");
         assert_eq!(max_h, 384.0);
         assert_eq!(y, 8.0);
+    }
+
+    #[test]
+    fn image_dimension_parsers_and_fit_within() {
+        // PNG (1600x900)
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1600u32.to_be_bytes());
+        png.extend_from_slice(&900u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&png), Some((1600, 900)));
+        assert_eq!(parse_png_dimensions(&png[..16]), None);
+
+        // GIF (320x240)
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&240u16.to_le_bytes());
+        assert_eq!(parse_gif_dimensions(&gif), Some((320, 240)));
+
+        // JPEG (1024x768) past an APP1 metadata segment
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x08, 0, 0, 0, 0, 0, 0];
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8]);
+        jpeg.extend_from_slice(&768u16.to_be_bytes());
+        jpeg.extend_from_slice(&1024u16.to_be_bytes());
+        jpeg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(parse_jpeg_dimensions(&jpeg), Some((1024, 768)));
+
+        // WebP VP8X (1920x1080)
+        let mut vp8x = vec![0u8; 30];
+        vp8x[0..4].copy_from_slice(b"RIFF");
+        vp8x[8..12].copy_from_slice(b"WEBP");
+        vp8x[12..16].copy_from_slice(b"VP8X");
+        let w_m1 = (1920u32 - 1).to_le_bytes();
+        let h_m1 = (1080u32 - 1).to_le_bytes();
+        vp8x[24..27].copy_from_slice(&w_m1[..3]);
+        vp8x[27..30].copy_from_slice(&h_m1[..3]);
+        assert_eq!(parse_webp_dimensions(&vp8x), Some((1920, 1080)));
+
+        // WebP VP8 (640x480)
+        let mut vp8 = vec![0u8; 30];
+        vp8[0..4].copy_from_slice(b"RIFF");
+        vp8[8..12].copy_from_slice(b"WEBP");
+        vp8[12..16].copy_from_slice(b"VP8 ");
+        vp8[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+        vp8[26..28].copy_from_slice(&640u16.to_le_bytes());
+        vp8[28..30].copy_from_slice(&480u16.to_le_bytes());
+        assert_eq!(parse_webp_dimensions(&vp8), Some((640, 480)));
+
+        // WebP VP8L (800x600)
+        let mut vp8l = vec![0u8; 30];
+        vp8l[0..4].copy_from_slice(b"RIFF");
+        vp8l[8..12].copy_from_slice(b"WEBP");
+        vp8l[12..16].copy_from_slice(b"VP8L");
+        vp8l[20] = 0x2F;
+        let bits = (800u32 - 1) | ((600u32 - 1) << 14);
+        vp8l[21..25].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(parse_webp_dimensions(&vp8l), Some((800, 600)));
+
+        // Corrupt bytes return None
+        assert_eq!(parse_png_dimensions(b"not an image"), None);
+        assert_eq!(parse_gif_dimensions(b"not an image"), None);
+        assert_eq!(parse_jpeg_dimensions(b"not an image"), None);
+        assert_eq!(parse_webp_dimensions(b"not an image"), None);
+
+        // fit_within preserves aspect ratio and never upscales small images
+        let (w, h) = fit_within(1600, 900, 260.0, 200.0);
+        assert!((w - 260.0).abs() < 0.01 && (h - 146.25).abs() < 0.01, "{w}x{h}");
+        let (w, h) = fit_within(600, 1200, 260.0, 200.0);
+        assert!((w - 100.0).abs() < 0.01 && (h - 200.0).abs() < 0.01, "{w}x{h}");
+        let (w, h) = fit_within(120, 80, 260.0, 200.0);
+        assert_eq!((w, h), (120.0, 80.0));
     }
 }

@@ -11,6 +11,7 @@ pub const ICON_OPENCODE: &str = "icons/opencode.svg";
 pub const ICON_MEETING: &str = "icons/meeting.svg";
 pub const ICON_ASSISTANT: &str = "icons/assistant.svg";
 pub const ICON_SETTINGS: &str = "icons/settings.svg";
+pub const ICON_USAGE: &str = "icons/usage.svg";
 pub const ICON_SPLIT_RIGHT: &str = "icons/split_right.svg";
 pub const ICON_SPLIT_DOWN: &str = "icons/split_down.svg";
 pub const ICON_CLOSE_PANE: &str = "icons/close_pane.svg";
@@ -104,6 +105,13 @@ const SVG_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
   <circle cx="8" cy="8" r="4.9" stroke="currentColor" stroke-width="1.2"/>
 </svg>"#;
 
+// Usage / quota gauge dial icon for sidebar footer
+const SVG_USAGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M2.63 12.3A6.2 6.2 0 1 1 13.37 12.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+  <path d="M8 9.2L11.1 6.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+  <circle cx="8" cy="9.2" r="1.2" fill="currentColor"/>
+</svg>"#;
+
 // Split Right (side-by-side columns, Rex / iTerm2 style)
 const SVG_SPLIT_RIGHT: &[u8] =
     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
@@ -162,6 +170,7 @@ impl AssetSource for EmbeddedAssets {
             ICON_MEETING => Some(SVG_MEETING),
             ICON_ASSISTANT => Some(SVG_ASSISTANT),
             ICON_SETTINGS => Some(SVG_SETTINGS),
+            ICON_USAGE => Some(SVG_USAGE),
             ICON_SPLIT_RIGHT => Some(SVG_SPLIT_RIGHT),
             ICON_SPLIT_DOWN => Some(SVG_SPLIT_DOWN),
             ICON_CLOSE_PANE => Some(SVG_CLOSE_PANE),
@@ -185,6 +194,7 @@ impl AssetSource for EmbeddedAssets {
             ICON_MEETING,
             ICON_ASSISTANT,
             ICON_SETTINGS,
+            ICON_USAGE,
             ICON_SPLIT_RIGHT,
             ICON_SPLIT_DOWN,
             ICON_CLOSE_PANE,
@@ -218,6 +228,7 @@ mod tests {
             ICON_MEETING,
             ICON_ASSISTANT,
             ICON_SETTINGS,
+            ICON_USAGE,
             ICON_SPLIT_RIGHT,
             ICON_SPLIT_DOWN,
             ICON_CLOSE_PANE,

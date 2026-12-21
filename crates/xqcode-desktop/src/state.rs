@@ -185,6 +185,18 @@ pub enum PaneView {
     NewAgent,
 }
 
+#[derive(Debug, Clone)]
+pub struct NewAgentPaneState {
+    pub mode: SessionMode,
+    pub launch_as_orchestrator: bool,
+    pub project: Option<String>,
+    pub provider: AgentKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+    pub composer_text: String,
+    pub composer_attachments: Vec<DraftAttachment>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SplitNode {
     Leaf {
@@ -631,6 +643,15 @@ impl ModelOption {
             &[]
         } else if !self.effort_levels.is_empty() {
             &self.effort_levels
+        } else if self.provider == AgentKind::Agy {
+            // Never fabricate an unadvertised `Max` effort for Agy (for example if an older
+            // `xqcd` daemon omitted `effort_levels` from `list_providers`).
+            &[
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::XHigh,
+            ]
         } else {
             EffortLevel::all()
         }
@@ -687,6 +708,18 @@ pub fn default_model_catalog() -> Vec<ModelOption> {
         ModelOption {
             id: "gemini-4-hydrogen".into(),
             label: "Gemini 4 Hydrogen".into(),
+            provider: AgentKind::Agy,
+            supports_effort: true,
+            effort_levels: vec![
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::XHigh,
+            ],
+        },
+        ModelOption {
+            id: "gemini-helium".into(),
+            label: "Gemini Helium".into(),
             provider: AgentKind::Agy,
             supports_effort: true,
             effort_levels: vec![
@@ -791,6 +824,13 @@ pub fn default_model_catalog() -> Vec<ModelOption> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEffortSubmenu {
+    pub row_key: String,
+    pub provider: AgentKind,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuTarget {
     Thread(SessionId),
     HeaderActions(SessionId),
@@ -855,6 +895,7 @@ pub struct WorkspaceState {
     pub workspace_path: String,
     pub projects: Vec<ProjectEntry>,
     pub daemon_connected: bool,
+    pub daemon_protocol_version: Option<u32>,
     pub active_transport: RemoteTransport,
     pub remotes: Vec<RemoteHostConfig>,
     pub sessions: Vec<SessionInfo>,
@@ -867,6 +908,7 @@ pub struct WorkspaceState {
     pub streaming_thought: HashMap<SessionId, String>,
     pub streaming_reply: HashMap<SessionId, String>,
     pub expanded_tool_groups: HashSet<Uuid>,
+    pub expanded_tool_steps: HashSet<Uuid>,
     pub pending_interactions: HashMap<SessionId, PendingInteraction>,
     pub plan_expanded_overrides: HashMap<SessionId, bool>,
     pub interaction_text_drafts: HashMap<SessionId, String>,
@@ -890,12 +932,15 @@ pub struct WorkspaceState {
     pub center_view: CenterView,
     pub split_root: SplitNode,
     pub focused_pane_id: PaneId,
+    pub new_agent_panes: HashMap<PaneId, NewAgentPaneState>,
     pub settings_tab: SettingsTab,
     pub models: Vec<ModelOption>,
     pub selected_model_id: String,
     pub selected_effort: EffortLevel,
     pub model_menu_open: bool,
+    pub model_effort_submenu: Option<ModelEffortSubmenu>,
     pub project_menu_open: bool,
+    pub usage_popover_open: bool,
     pub new_agent_project: Option<String>,
     pub context_menu: Option<SidebarContextMenu>,
     pub swarms: Vec<SwarmRun>,
@@ -993,11 +1038,26 @@ impl WorkspaceState {
         let skills = Vec::new();
         let initial_new_agent_project = Some(resolved_workspace.clone());
         let initial_pane_id = PaneId::new();
+        let mut new_agent_panes = HashMap::new();
+        new_agent_panes.insert(
+            initial_pane_id,
+            NewAgentPaneState {
+                mode: SessionMode::Gui,
+                launch_as_orchestrator: false,
+                project: initial_new_agent_project.clone(),
+                provider: AgentKind::Agy,
+                model_id: "gemini-4-neon".to_string(),
+                effort: EffortLevel::High,
+                composer_text: String::new(),
+                composer_attachments: Vec::new(),
+            },
+        );
 
         Self {
             workspace_path: resolved_workspace,
             projects,
             daemon_connected: false,
+            daemon_protocol_version: None,
             active_transport: RemoteTransport::Local,
             remotes: Vec::new(),
             sessions: Vec::new(),
@@ -1010,6 +1070,7 @@ impl WorkspaceState {
             streaming_thought: HashMap::new(),
             streaming_reply: HashMap::new(),
             expanded_tool_groups: HashSet::new(),
+            expanded_tool_steps: HashSet::new(),
             pending_interactions: HashMap::new(),
             plan_expanded_overrides: HashMap::new(),
             interaction_text_drafts: HashMap::new(),
@@ -1037,12 +1098,15 @@ impl WorkspaceState {
                 show_new_agent: true,
             },
             focused_pane_id: initial_pane_id,
+            new_agent_panes,
             settings_tab: SettingsTab::General,
             models: default_model_catalog(),
             selected_model_id: "gemini-4-neon".to_string(),
             selected_effort: EffortLevel::High,
             model_menu_open: false,
+            model_effort_submenu: None,
             project_menu_open: false,
+            usage_popover_open: false,
             new_agent_project: initial_new_agent_project,
             context_menu: None,
             swarms: Vec::new(),
@@ -1181,6 +1245,18 @@ impl WorkspaceState {
             == Some(normalized.as_str())
         {
             self.new_agent_project = self.projects.first().map(|p| p.path.clone());
+        }
+        let fallback_project = self.projects.first().map(|p| p.path.clone());
+        for pane_state in self.new_agent_panes.values_mut() {
+            if pane_state
+                .project
+                .as_deref()
+                .map(normalize_project_path)
+                .as_deref()
+                == Some(normalized.as_str())
+            {
+                pane_state.project = fallback_project.clone();
+            }
         }
 
         self.maybe_persist_projects();
@@ -2366,6 +2442,104 @@ impl WorkspaceState {
             .unwrap_or((1.0, 1.0))
     }
 
+    fn default_new_agent_pane_state(
+        &self,
+        project: Option<String>,
+        mode: SessionMode,
+    ) -> NewAgentPaneState {
+        let provider = if self.selected_provider == AgentKind::Shell {
+            AgentKind::Agy
+        } else {
+            self.selected_provider
+        };
+        NewAgentPaneState {
+            mode,
+            launch_as_orchestrator: false,
+            project,
+            provider,
+            model_id: self.selected_model_id.clone(),
+            effort: self.selected_effort,
+            composer_text: String::new(),
+            composer_attachments: Vec::new(),
+        }
+    }
+
+    pub fn new_agent_pane(&self, pane_id: PaneId) -> Option<&NewAgentPaneState> {
+        self.new_agent_panes.get(&pane_id)
+    }
+
+    pub fn ensure_new_agent_pane(&mut self, pane_id: PaneId) -> &mut NewAgentPaneState {
+        if !self.new_agent_panes.contains_key(&pane_id) {
+            let defaults =
+                self.default_new_agent_pane_state(self.new_agent_project.clone(), SessionMode::Gui);
+            self.new_agent_panes.insert(pane_id, defaults);
+        }
+        self.new_agent_panes
+            .get_mut(&pane_id)
+            .expect("new_agent_panes entry must exist")
+    }
+
+    fn sync_mirror_from_new_agent_pane(&mut self, pane_id: PaneId) {
+        let Some(pane) = self.new_agent_panes.get(&pane_id).cloned() else {
+            return;
+        };
+        self.new_session_mode = pane.mode;
+        self.launch_as_orchestrator = pane.launch_as_orchestrator;
+        self.new_agent_project = pane.project;
+        self.selected_provider = pane.provider;
+        self.selected_model_id = pane.model_id;
+        self.selected_effort = pane.effort;
+    }
+
+    fn sync_focused_new_agent_pane_model(&mut self) {
+        let focused = self.focused_pane_id;
+        if self.selected_session_id.is_none()
+            && matches!(self.pane_view(focused), PaneView::NewAgent)
+        {
+            let provider = self.selected_provider;
+            let model_id = self.selected_model_id.clone();
+            let effort = self.selected_effort;
+            let pane = self.ensure_new_agent_pane(focused);
+            pane.provider = provider;
+            pane.model_id = model_id;
+            pane.effort = effort;
+        }
+    }
+
+    pub fn set_new_agent_mode(&mut self, mode: SessionMode) {
+        self.ensure_valid_focus();
+        self.new_session_mode = mode;
+        if mode == SessionMode::Terminal {
+            self.launch_as_orchestrator = false;
+        }
+        let focused = self.focused_pane_id;
+        if matches!(self.pane_view(focused), PaneView::NewAgent) {
+            let pane = self.ensure_new_agent_pane(focused);
+            pane.mode = mode;
+            if mode == SessionMode::Terminal {
+                pane.launch_as_orchestrator = false;
+            }
+        }
+    }
+
+    pub fn set_new_agent_orchestrator(&mut self, enabled: bool) {
+        self.ensure_valid_focus();
+        self.new_session_mode = SessionMode::Gui;
+        self.launch_as_orchestrator = enabled;
+        let focused = self.focused_pane_id;
+        if matches!(self.pane_view(focused), PaneView::NewAgent) {
+            let pane = self.ensure_new_agent_pane(focused);
+            pane.mode = SessionMode::Gui;
+            pane.launch_as_orchestrator = enabled;
+        }
+    }
+
+    fn remove_new_agent_pane_state(&mut self, pane_id: PaneId) {
+        if let Some(removed) = self.new_agent_panes.remove(&pane_id) {
+            cleanup_temp_draft_attachments(removed.composer_attachments);
+        }
+    }
+
     pub fn focus_pane(&mut self, pane_id: PaneId) {
         let Some((leaf_sid, show_new)) = self.split_root.find_leaf(pane_id) else {
             return;
@@ -2375,13 +2549,20 @@ impl WorkspaceState {
         } else {
             leaf_sid.filter(|id| self.sessions.iter().any(|s| s.id == *id))
         };
-        if self.selected_session_id != effective_sid {
+        let pane_changed = self.focused_pane_id != pane_id;
+        let session_changed = self.selected_session_id != effective_sid;
+        if pane_changed || session_changed {
             self.save_current_composer_draft();
+            self.focused_pane_id = pane_id;
+            self.selected_session_id = effective_sid;
             self.restore_composer_draft(effective_sid);
-            self.status_banner = None;
+            if session_changed {
+                self.status_banner = None;
+            }
+        } else {
+            self.focused_pane_id = pane_id;
+            self.selected_session_id = effective_sid;
         }
-        self.focused_pane_id = pane_id;
-        self.selected_session_id = effective_sid;
         if self.center_view != CenterView::Settings {
             self.center_view = if effective_sid.is_some() {
                 CenterView::Session
@@ -2392,6 +2573,9 @@ impl WorkspaceState {
         if let Some(sid) = effective_sid {
             self.ensure_terminal_for_session(sid);
             self.sync_model_selection_from_session(sid);
+        } else {
+            self.ensure_new_agent_pane(pane_id);
+            self.sync_mirror_from_new_agent_pane(pane_id);
         }
     }
 
@@ -2419,6 +2603,11 @@ impl WorkspaceState {
         let valid_sid = session_id.filter(|id| self.sessions.iter().any(|s| s.id == *id));
         let split_ok = self.split_root.split_leaf(target, axis, new_id, valid_sid);
         debug_assert!(split_ok);
+        if valid_sid.is_none() {
+            let defaults =
+                self.default_new_agent_pane_state(self.new_agent_project.clone(), SessionMode::Gui);
+            self.new_agent_panes.insert(new_id, defaults);
+        }
         if self.center_view == CenterView::Settings {
             self.center_view = if valid_sid.is_some() {
                 CenterView::Session
@@ -2473,6 +2662,7 @@ impl WorkspaceState {
                 self.focus_pane(next_id);
             }
         }
+        self.remove_new_agent_pane_state(pane_id);
         self.close_popovers();
         true
     }
@@ -2484,15 +2674,20 @@ impl WorkspaceState {
     pub fn open_new_agent(&mut self, project: Option<String>, mode: SessionMode) {
         self.save_current_composer_draft();
         self.ensure_valid_focus();
-        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(self.focused_pane_id) {
+        let focused = self.focused_pane_id;
+        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(focused) {
             *leaf_sid = None;
             *show_new = true;
         }
-        self.selected_session_id = None;
-        self.new_session_mode = mode;
-        self.new_agent_project = project
+        let normalized_project = project
             .map(|p| normalize_project_path(&p))
             .filter(|p| is_usable_workspace_path(p));
+        let fresh = self.default_new_agent_pane_state(normalized_project.clone(), mode);
+        if let Some(prev) = self.new_agent_panes.insert(focused, fresh) {
+            cleanup_temp_draft_attachments(prev.composer_attachments);
+        }
+        self.selected_session_id = None;
+        self.sync_mirror_from_new_agent_pane(focused);
         if let Some(ref p) = self.new_agent_project {
             self.add_or_select_project(p.clone());
         }
@@ -2540,6 +2735,14 @@ impl WorkspaceState {
             .iter()
             .filter(|m| m.provider == provider)
             .collect()
+    }
+
+    pub fn available_efforts_for(&self, provider: AgentKind, model_id: &str) -> &[EffortLevel] {
+        self.models
+            .iter()
+            .find(|m| m.provider == provider && m.id == model_id)
+            .map(ModelOption::available_efforts)
+            .unwrap_or(&[])
     }
 
     pub fn available_efforts(&self) -> &[EffortLevel] {
@@ -2714,6 +2917,38 @@ impl WorkspaceState {
         }
     }
 
+    pub fn resolve_display_model_and_effort_for_new_agent_pane(
+        &self,
+        pane_id: PaneId,
+    ) -> (String, Option<&'static str>) {
+        let Some(pane) = self.new_agent_panes.get(&pane_id) else {
+            return self.resolve_display_model_and_effort(None);
+        };
+        let opt = self
+            .models
+            .iter()
+            .find(|m| m.provider == pane.provider && m.id == pane.model_id)
+            .or_else(|| self.models.iter().find(|m| m.provider == pane.provider));
+        if let Some(opt) = opt {
+            (
+                opt.label.clone(),
+                pane.effort
+                    .clamp_to(opt.available_efforts())
+                    .map(EffortLevel::label),
+            )
+        } else {
+            (theme::provider_short(pane.provider).to_string(), None)
+        }
+    }
+
+    pub fn format_composer_model_label_for_new_agent_pane(&self, pane_id: PaneId) -> String {
+        let (label, effort) = self.resolve_display_model_and_effort_for_new_agent_pane(pane_id);
+        match effort {
+            Some(eff) => format!("{label} · {eff}"),
+            None => label,
+        }
+    }
+
     pub fn focused_session(&self) -> Option<&SessionInfo> {
         if self.center_view != CenterView::Session {
             return None;
@@ -2801,6 +3036,7 @@ impl WorkspaceState {
                     == ModelPolicyConfig::base_model_id(model_id)
             {
                 self.sync_model_for_provider();
+                self.sync_focused_new_agent_pane_model();
             }
         }
         self.save_preferences();
@@ -2841,38 +3077,102 @@ impl WorkspaceState {
     }
 
     pub fn select_model(&mut self, provider: AgentKind, model_id: String) {
+        self.apply_model_selection(provider, model_id, None);
+    }
+
+    pub fn select_model_with_effort(
+        &mut self,
+        provider: AgentKind,
+        model_id: String,
+        effort: EffortLevel,
+    ) {
+        self.apply_model_selection(provider, model_id, Some(effort));
+    }
+
+    fn apply_model_selection(
+        &mut self,
+        provider: AgentKind,
+        model_id: String,
+        preferred_effort: Option<EffortLevel>,
+    ) {
         if self.is_model_hidden(provider, &model_id) {
             self.status_banner = Some(format!(
                 "Model `{model_id}` on {} is disabled in Settings → Models.",
                 provider.display_name()
             ));
             self.model_menu_open = false;
+            self.model_effort_submenu = None;
             return;
         }
         self.selected_provider = provider;
         self.selected_model_id = model_id.clone();
         self.provider_user_selected = true;
         self.model_menu_open = false;
-        self.clamp_selected_effort();
+        self.model_effort_submenu = None;
+        if let Some(effort) = preferred_effort {
+            let allowed = self.available_efforts_for(provider, &model_id);
+            if let Some(clamped) = effort.clamp_to(allowed) {
+                self.selected_effort = clamped;
+            }
+        } else {
+            self.clamp_selected_effort();
+        }
 
         let key = Self::model_key(provider, &model_id);
         self.model_prefs.recent_models.retain(|k| k != &key);
         self.model_prefs.recent_models.insert(0, key);
         self.model_prefs.recent_models.truncate(12);
+        self.sync_focused_new_agent_pane_model();
         self.save_preferences();
+    }
+
+    pub fn open_model_effort_submenu(
+        &mut self,
+        row_key: String,
+        provider: AgentKind,
+        model_id: String,
+    ) {
+        if self.available_efforts_for(provider, &model_id).is_empty() {
+            self.model_effort_submenu = None;
+            return;
+        }
+        self.model_effort_submenu = Some(ModelEffortSubmenu {
+            row_key,
+            provider,
+            model_id,
+        });
+    }
+
+    pub fn is_daemon_outdated(&self) -> bool {
+        self.daemon_connected
+            && self
+                .daemon_protocol_version
+                .is_some_and(|v| v < xqcode_proto::DAEMON_PROTOCOL_VERSION)
+    }
+
+    pub fn close_model_effort_submenu(&mut self) {
+        self.model_effort_submenu = None;
     }
 
     pub fn set_effort(&mut self, effort: EffortLevel) {
         let allowed = self.available_efforts();
         if let Some(clamped) = effort.clamp_to(allowed) {
             self.selected_effort = clamped;
+            self.sync_focused_new_agent_pane_model();
         }
     }
 
     pub fn set_new_agent_project(&mut self, project: Option<String>) {
-        self.new_agent_project = project
+        self.ensure_valid_focus();
+        let normalized = project
             .map(|p| normalize_project_path(&p))
             .filter(|p| is_usable_workspace_path(p));
+        self.new_agent_project = normalized.clone();
+        let focused = self.focused_pane_id;
+        if matches!(self.pane_view(focused), PaneView::NewAgent) {
+            let pane = self.ensure_new_agent_pane(focused);
+            pane.project = normalized;
+        }
         if let Some(ref p) = self.new_agent_project {
             self.add_or_select_project(p.clone());
         }
@@ -2885,15 +3185,26 @@ impl WorkspaceState {
             .unwrap_or_else(default_home_workspace)
     }
 
+    pub fn resolved_new_agent_workspace_for_pane(&self, pane_id: PaneId) -> String {
+        self.new_agent_panes
+            .get(&pane_id)
+            .map(|p| p.project.clone())
+            .unwrap_or_else(|| self.new_agent_project.clone())
+            .unwrap_or_else(default_home_workspace)
+    }
+
     pub fn open_context_menu(&mut self, x: f32, y: f32, target: ContextMenuTarget) {
         self.model_menu_open = false;
+        self.model_effort_submenu = None;
         self.project_menu_open = false;
         self.context_menu = Some(SidebarContextMenu { x, y, target });
     }
 
     pub fn close_popovers(&mut self) {
         self.model_menu_open = false;
+        self.model_effort_submenu = None;
         self.project_menu_open = false;
+        self.usage_popover_open = false;
         self.context_menu = None;
     }
 
@@ -2956,6 +3267,12 @@ impl WorkspaceState {
             if p.models.is_empty() {
                 continue;
             }
+            let prev_efforts: HashMap<String, Vec<EffortLevel>> = self
+                .models
+                .iter()
+                .filter(|m| m.provider == p.agent && !m.effort_levels.is_empty())
+                .map(|m| (m.id.clone(), m.effort_levels.clone()))
+                .collect();
             let first_idx = self
                 .models
                 .iter()
@@ -2966,7 +3283,13 @@ impl WorkspaceState {
                 .models
                 .iter()
                 .map(|m| {
-                    let effort_levels = parse_effort_levels(&m.effort_levels);
+                    let mut effort_levels = parse_effort_levels(&m.effort_levels);
+                    if effort_levels.is_empty()
+                        && m.supports_effort
+                        && let Some(prev) = prev_efforts.get(&m.id)
+                    {
+                        effort_levels = prev.clone();
+                    }
                     let supports_effort = m.supports_effort || !effort_levels.is_empty();
                     ModelOption {
                         id: m.id.clone(),
@@ -3019,6 +3342,16 @@ impl WorkspaceState {
 
     pub fn is_tool_group_expanded(&self, id: Uuid) -> bool {
         self.expanded_tool_groups.contains(&id)
+    }
+
+    pub fn toggle_tool_step(&mut self, id: Uuid) {
+        if !self.expanded_tool_steps.remove(&id) {
+            self.expanded_tool_steps.insert(id);
+        }
+    }
+
+    pub fn is_tool_step_expanded(&self, id: Uuid) -> bool {
+        self.expanded_tool_steps.contains(&id)
     }
 
     // -------------------------------------------------------------------------
@@ -3578,18 +3911,32 @@ impl WorkspaceState {
             } else {
                 self.composer_attachment_drafts.insert(prev_id, attachments);
             }
+        } else if matches!(self.pane_view(self.focused_pane_id), PaneView::NewAgent) {
+            let focused = self.focused_pane_id;
+            let pane = self.ensure_new_agent_pane(focused);
+            pane.composer_text = draft;
+            let prev_attachments = std::mem::replace(&mut pane.composer_attachments, attachments);
+            cleanup_temp_draft_attachments(prev_attachments);
         } else {
             cleanup_temp_draft_attachments(attachments);
         }
     }
 
     fn restore_composer_draft(&mut self, id: Option<SessionId>) {
-        self.composer_text = id
-            .and_then(|sid| self.composer_drafts.get(&sid).cloned())
-            .unwrap_or_default();
-        self.composer_attachments = id
-            .and_then(|sid| self.composer_attachment_drafts.get(&sid).cloned())
-            .unwrap_or_default();
+        if let Some(sid) = id {
+            self.composer_text = self.composer_drafts.get(&sid).cloned().unwrap_or_default();
+            self.composer_attachments = self
+                .composer_attachment_drafts
+                .get(&sid)
+                .cloned()
+                .unwrap_or_default();
+        } else if let Some(pane) = self.new_agent_panes.get(&self.focused_pane_id) {
+            self.composer_text = pane.composer_text.clone();
+            self.composer_attachments = pane.composer_attachments.clone();
+        } else {
+            self.composer_text.clear();
+            self.composer_attachments.clear();
+        }
         self.composer_attachment_error = None;
         let len = self.composer_text.len();
         self.composer_selection = len..len;
@@ -3645,14 +3992,20 @@ impl WorkspaceState {
 
     pub fn select_session(&mut self, id: SessionId) {
         self.ensure_valid_focus();
-        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(self.focused_pane_id) {
-            *leaf_sid = Some(id);
-            *show_new = false;
-        }
+        let prev_pane_id = self.focused_pane_id;
+        let prev_was_new_agent = self.selected_session_id.is_none()
+            && matches!(self.pane_view(prev_pane_id), PaneView::NewAgent);
         if self.selected_session_id != Some(id) {
             self.save_current_composer_draft();
             self.restore_composer_draft(Some(id));
             self.status_banner = None;
+        }
+        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(prev_pane_id) {
+            *leaf_sid = Some(id);
+            *show_new = false;
+        }
+        if prev_was_new_agent {
+            self.remove_new_agent_pane_state(prev_pane_id);
         }
         self.selected_session_id = Some(id);
         self.center_view = CenterView::Session;
@@ -3747,6 +4100,14 @@ impl WorkspaceState {
                     *show_new = next_id.is_none();
                 }
                 self.selected_session_id = next_id;
+                if next_id.is_none() {
+                    self.ensure_new_agent_pane(pane_id);
+                    if pane_id == self.focused_pane_id {
+                        self.sync_mirror_from_new_agent_pane(pane_id);
+                    }
+                } else {
+                    self.remove_new_agent_pane_state(pane_id);
+                }
                 self.restore_composer_draft(next_id);
                 if self.center_view != CenterView::Settings {
                     self.center_view = if next_id.is_some() {
@@ -3780,12 +4141,29 @@ impl WorkspaceState {
     }
 
     pub fn feed_terminal_bytes(&mut self, session_id: SessionId, bytes: &[u8]) {
+        self.feed_terminal_bytes_inner(session_id, bytes, true);
+    }
+
+    pub fn feed_live_terminal_bytes(&mut self, session_id: SessionId, bytes: &[u8]) {
+        self.feed_terminal_bytes_inner(session_id, bytes, false);
+    }
+
+    fn feed_terminal_bytes_inner(
+        &mut self,
+        session_id: SessionId,
+        bytes: &[u8],
+        discard_pty_writes: bool,
+    ) {
         let osc_events = {
             let term = self
                 .terminals
                 .entry(session_id)
                 .or_insert_with(|| TerminalPaneState::new(96, 26));
-            term.feed_bytes(bytes)
+            let events = term.feed_bytes(bytes);
+            if discard_pty_writes {
+                let _ = term.take_pty_writes();
+            }
+            events
         };
         if !osc_events.is_empty()
             && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
@@ -3833,12 +4211,14 @@ impl WorkspaceState {
         self.selected_provider = list[(idx + 1) % list.len()];
         self.provider_user_selected = true;
         self.sync_model_for_provider();
+        self.sync_focused_new_agent_pane_model();
     }
 
     pub fn set_provider(&mut self, agent: AgentKind) {
         self.selected_provider = agent;
         self.provider_user_selected = true;
         self.sync_model_for_provider();
+        self.sync_focused_new_agent_pane_model();
     }
 
     pub fn set_transport(&mut self, transport: RemoteTransport) {
@@ -3846,9 +4226,16 @@ impl WorkspaceState {
         self.active_transport = transport;
         let next_id = self.visible_sessions().first().map(|s| s.id);
         self.ensure_valid_focus();
-        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(self.focused_pane_id) {
+        let focused = self.focused_pane_id;
+        if let Some((leaf_sid, show_new)) = self.split_root.find_leaf_mut(focused) {
             *leaf_sid = next_id;
             *show_new = next_id.is_none();
+        }
+        if next_id.is_none() {
+            self.ensure_new_agent_pane(focused);
+            self.sync_mirror_from_new_agent_pane(focused);
+        } else {
+            self.remove_new_agent_pane_state(focused);
         }
         self.selected_session_id = next_id;
         self.restore_composer_draft(next_id);
@@ -4130,6 +4517,9 @@ impl WorkspaceState {
         match note {
             BridgeNotification::ConnectionChanged(connected) => {
                 self.daemon_connected = connected;
+                if !connected {
+                    self.daemon_protocol_version = None;
+                }
                 self.status_banner = if connected {
                     None
                 } else {
@@ -4169,6 +4559,11 @@ impl WorkspaceState {
                         {
                             *leaf_sid = visible_ids.first().copied();
                             *leaf_show_new = leaf_sid.is_none();
+                            if *leaf_show_new {
+                                self.ensure_new_agent_pane(pane_id);
+                            } else {
+                                self.remove_new_agent_pane_state(pane_id);
+                            }
                         }
                     }
                 }
@@ -4255,6 +4650,13 @@ impl WorkspaceState {
                 self.remotes = remotes;
             }
             BridgeNotification::DaemonStatusLoaded(info) => {
+                self.daemon_protocol_version = Some(info.protocol_version);
+                if info.protocol_version < xqcode_proto::DAEMON_PROTOCOL_VERSION {
+                    self.status_banner = Some(
+                        "Connected to an outdated xqcd daemon (missing attachments & exact model effort levels). Use Quit Completely (App + Daemon) and relaunch xQcode."
+                            .to_string(),
+                    );
+                }
                 self.merge_live_provider_models(&info.providers);
                 self.providers = info.providers;
                 self.auto_pick_installed_provider();
@@ -4452,7 +4854,7 @@ impl WorkspaceState {
             } => {
                 self.hydrated_terminals.insert(session_id);
                 if let Ok(bytes) = BASE64.decode(&data_b64) {
-                    self.feed_terminal_bytes(session_id, &bytes);
+                    self.feed_live_terminal_bytes(session_id, &bytes);
                 }
             }
             DaemonEvent::QuotaRetryScheduled {
@@ -5075,6 +5477,41 @@ pub fn summarize_tool_call_args(
     content: &str,
     metadata: Option<&serde_json::Value>,
 ) -> Option<String> {
+    summarize_tool_call_args_in_workspace(name, content, metadata, None)
+}
+
+/// Like [`summarize_tool_call_args`], but shortens absolute paths inside `workspace_path` and
+/// appends `:start-end` line ranges for file tools (e.g. `Cargo.toml:1-5`).
+pub fn summarize_tool_call_args_in_workspace(
+    name: &str,
+    content: &str,
+    metadata: Option<&serde_json::Value>,
+    workspace_path: Option<&str>,
+) -> Option<String> {
+    summarize_tool_call_args_with_limit(name, content, metadata, workspace_path, Some(110))
+}
+
+/// Returns the full unwrapped single-line summary for an expanded tool step with no ellipsis truncation.
+pub fn full_tool_call_summary_in_workspace(
+    name: &str,
+    content: &str,
+    metadata: Option<&serde_json::Value>,
+    workspace_path: Option<&str>,
+) -> Option<String> {
+    summarize_tool_call_args_with_limit(name, content, metadata, workspace_path, None)
+}
+
+fn summarize_tool_call_args_with_limit(
+    name: &str,
+    content: &str,
+    metadata: Option<&serde_json::Value>,
+    workspace_path: Option<&str>,
+    max_chars: Option<usize>,
+) -> Option<String> {
+    let maybe_trunc = |s: &str| match max_chars {
+        Some(limit) => truncate_single_line(s, limit),
+        None => s.to_string(),
+    };
     let parsed_owned;
     let obj = if let Some(m) = metadata.and_then(|v| v.as_object()) {
         m
@@ -5104,10 +5541,16 @@ pub fn summarize_tool_call_args(
         });
     }
 
+    for key in ["CommandLine", "command", "cmd"] {
+        if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+            let compact = val.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !compact.is_empty() {
+                return Some(maybe_trunc(&compact));
+            }
+        }
+    }
+
     for key in [
-        "CommandLine",
-        "command",
-        "cmd",
         "TargetFile",
         "Path",
         "path",
@@ -5115,6 +5558,19 @@ pub fn summarize_tool_call_args(
         "AbsolutePath",
         "SearchPath",
         "DirectoryPath",
+    ] {
+        if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let short = relativize_to_workspace(trimmed, workspace_path);
+                let line_suffix = format_line_range_suffix(obj);
+                let formatted = format!("{short}{line_suffix}");
+                return Some(maybe_trunc(&formatted));
+            }
+        }
+    }
+
+    for key in [
         "Query",
         "query",
         "url",
@@ -5128,7 +5584,7 @@ pub fn summarize_tool_call_args(
         if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
             let compact = val.split_whitespace().collect::<Vec<_>>().join(" ");
             if !compact.is_empty() {
-                return Some(truncate_single_line(&compact, 110));
+                return Some(maybe_trunc(&compact));
             }
         }
     }
@@ -5142,10 +5598,128 @@ pub fn summarize_tool_call_args(
             _ => continue,
         };
         if !preview.is_empty() {
-            return Some(truncate_single_line(&format!("{k}: {preview}"), 110));
+            return Some(maybe_trunc(&format!("{k}: {preview}")));
         }
     }
     None
+}
+
+/// Returns an optional expandable args body for a tool step, omitting redundant JSON when the
+/// single-line header summary already tells the full story (e.g. `read_file Cargo.toml:1-5`).
+pub fn tool_call_detail_body(
+    name: &str,
+    content: &str,
+    metadata: Option<&serde_json::Value>,
+    has_summary: bool,
+) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "read_file"
+            | "view_file"
+            | "read"
+            | "list_dir"
+            | "find_by_name"
+            | "update_steps"
+            | "update_plan"
+            | "todowrite"
+            | "todo_write"
+            | "write_todos"
+    ) && has_summary
+    {
+        return None;
+    }
+
+    let parsed_owned;
+    let obj = if let Some(m) = metadata.and_then(|v| v.as_object()) {
+        Some(m)
+    } else {
+        parsed_owned = serde_json::from_str::<serde_json::Value>(content).ok();
+        parsed_owned.as_ref().and_then(|v| v.as_object())
+    };
+
+    if let Some(map) = obj {
+        if map.is_empty() {
+            return None;
+        }
+        // For shell commands, show the raw command (no JSON wrapper) only when multi-line.
+        // Single-line commands already expand in full in the step header when toggled open.
+        for key in ["CommandLine", "command", "cmd"] {
+            if let Some(cmd) = map.get(key).and_then(|v| v.as_str()) {
+                let trimmed = cmd.trim();
+                if trimmed.contains('\n') {
+                    return Some(trimmed.to_string());
+                }
+                return None;
+            }
+        }
+        // For file edits/writes, omit redundant JSON when the header already names the target path.
+        if has_summary
+            && matches!(
+                lower.as_str(),
+                "edit_file"
+                    | "write_file"
+                    | "edit"
+                    | "write"
+                    | "sed_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+                    | "write_to_file"
+            )
+        {
+            return None;
+        }
+        if has_summary && map.len() <= 2 {
+            return None;
+        }
+    }
+
+    let trimmed = content.trim();
+    if is_empty_json_object_text(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn relativize_to_workspace(raw_path: &str, workspace_path: Option<&str>) -> String {
+    let Some(ws) = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/'))
+    else {
+        return raw_path.to_string();
+    };
+    if ws.is_empty() {
+        return raw_path.to_string();
+    }
+    if raw_path == ws {
+        return ".".to_string();
+    }
+    if let Some(rel) = raw_path.strip_prefix(ws).and_then(|r| r.strip_prefix('/'))
+        && !rel.is_empty()
+    {
+        return rel.to_string();
+    }
+    raw_path.to_string()
+}
+
+fn format_line_range_suffix(obj: &serde_json::Map<String, serde_json::Value>) -> String {
+    let start = obj
+        .get("StartLine")
+        .or_else(|| obj.get("start_line"))
+        .and_then(|v| v.as_u64());
+    let end = obj
+        .get("EndLine")
+        .or_else(|| obj.get("end_line"))
+        .and_then(|v| v.as_u64());
+    match (start, end) {
+        (Some(s), Some(e)) if s == e => format!(":{s}"),
+        (Some(s), Some(e)) => format!(":{s}-{e}"),
+        (Some(s), None) => format!(":{s}+"),
+        (None, Some(e)) => format!(":1-{e}"),
+        (None, None) => String::new(),
+    }
 }
 
 fn truncate_single_line(s: &str, max_chars: usize) -> String {
@@ -5766,6 +6340,155 @@ mod tests {
         assert_eq!(EffortLevel::all().len(), 5);
         assert_eq!(EffortLevel::XHigh.slug(), "xhigh");
         assert_eq!(EffortLevel::Max.label(), "Max");
+    }
+
+    #[test]
+    fn effort_submenu_and_stale_daemon_protocol_invariants() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+
+        // Default catalog includes Gemini Helium without Max.
+        let helium_efforts = state.available_efforts_for(AgentKind::Agy, "gemini-helium");
+        assert_eq!(
+            helium_efforts,
+            &[
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::XHigh,
+            ]
+        );
+
+        // Stale Agy response omitting `effort_levels` preserves existing levels and never adds Max.
+        state.merge_live_provider_models(&[ProviderStatus {
+            agent: AgentKind::Agy,
+            binary_name: "agy".into(),
+            installed: true,
+            binary_path: Some("/usr/local/bin/agy".into()),
+            version: None,
+            models: vec![
+                xqcode_proto::ProviderModelInfo {
+                    id: "gemini-helium".into(),
+                    label: "Gemini Helium".into(),
+                    supports_effort: true,
+                    effort_levels: Vec::new(),
+                },
+                xqcode_proto::ProviderModelInfo {
+                    id: "brand-new-agy-model".into(),
+                    label: "Brand New Agy".into(),
+                    supports_effort: true,
+                    effort_levels: Vec::new(),
+                },
+            ],
+        }]);
+        assert!(!state
+            .available_efforts_for(AgentKind::Agy, "gemini-helium")
+            .contains(&EffortLevel::Max));
+        assert!(!state
+            .available_efforts_for(AgentKind::Agy, "brand-new-agy-model")
+            .contains(&EffortLevel::Max));
+
+        // Selecting model + effort atomically chooses BOTH target model and effort, and closes menu/submenu.
+        state.model_menu_open = true;
+        state.open_model_effort_submenu("recent-0".into(), AgentKind::Agy, "gemini-helium".into());
+        assert!(state.model_effort_submenu.is_some());
+        state.select_model_with_effort(AgentKind::Agy, "brand-new-agy-model".into(), EffortLevel::Low);
+        assert!(!state.model_menu_open);
+        assert!(state.model_effort_submenu.is_none());
+        assert_eq!(state.selected_provider, AgentKind::Agy);
+        assert_eq!(state.selected_model_id, "brand-new-agy-model");
+        assert_eq!(state.selected_effort, EffortLevel::Low);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("brand-new-agy-model-low")
+        );
+
+        // Selecting Max on an Agy model without Max clamps cleanly to XHigh.
+        state.select_model_with_effort(AgentKind::Agy, "gemini-helium".into(), EffortLevel::Max);
+        assert_eq!(state.selected_model_id, "gemini-helium");
+        assert_eq!(state.selected_effort, EffortLevel::XHigh);
+
+        // Fixed-budget model never opens an effort submenu.
+        state.merge_live_provider_models(&[ProviderStatus {
+            agent: AgentKind::Agy,
+            binary_name: "agy".into(),
+            installed: true,
+            binary_path: Some("/usr/local/bin/agy".into()),
+            version: None,
+            models: vec![xqcode_proto::ProviderModelInfo {
+                id: "gemini-pro-orchestrator-neon".into(),
+                label: "Orchestrator (Neon)".into(),
+                supports_effort: false,
+                effort_levels: Vec::new(),
+            }],
+        }]);
+        state.open_model_effort_submenu(
+            "group-0-0".into(),
+            AgentKind::Agy,
+            "gemini-pro-orchestrator-neon".into(),
+        );
+        assert!(state.model_effort_submenu.is_none());
+
+        // Stale DaemonStatusLoaded (protocol_version = 0) raises an actionable warning banner.
+        state.status_banner = None;
+        state.apply_bridge_notification(BridgeNotification::DaemonStatusLoaded(
+            xqcode_proto::DaemonStatusInfo {
+                version: "0.1.0".into(),
+                protocol_version: 0,
+                pid: 123,
+                socket_path: "/tmp/xqcd.sock".into(),
+                artifact_server_url: None,
+                active_sessions: 0,
+                active_swarms: 0,
+                uptime_secs: 1,
+                providers: Vec::new(),
+                remotes: Vec::new(),
+            },
+        ));
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("outdated xqcd daemon")),
+            "expected stale daemon banner, got {:?}",
+            state.status_banner
+        );
+
+        // Up-to-date DaemonStatusLoaded does not raise the warning banner.
+        state.daemon_connected = true;
+        state.status_banner = None;
+        state.apply_bridge_notification(BridgeNotification::DaemonStatusLoaded(
+            xqcode_proto::DaemonStatusInfo {
+                version: "0.1.0".into(),
+                protocol_version: 0,
+                pid: 123,
+                socket_path: "/tmp/xqcd.sock".into(),
+                artifact_server_url: None,
+                active_sessions: 0,
+                active_swarms: 0,
+                uptime_secs: 1,
+                providers: Vec::new(),
+                remotes: Vec::new(),
+            },
+        ));
+        assert!(state.is_daemon_outdated());
+
+        state.status_banner = None;
+        state.apply_bridge_notification(BridgeNotification::DaemonStatusLoaded(
+            xqcode_proto::DaemonStatusInfo {
+                version: "0.1.0".into(),
+                protocol_version: xqcode_proto::DAEMON_PROTOCOL_VERSION,
+                pid: 123,
+                socket_path: "/tmp/xqcd.sock".into(),
+                artifact_server_url: None,
+                active_sessions: 0,
+                active_swarms: 0,
+                uptime_secs: 1,
+                providers: Vec::new(),
+                remotes: Vec::new(),
+            },
+        ));
+        assert!(!state.is_daemon_outdated());
+        assert!(state.status_banner.is_none());
     }
 
     #[test]
@@ -7111,6 +7834,59 @@ mod tests {
             ),
             Some("2 steps".to_string())
         );
+        assert_eq!(
+            summarize_tool_call_args_in_workspace(
+                "read_file",
+                "",
+                Some(&serde_json::json!({
+                    "Path": "/Users/jason/Documents/projects/xqc/Cargo.toml",
+                    "StartLine": 1,
+                    "EndLine": 5
+                })),
+                Some("/Users/jason/Documents/projects/xqc"),
+            ),
+            Some("Cargo.toml:1-5".to_string())
+        );
+        assert_eq!(
+            summarize_tool_call_args_in_workspace(
+                "read_file",
+                "",
+                Some(&serde_json::json!({
+                    "Path": "/Users/jason/Documents/projects/xqc/crates/xqcode-desktop/src/views.rs",
+                    "StartLine": 42,
+                    "EndLine": 42
+                })),
+                Some("/Users/jason/Documents/projects/xqc/"),
+            ),
+            Some("crates/xqcode-desktop/src/views.rs:42".to_string())
+        );
+        assert_eq!(
+            tool_call_detail_body(
+                "read_file",
+                "{\n  \"EndLine\": 5,\n  \"Path\": \"/repo/Cargo.toml\",\n  \"StartLine\": 1\n}",
+                None,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            tool_call_detail_body(
+                "run_command",
+                "{\n  \"CommandLine\": \"echo hello\"\n}",
+                None,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            tool_call_detail_body(
+                "run_command",
+                "",
+                Some(&serde_json::json!({"CommandLine": "echo line1\necho line2"})),
+                true,
+            ),
+            Some("echo line1\necho line2".to_string())
+        );
     }
 
     #[test]
@@ -7168,5 +7944,118 @@ mod tests {
             request_id: "req-1".into(),
         });
         assert!(!state.pending_interactions.contains_key(&sid));
+    }
+
+    #[test]
+    fn split_new_agent_panes_keep_independent_mode_swarm_project_model_and_draft() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/proj-a", Vec::new(), false);
+        let left_id = state.focused_pane_id;
+        state.composer_insert("draft on left");
+
+        // Split right: new pane starts in fresh Chat mode with empty draft, left keeps its draft.
+        let right_id = state.split_focused_pane(SplitAxis::Vertical, None);
+        assert_ne!(left_id, right_id);
+        assert_eq!(state.focused_pane_id, right_id);
+        assert_eq!(state.composer_text, "");
+        assert_eq!(
+            state.new_agent_pane(left_id).unwrap().composer_text,
+            "draft on left"
+        );
+        assert_eq!(state.new_agent_pane(left_id).unwrap().mode, SessionMode::Gui);
+        assert!(!state.new_agent_pane(left_id).unwrap().launch_as_orchestrator);
+        assert_eq!(
+            state.new_agent_pane(right_id).unwrap().mode,
+            SessionMode::Gui
+        );
+        assert!(!state.new_agent_pane(right_id).unwrap().launch_as_orchestrator);
+
+        // Switching right pane to Swarm + another project + another model must NOT touch left pane.
+        state.set_new_agent_orchestrator(true);
+        state.set_new_agent_project(Some("/tmp/proj-b".to_string()));
+        state.select_model_with_effort(
+            AgentKind::Claude,
+            "claude-opus-5-5".to_string(),
+            EffortLevel::Max,
+        );
+        state.composer_insert("swarm mission on right");
+
+        let right = state.new_agent_pane(right_id).unwrap();
+        assert_eq!(right.mode, SessionMode::Gui);
+        assert!(right.launch_as_orchestrator);
+        assert_eq!(right.project.as_deref(), Some("/tmp/proj-b"));
+        assert_eq!(right.provider, AgentKind::Claude);
+        assert_eq!(right.model_id, "claude-opus-5-5");
+        assert_eq!(right.effort, EffortLevel::Max);
+
+        let left = state.new_agent_pane(left_id).unwrap();
+        assert_eq!(left.mode, SessionMode::Gui);
+        assert!(!left.launch_as_orchestrator);
+        assert_eq!(left.project.as_deref(), Some("/tmp/proj-a"));
+        assert_eq!(left.provider, AgentKind::Agy);
+        assert_eq!(left.model_id, "gemini-4-neon");
+        assert_eq!(left.effort, EffortLevel::High);
+        assert_eq!(left.composer_text, "draft on left");
+
+        // Focusing left pane saves right's draft and restores left's state and mirror fields.
+        state.focus_pane(left_id);
+        assert_eq!(state.composer_text, "draft on left");
+        assert!(!state.launch_as_orchestrator);
+        assert_eq!(state.new_session_mode, SessionMode::Gui);
+        assert_eq!(state.new_agent_project.as_deref(), Some("/tmp/proj-a"));
+        assert_eq!(state.selected_provider, AgentKind::Agy);
+        assert_eq!(state.selected_model_id, "gemini-4-neon");
+        assert_eq!(
+            state.new_agent_pane(right_id).unwrap().composer_text,
+            "swarm mission on right"
+        );
+
+        // Switching left pane to Terminal leaves right pane as Swarm.
+        state.set_new_agent_mode(SessionMode::Terminal);
+        assert_eq!(state.new_session_mode, SessionMode::Terminal);
+        assert_eq!(
+            state.new_agent_pane(left_id).unwrap().mode,
+            SessionMode::Terminal
+        );
+        assert_eq!(
+            state.new_agent_pane(right_id).unwrap().mode,
+            SessionMode::Gui
+        );
+        assert!(state.new_agent_pane(right_id).unwrap().launch_as_orchestrator);
+
+        // Focusing right pane restores Swarm mirror fields and right's draft.
+        state.focus_pane(right_id);
+        assert_eq!(state.new_session_mode, SessionMode::Gui);
+        assert!(state.launch_as_orchestrator);
+        assert_eq!(state.new_agent_project.as_deref(), Some("/tmp/proj-b"));
+        assert_eq!(state.selected_provider, AgentKind::Claude);
+        assert_eq!(state.selected_model_id, "claude-opus-5-5");
+        assert_eq!(state.composer_text, "swarm mission on right");
+
+        // Closing right pane cleans up its entry and focuses left (still Terminal).
+        assert!(state.close_pane(right_id));
+        assert!(state.new_agent_pane(right_id).is_none());
+        assert_eq!(state.focused_pane_id, left_id);
+        assert_eq!(state.new_session_mode, SessionMode::Terminal);
+        assert!(!state.launch_as_orchestrator);
+        assert_eq!(state.composer_text, "draft on left");
+    }
+
+    #[test]
+    fn splitting_from_swarm_new_agent_pane_creates_fresh_chat_pane() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/xqc", Vec::new(), false);
+        let first_id = state.focused_pane_id;
+        state.set_new_agent_orchestrator(true);
+        state.composer_insert("first swarm prompt");
+
+        let second_id = state.split_focused_pane(SplitAxis::Vertical, None);
+        assert!(state.new_agent_pane(first_id).unwrap().launch_as_orchestrator);
+        assert_eq!(
+            state.new_agent_pane(first_id).unwrap().composer_text,
+            "first swarm prompt"
+        );
+        assert!(!state.new_agent_pane(second_id).unwrap().launch_as_orchestrator);
+        assert_eq!(state.new_agent_pane(second_id).unwrap().composer_text, "");
+        assert!(!state.launch_as_orchestrator);
+        assert_eq!(state.composer_text, "");
     }
 }
