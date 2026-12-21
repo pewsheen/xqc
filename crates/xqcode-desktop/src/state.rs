@@ -858,7 +858,9 @@ impl WorkspaceState {
             projects.insert(0, ProjectEntry::from_path(resolved_workspace.clone()));
         }
 
-        let skills = discover_skills(&resolved_workspace);
+        // Skills are hydrated asynchronously via `xqcd`'s `ListSkills` RPC (`SkillsLoaded`)
+        // so cold startup never blocks the macOS main UI thread on filesystem/TCC scans.
+        let skills = Vec::new();
         let initial_new_agent_project = Some(resolved_workspace.clone());
         let initial_pane_id = PaneId::new();
 
@@ -979,7 +981,7 @@ impl WorkspaceState {
             self.selected_diff_file = None;
             self.git_diff = None;
             self.diff_loading = false;
-            self.skills = discover_skills(&self.workspace_path);
+            self.skills.clear();
         }
 
         self.maybe_persist_projects();
@@ -1029,7 +1031,7 @@ impl WorkspaceState {
             self.selected_diff_file = None;
             self.git_diff = None;
             self.diff_loading = false;
-            self.skills = discover_skills(&self.workspace_path);
+            self.skills.clear();
         }
 
         if self
@@ -4499,17 +4501,8 @@ fn resolve_initial_workspace(initial: &str, recent_projects: &[ProjectEntry]) ->
     if is_usable_workspace_path(&normalized) && !is_home_dir_path(&normalized) {
         return normalized;
     }
-    if let Some(git_proj) = recent_projects
-        .iter()
-        .map(|p| normalize_project_path(&p.path))
-        .find(|p| {
-            is_usable_workspace_path(p)
-                && !is_home_dir_path(p)
-                && Path::new(p).join(".git").exists()
-        })
-    {
-        return git_proj;
-    }
+    // Pure string lookup (no synchronous filesystem stat on the main thread before window open):
+    // prefer the user's most recent non-home project over `/` or `$HOME`.
     if let Some(first) = recent_projects
         .iter()
         .map(|p| normalize_project_path(&p.path))
