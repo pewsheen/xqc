@@ -4404,8 +4404,9 @@ impl WorkspaceState {
 }
 
 fn voice_unavailable_banner(reason: &str) -> String {
+    let clean_reason = reason.replace('`', "");
     format!(
-        "Voice capture unavailable ({reason}). Install a recorder (`brew install sox` or ffmpeg) and a speech-to-text CLI (whisper-cli), then press ⌘⇧V again."
+        "Voice capture unavailable ({clean_reason}). Install a recorder (brew install sox or ffmpeg) and a speech-to-text CLI (whisper-cli), then press ⌘⇧V again."
     )
 }
 

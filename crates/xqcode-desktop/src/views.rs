@@ -3526,6 +3526,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
 
     let mut center = div()
         .id("center-pane")
+        .debug_selector(|| "center-pane".into())
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
@@ -3906,36 +3907,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
 
     // Optional dismissible notice/error bar
     if let Some(banner) = &state.status_banner {
-        center = center.child(
-            div()
-                .px_4()
-                .py_1p5()
-                .bg(rgb(theme::BG_SURFACE))
-                .border_b_1()
-                .border_color(rgb(theme::BORDER_HAIRLINE))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child(banner.clone()),
-                )
-                .child(
-                    div()
-                        .id("btn-dismiss-banner")
-                        .px_1()
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx)))
-                        .child("×"),
-                ),
-        );
+        center = center.child(render_status_banner(banner, cx));
     }
 
     // Center content: Recursive Split Tree (mixing Chat, Terminal, and New Agent panes)
@@ -3952,6 +3924,67 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                 .child(render_split_tree(app, &state.split_root, multi_pane, cx)),
         )
         .into_any_element()
+}
+
+fn render_status_banner(banner: &str, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    div()
+        .id("status-banner")
+        .debug_selector(|| "status-banner".into())
+        .w_full()
+        .min_w(px(0.))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .px_4()
+        .py_2()
+        .bg(rgb(theme::BG_SURFACE))
+        .border_b_1()
+        .border_color(rgb(theme::BORDER_HAIRLINE))
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .id("status-banner-scroll")
+                .flex_1()
+                .min_w(px(0.))
+                .max_h(px(120.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child(banner.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .id("btn-dismiss-banner")
+                .debug_selector(|| "btn-dismiss-banner".into())
+                .flex_shrink_0()
+                .w(px(22.))
+                .h(px(22.))
+                .mt(px(-2.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx)))
+                .child(
+                    svg()
+                        .path(icons::ICON_CLOSE_PANE)
+                        .size(px(11.))
+                        .flex_shrink_0()
+                        .text_color(rgb(theme::TEXT_SECONDARY)),
+                ),
+        )
 }
 
 fn render_split_tree(
@@ -5088,6 +5121,9 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
                         .child("ESC to close"),
                 ),
         )
+        .when_some(app.state.status_banner.clone(), |el, banner| {
+            el.child(render_status_banner(&banner, cx))
+        })
         .child(
             // 2-column Settings body: left nav + right content
             div()

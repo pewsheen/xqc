@@ -6393,4 +6393,52 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
             vcx.refresh().unwrap();
         }
     }
+
+    #[gpui::test]
+    fn status_banner_wraps_long_message_keeps_close_button_visible_and_dismisses(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                "/Users/jason/Documents/projects/xqc".into(),
+                false,
+                window,
+                cx,
+            );
+            app.state.status_banner = Some(
+                "Voice capture unavailable (No audio capture backend found (install sox or ffmpeg)). Install a recorder (brew install sox or ffmpeg) and a speech-to-text CLI (whisper-cli), then press ⌘⇧V again.".into(),
+            );
+            app
+        });
+        vcx.refresh().unwrap();
+
+        let center = vcx.debug_bounds("center-pane").expect("center-pane bounds");
+        let banner = vcx
+            .debug_bounds("status-banner")
+            .expect("status-banner bounds");
+        let close_btn = vcx
+            .debug_bounds("btn-dismiss-banner")
+            .expect("btn-dismiss-banner bounds");
+
+        assert!(
+            f32::from(close_btn.size.width) >= 18.0 && f32::from(close_btn.size.height) >= 18.0,
+            "close button must have a comfortable clickable hit area: {close_btn:?}"
+        );
+        assert!(
+            close_btn.right() <= center.right(),
+            "close button must stay inside center pane without clipping: close={close_btn:?}, center={center:?}"
+        );
+        assert!(
+            f32::from(banner.size.height) > 36.0,
+            "long banner text must wrap onto multiple lines instead of clipping horizontally: banner={banner:?}"
+        );
+
+        app.update(vcx, |app, cx| {
+            app.dismiss_banner(cx);
+            assert!(app.state.status_banner.is_none());
+        });
+        vcx.refresh().unwrap();
+        assert!(vcx.debug_bounds("status-banner").is_none());
+    }
 }
