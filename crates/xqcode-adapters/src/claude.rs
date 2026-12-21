@@ -1,13 +1,15 @@
 use crate::common::{
-    drain_stderr, emit_error_or_rate_limit, extract_text_content, is_explicit_rate_limit_line,
-    make_error_or_rate_limit_event, parse_retry_after_secs, parse_usage_json, read_line_lossy,
-    spawn_adapter_process,
+    MAX_INLINE_ADAPTER_IMAGE_BYTES, drain_stderr, emit_error_or_rate_limit, extract_duration_ms,
+    extract_text_content, is_explicit_rate_limit_line, make_error_or_rate_limit_event,
+    parse_plan_steps_from_tool_call, parse_retry_after_secs, parse_usage_json,
+    prompt_with_attachment_refs, read_image_attachment_base64, read_line_lossy,
+    spawn_adapter_process, unique_attachment_parent_dirs,
 };
 use crate::{AdapterRunRequest, AgentAdapter, AgentEvent};
 use async_trait::async_trait;
-use serde_json::Value;
-use std::collections::HashSet;
-use tokio::io::BufReader;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 use xqcode_proto::{AgentKind, AgentState};
 
@@ -36,15 +38,33 @@ impl ClaudeAdapter {
     }
 
     pub fn build_args(req: &AdapterRunRequest) -> Vec<String> {
-        let mut args = vec![
-            "-p".to_string(),
-            req.prompt.clone(),
-            "--output-format".to_string(),
-            "stream-json".to_string(),
-            "--verbose".to_string(),
-            "--permission-mode".to_string(),
-            "acceptEdits".to_string(),
-        ];
+        let has_inline_images = !collect_inline_images(&req.attachments).is_empty();
+        Self::build_args_with_images(req, has_inline_images)
+    }
+
+    fn build_args_with_images(req: &AdapterRunRequest, has_inline_images: bool) -> Vec<String> {
+        let mut args = if has_inline_images {
+            vec![
+                "-p".to_string(),
+                "--input-format".to_string(),
+                "stream-json".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--permission-mode".to_string(),
+                "acceptEdits".to_string(),
+            ]
+        } else {
+            vec![
+                "-p".to_string(),
+                prompt_with_attachment_refs(&req.prompt, &req.attachments),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--permission-mode".to_string(),
+                "acceptEdits".to_string(),
+            ]
+        };
         if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push("--model".to_string());
             args.push(model.to_string());
@@ -53,8 +73,51 @@ impl ClaudeAdapter {
             args.push("--resume".to_string());
             args.push(resume.to_string());
         }
+        for dir in unique_attachment_parent_dirs(&req.attachments, &req.workspace_path) {
+            args.push("--add-dir".to_string());
+            args.push(dir.to_string_lossy().into_owned());
+        }
         args
     }
+}
+
+fn collect_inline_images(attachments: &[xqcode_proto::ChatAttachment]) -> Vec<(String, String)> {
+    attachments
+        .iter()
+        .filter_map(|att| read_image_attachment_base64(att, MAX_INLINE_ADAPTER_IMAGE_BYTES))
+        .collect()
+}
+
+fn build_claude_stream_user_message(
+    prompt: &str,
+    attachments: &[xqcode_proto::ChatAttachment],
+    inline_images: &[(String, String)],
+) -> anyhow::Result<String> {
+    let mut content = Vec::with_capacity(inline_images.len() + 1);
+    for (media_type, data_b64) in inline_images {
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data_b64,
+            }
+        }));
+    }
+    content.push(json!({
+        "type": "text",
+        "text": prompt_with_attachment_refs(prompt, attachments),
+    }));
+    let payload = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    });
+    let mut line = serde_json::to_string(&payload)?;
+    line.push('\n');
+    Ok(line)
 }
 
 #[async_trait]
@@ -81,8 +144,18 @@ impl AgentAdapter for ClaudeAdapter {
         req: AdapterRunRequest,
         tx: UnboundedSender<AgentEvent>,
     ) -> anyhow::Result<()> {
-        let args = Self::build_args(&req);
-        let mut child = spawn_adapter_process(&self.binary, &args, &req, false)?;
+        let inline_images = collect_inline_images(&req.attachments);
+        let stdin_payload = if inline_images.is_empty() {
+            None
+        } else {
+            Some(build_claude_stream_user_message(
+                &req.prompt,
+                &req.attachments,
+                &inline_images,
+            )?)
+        };
+        let args = Self::build_args_with_images(&req, stdin_payload.is_some());
+        let mut child = spawn_adapter_process(&self.binary, &args, &req, stdin_payload.is_some())?;
 
         let _ = tx.send(AgentEvent::StateChanged(AgentState::Working {
             progress: None,
@@ -99,6 +172,26 @@ impl AgentAdapter for ClaudeAdapter {
             .ok_or_else(|| anyhow::anyhow!("claude stderr pipe unavailable"))?;
 
         let stderr_handle = tokio::spawn(drain_stderr(stderr));
+        let stdin_handle = if let Some(payload) = stdin_payload {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("claude stdin pipe unavailable"))?;
+            Some(tokio::spawn(async move {
+                stdin
+                    .write_all(payload.as_bytes())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed writing prompt to claude stdin: {e}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed flushing claude stdin: {e}"))?;
+                drop(stdin);
+                Ok::<(), anyhow::Error>(())
+            }))
+        } else {
+            None
+        };
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::with_capacity(4096);
         let mut seen_tokens = HashSet::new();
@@ -149,16 +242,27 @@ impl AgentAdapter for ClaudeAdapter {
         }
 
         if receiver_closed {
+            if let Some(handle) = stdin_handle {
+                handle.abort();
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Ok(());
         }
 
+        let stdin_result = match stdin_handle {
+            Some(handle) => match handle.await {
+                Ok(res) => res,
+                Err(err) => Err(anyhow::anyhow!("claude stdin writer task panicked: {err}")),
+            },
+            None => Ok(()),
+        };
         let status = child.wait().await?;
         let stderr_lines = stderr_handle.await.unwrap_or_default();
 
         if !saw_terminal {
             if status.success() {
+                stdin_result?;
                 let _ = tx.send(AgentEvent::Completed { summary: None });
             } else {
                 let detail = if stderr_lines.is_empty() {
@@ -178,6 +282,7 @@ impl AgentAdapter for ClaudeAdapter {
 struct ClaudeStreamState {
     streamed_text_delta: bool,
     streamed_thinking_delta: bool,
+    tool_use_names: HashMap<String, String>,
 }
 
 /// Pure NDJSON parser for `claude -p ... --output-format stream-json --verbose`.
@@ -262,7 +367,11 @@ fn parse_claude_ndjson_line_with_state(
                         }
                         _ => {}
                     }
-                    parse_claude_content_block(block, &mut events);
+                    parse_claude_content_block(
+                        block,
+                        state.as_deref_mut().map(|st| &mut st.tool_use_names),
+                        &mut events,
+                    );
                 }
             }
 
@@ -288,7 +397,11 @@ fn parse_claude_ndjson_line_with_state(
 
             if let Some(blocks) = content_arr {
                 for block in blocks {
-                    parse_claude_content_block(block, &mut events);
+                    parse_claude_content_block(
+                        block,
+                        state.as_deref_mut().map(|st| &mut st.tool_use_names),
+                        &mut events,
+                    );
                 }
             }
         }
@@ -367,7 +480,11 @@ fn parse_claude_ndjson_line_with_state(
     events
 }
 
-fn parse_claude_content_block(block: &Value, events: &mut Vec<AgentEvent>) {
+fn parse_claude_content_block(
+    block: &Value,
+    tool_use_names: Option<&mut HashMap<String, String>>,
+    events: &mut Vec<AgentEvent>,
+) {
     let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match block_type {
         "text" => {
@@ -393,22 +510,38 @@ fn parse_claude_content_block(block: &Value, events: &mut Vec<AgentEvent>) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("tool")
                 .to_string();
+            if let (Some(map), Some(id)) = (
+                tool_use_names,
+                block
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty()),
+            ) {
+                map.insert(id.to_string(), name.clone());
+            }
             let args = block
                 .get("input")
                 .or_else(|| block.get("args"))
                 .or_else(|| block.get("arguments"))
                 .cloned()
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            if let Some(steps) = parse_plan_steps_from_tool_call(&name, &args) {
+                events.push(AgentEvent::PlanUpdated { steps });
+            }
             events.push(AgentEvent::ToolCall { name, args });
         }
         "tool_result" => {
+            let tool_use_id = block.get("tool_use_id").and_then(|v| v.as_str());
             let name = block
                 .get("name")
                 .or_else(|| block.get("tool_name"))
-                .or_else(|| block.get("tool_use_id"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
+                .map(ToString::to_string)
+                .or_else(|| {
+                    tool_use_id.and_then(|id| tool_use_names.and_then(|map| map.get(id).cloned()))
+                })
+                .or_else(|| tool_use_id.map(ToString::to_string))
+                .unwrap_or_else(|| "tool".to_string());
             let output = block
                 .get("content")
                 .map(extract_text_content)
@@ -421,6 +554,7 @@ fn parse_claude_content_block(block: &Value, events: &mut Vec<AgentEvent>) {
                 name,
                 output,
                 is_error,
+                duration_ms: extract_duration_ms(block),
             });
         }
         _ => {}
@@ -578,6 +712,7 @@ mod tests {
                 name: "toolu_1".into(),
                 output: "[workspace]".into(),
                 is_error: false,
+                duration_ms: None,
             }]
         );
     }
@@ -644,6 +779,7 @@ mod tests {
             prompt: "fix bug".into(),
             model: Some("claude-opus-4".into()),
             resume_token: Some("sess_99".into()),
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(

@@ -3,20 +3,24 @@ use crate::composer_input::{ComposerTextElement, TextInputHandlerElement};
 use crate::icons;
 use crate::markdown;
 use crate::state::{
-    CenterView, ContextMenuTarget, EffortLevel, ModelOption, PaneId, ProjectEntry, RightTab,
-    SettingsTab, SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState, canonical_project_root,
-    model_provider_group_label, quota_countdown_secs,
+    CenterView, ContextMenuTarget, DraftAttachment, EffortLevel, ModelOption, PaneId, ProjectEntry,
+    RightTab, SettingsTab, SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState,
+    canonical_project_root, format_step_duration, format_worked_duration,
+    is_empty_json_object_text, model_provider_group_label, quota_countdown_secs,
+    summarize_tool_call_args,
 };
 use crate::theme::{self, CursorStyle, ModelGroupBy, ProjectGroup};
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, Context, FontStyle, FontWeight, MouseButton, SharedString, StyledText, canvas,
-    deferred, div, prelude::*, px, relative, rgb, rgba, svg,
+    AnyElement, Context, ExternalPaths, FontStyle, FontWeight, MouseButton, ObjectFit,
+    SharedString, StyledText, canvas, deferred, div, img, prelude::*, px, relative, rgb, rgba, svg,
 };
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use xqcode_proto::{
-    AgentKind, AgentState, BlockedKind, ChatMessage, ChatRole, GitFileChange, KnowledgeMode,
-    SessionInfo, SessionMode, SessionRole,
+    AgentKind, AgentState, BlockedKind, ChatAttachment, ChatMessage, ChatRole, GitFileChange,
+    KnowledgeMode, PendingInteraction, PlanStep, PlanStepStatus, SessionInfo, SessionMode,
+    SessionRole,
 };
 
 pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
@@ -101,6 +105,10 @@ pub(crate) fn render_workspace(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
 
     if app.state.command_palette_open {
         root = root.child(render_command_palette(app, cx));
+    }
+
+    if let Some(att) = &app.state.image_lightbox {
+        root = root.child(deferred(render_image_lightbox(att, cx)).with_priority(2));
     }
 
     if app.state.command_palette_open || app.state.is_renaming() {
@@ -4533,6 +4541,20 @@ fn render_new_agent_page(
         .px_6()
         .py_6()
         .relative()
+        .when(is_chat_mode, |el| {
+            el.border_1()
+                .border_color(rgba(0x00000000))
+                .drag_over::<ExternalPaths>(|style, _paths, _window, _cx| {
+                    style
+                        .border_color(rgb(theme::BORDER_FOCUS))
+                        .bg(rgba(0x4c8bf514))
+                })
+                .on_drop(
+                    cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
+                        this.handle_external_file_drop(pane_id, paths, cx);
+                    }),
+                )
+        })
         .child(
             div()
                 .w_full()
@@ -8321,18 +8343,41 @@ fn render_gui_session_pane(
         .cloned()
         .unwrap_or_default();
     let is_working = matches!(session.state, AgentState::Working { .. });
+    let mono_font = app.resolved_terminal_font();
 
     let mut container = div()
+        .id(("gui-session-dropzone", pk))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
         .w_full()
         .flex()
         .flex_col()
-        .overflow_hidden();
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .drag_over::<ExternalPaths>(|style, _paths, _window, _cx| {
+            style
+                .border_color(rgb(theme::BORDER_FOCUS))
+                .bg(rgba(0x4c8bf514))
+        })
+        .on_drop(
+            cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
+                this.handle_external_file_drop(pane_id, paths, cx);
+            }),
+        );
 
-    // Real approval or quota banner (only shown when actually blocked)
-    if let AgentState::Blocked {
+    // Live structured interactive options / permission card (ACP, Pi RPC, Mock).
+    if let Some(interaction) = app.state.pending_interactions.get(&session.id) {
+        container = container.child(render_interaction_card(
+            app,
+            pane_id,
+            session,
+            interaction,
+            &mono_font,
+            cx,
+        ));
+    } else if let AgentState::Blocked {
         kind,
         message,
         resume_at,
@@ -8534,13 +8579,17 @@ fn render_gui_session_pane(
         }
     }
 
+    // Antigravity-style live plan & step status checklist.
+    if !session.plan.is_empty() {
+        container = container.child(render_plan_card(app, pane_id, session, cx));
+    }
+
     // Scrollable conversation stream
     let feed_px = if app.state.pane_count() > 1 {
         px(16.)
     } else {
         px(24.)
     };
-    let mono_font = app.resolved_terminal_font();
     let scroll_handle = app.chat_scroll_for_pane(pane_id);
     let mut feed = div()
         .id(("chat-feed", pk))
@@ -8590,12 +8639,58 @@ fn render_gui_session_pane(
                         )
                     },
                 )
-                .children(blocks.into_iter().enumerate().map(|(idx, block)| match block {
-                    StreamBlock::Message(msg) => render_chat_message(msg, &mono_font, pk, idx, cx),
-                    StreamBlock::ToolGroup { id, items } => {
-                        render_tool_group_accordion(app, pk, id, &items, idx, cx)
+                .children({
+                    let mut rendered: Vec<AnyElement> = Vec::with_capacity(blocks.len());
+                    for (idx, block) in blocks.iter().enumerate() {
+                        let prev_was_tool_group =
+                            idx > 0 && matches!(blocks[idx - 1], StreamBlock::ToolGroup { .. });
+                        match block {
+                            StreamBlock::Message(msg) => {
+                                if is_turn_duration_system_message(msg) {
+                                    if !prev_was_tool_group
+                                        && let Some(ms) = extract_turn_duration_ms(msg)
+                                    {
+                                        rendered.push(render_worked_for_caption(ms));
+                                    }
+                                    continue;
+                                }
+                                let turn_ms = if !prev_was_tool_group {
+                                    extract_turn_duration_ms(msg)
+                                } else {
+                                    None
+                                };
+                                rendered.push(render_chat_message_with_duration(
+                                    msg,
+                                    &mono_font,
+                                    pk,
+                                    idx,
+                                    turn_ms,
+                                    cx,
+                                ));
+                            }
+                            StreamBlock::ToolGroup { id, items } => {
+                                let trailing_turn_ms = blocks.get(idx + 1).and_then(|next| {
+                                    if let StreamBlock::Message(m) = next {
+                                        extract_turn_duration_ms(m)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                rendered.push(render_tool_group_accordion(
+                                    app,
+                                    pk,
+                                    *id,
+                                    items,
+                                    &mono_font,
+                                    trailing_turn_ms,
+                                    idx,
+                                    cx,
+                                ));
+                            }
+                        }
                     }
-                }))
+                    rendered
+                })
                 .when(
                     !streaming_thought.is_empty() || !streaming_reply.is_empty() || is_working,
                     |el| {
@@ -8756,6 +8851,633 @@ fn render_gui_session_pane(
     )
 }
 
+fn extract_turn_duration_ms(msg: &ChatMessage) -> Option<u64> {
+    msg.metadata
+        .as_ref()
+        .and_then(|m| m.get("turn_duration_ms"))
+        .and_then(|v| v.as_u64())
+}
+
+fn is_turn_duration_system_message(msg: &ChatMessage) -> bool {
+    msg.role == ChatRole::System
+        && msg
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("kind"))
+            .and_then(|v| v.as_str())
+            == Some("turn_duration")
+}
+
+fn render_worked_for_caption(duration_ms: u64) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .text_size(px(11.))
+        .text_color(rgb(theme::TEXT_MUTED))
+        .child(format!(
+            "Worked for {}",
+            format_worked_duration(duration_ms)
+        ))
+        .into_any_element()
+}
+
+fn render_plan_card(
+    app: &XqcodeApp,
+    pane_id: PaneId,
+    session: &SessionInfo,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let pk = pane_id.as_u64();
+    let sid = session.id;
+    let steps = &session.plan;
+    let total = steps.len();
+    let completed = steps.iter().filter(|s| s.status.is_done()).count();
+    let failed = steps
+        .iter()
+        .filter(|s| s.status == PlanStepStatus::Failed)
+        .count();
+    let all_done = completed == total && failed == 0;
+    let expanded = app
+        .state
+        .plan_expanded_overrides
+        .get(&sid)
+        .copied()
+        .unwrap_or(!all_done);
+    let pct = if total == 0 {
+        0.0
+    } else {
+        (completed as f32 / total as f32).clamp(0.0, 1.0)
+    };
+    let bar_color = if failed > 0 {
+        theme::STATUS_ERROR
+    } else if all_done {
+        theme::STATUS_DONE
+    } else {
+        theme::STATUS_WORKING
+    };
+
+    let mut card = div()
+        .mx_4()
+        .mt_3()
+        .flex_shrink_0()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .rounded(px(8.))
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(rgb(theme::BORDER_HAIRLINE))
+        .flex()
+        .flex_col()
+        .debug_selector(|| "plan-card".into())
+        .child(
+            div()
+                .id(("plan-card-toggle", pk))
+                .debug_selector(|| "plan-card-toggle".into())
+                .w_full()
+                .min_w(px(0.))
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_plan_expanded(sid, expanded, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(if expanded { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Plan"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(rgb(theme::BG_ELEVATED))
+                                .text_size(px(10.5))
+                                .text_color(if all_done {
+                                    rgb(theme::STATUS_DONE)
+                                } else {
+                                    rgb(theme::TEXT_SECONDARY)
+                                })
+                                .child(format!("{completed}/{total}")),
+                        )
+                        .when(failed > 0, |el| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::DIFF_DEL_BG))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme::STATUS_ERROR))
+                                    .child(format!("{failed} failed")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgb(theme::BG_ELEVATED))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(relative(pct))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(rgb(bar_color)),
+                                ),
+                        ),
+                ),
+        );
+
+    if expanded {
+        card = card.child(
+            div()
+                .px_3()
+                .pb_2p5()
+                .pt_0p5()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .children(steps.iter().map(render_plan_step_row)),
+        );
+    }
+
+    card.into_any_element()
+}
+
+fn render_plan_step_row(step: &PlanStep) -> AnyElement {
+    let (badge, text_color) = match step.status {
+        PlanStepStatus::Completed => (
+            div()
+                .w(px(15.))
+                .h(px(15.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgba(0x3fb95026))
+                .border_1()
+                .border_color(rgb(theme::STATUS_DONE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme::STATUS_DONE))
+                .child("✓"),
+            theme::TEXT_MUTED,
+        ),
+        PlanStepStatus::InProgress => (
+            div()
+                .w(px(15.))
+                .h(px(15.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgba(0x4c8bf526))
+                .border_1()
+                .border_color(rgb(theme::STATUS_WORKING))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(5.))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(rgb(theme::STATUS_WORKING)),
+                ),
+            theme::TEXT_PRIMARY,
+        ),
+        PlanStepStatus::Failed => (
+            div()
+                .w(px(15.))
+                .h(px(15.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgba(0xe5534b26))
+                .border_1()
+                .border_color(rgb(theme::STATUS_ERROR))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme::STATUS_ERROR))
+                .child("!"),
+            theme::DIFF_DEL_TEXT,
+        ),
+        PlanStepStatus::Skipped => (
+            div()
+                .w(px(15.))
+                .h(px(15.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.5))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("–"),
+            theme::TEXT_MUTED,
+        ),
+        PlanStepStatus::Pending => (
+            div()
+                .w(px(15.))
+                .h(px(15.))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_center(),
+            theme::TEXT_SECONDARY,
+        ),
+    };
+
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .pt_1()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(badge)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_xs()
+                .line_height(relative(1.35))
+                .text_color(rgb(text_color))
+                .child(step.title.clone()),
+        )
+        .when_some(
+            step.priority
+                .as_deref()
+                .filter(|p| p.eq_ignore_ascii_case("high")),
+            |el, _| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(rgb(theme::BG_BLOCKED_TINT))
+                        .text_size(px(9.5))
+                        .text_color(rgb(theme::STATUS_BLOCKED))
+                        .child("high"),
+                )
+            },
+        )
+        .into_any_element()
+}
+
+fn render_interaction_card(
+    app: &XqcodeApp,
+    pane_id: PaneId,
+    session: &SessionInfo,
+    interaction: &PendingInteraction,
+    mono_font: &gpui::Font,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let pk = pane_id.as_u64();
+    let sid = session.id;
+    let heading = match interaction.kind {
+        BlockedKind::Question => "Agent question",
+        _ => "Approval required",
+    };
+    let req_id_for_input = interaction.request_id.clone();
+    let is_input_focused = app.state.active_interaction_input == Some(sid);
+    let draft_text = app
+        .state
+        .interaction_text_drafts
+        .get(&sid)
+        .cloned()
+        .unwrap_or_default();
+
+    div()
+        .mx_4()
+        .mt_3()
+        .flex_shrink_0()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .px_3p5()
+        .py_3()
+        .rounded(px(8.))
+        .bg(rgb(theme::BG_BLOCKED_TINT))
+        .border_1()
+        .border_color(rgb(theme::BORDER_BLOCKED))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .debug_selector(|| "interaction-card".into())
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::STATUS_BLOCKED))
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(theme::provider_short(session.agent)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .text_xs()
+                .line_height(relative(1.4))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(interaction.prompt.clone()),
+        )
+        .when_some(
+            interaction
+                .detail
+                .as_deref()
+                .filter(|d| !is_empty_json_object_text(d)),
+            |el, detail| {
+                el.child(
+                    div()
+                        .id(("interaction-detail-scroll", pk))
+                        .w_full()
+                        .min_w(px(0.))
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(px(6.))
+                        .bg(rgb(theme::BG_TERMINAL))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .font(mono_font.clone())
+                        .text_size(px(11.))
+                        .line_height(relative(1.35))
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child(detail.to_string()),
+                )
+            },
+        )
+        .when(!interaction.options.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(interaction.options.iter().enumerate().map(|(oi, opt)| {
+                        let opt_id = opt.id.clone();
+                        let req_id = interaction.request_id.clone();
+                        let kind_lower = opt.kind.as_deref().unwrap_or("").to_ascii_lowercase();
+                        let is_allow_once = kind_lower == "allow_once";
+                        let is_allow = kind_lower.starts_with("allow");
+                        let is_reject = kind_lower.starts_with("reject")
+                            || kind_lower.starts_with("deny")
+                            || kind_lower == "cancel";
+                        let approved_flag = if is_allow {
+                            Some(true)
+                        } else if is_reject {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        let (bg, border, fg) = if is_allow_once {
+                            (
+                                theme::BTN_PRIMARY_BG,
+                                theme::BTN_PRIMARY_BG,
+                                theme::BTN_PRIMARY_FG,
+                            )
+                        } else if is_allow {
+                            (theme::BG_ELEVATED, theme::BORDER_FOCUS, theme::TEXT_PRIMARY)
+                        } else {
+                            (
+                                theme::BG_SURFACE,
+                                theme::BORDER_SUBTLE,
+                                theme::TEXT_SECONDARY,
+                            )
+                        };
+                        let desc_fg = if is_allow_once {
+                            0x3a3b42
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        let selector = format!("interaction-opt-{}", opt.id);
+                        div()
+                            .id((
+                                "interaction-option",
+                                pk.wrapping_mul(97).wrapping_add(oi as u64),
+                            ))
+                            .debug_selector(move || selector.clone())
+                            .flex_shrink_0()
+                            .max_w(px(280.))
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(rgb(bg))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                if is_reject {
+                                    s.border_color(rgb(theme::STATUS_ERROR))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                } else if is_allow_once {
+                                    s.opacity(0.92)
+                                } else {
+                                    s.bg(rgb(theme::BG_ELEVATED))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_pane(pane_id, cx);
+                                this.respond_interaction(
+                                    sid,
+                                    req_id.clone(),
+                                    Some(opt_id.clone()),
+                                    approved_flag,
+                                    None,
+                                    cx,
+                                );
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(opt.label.clone()),
+                            )
+                            .when_some(opt.description.clone(), |b, desc| {
+                                b.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(desc_fg))
+                                        .child(desc),
+                                )
+                            })
+                    })),
+            )
+        })
+        .when(interaction.allow_free_text, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("interaction-free-text", pk))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::BG_TERMINAL))
+                            .border_1()
+                            .border_color(rgb(if is_input_focused {
+                                theme::BORDER_FOCUS
+                            } else {
+                                theme::BORDER_SUBTLE
+                            }))
+                            .cursor_text()
+                            .text_xs()
+                            .text_color(rgb(if draft_text.is_empty() {
+                                theme::TEXT_MUTED
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.focus_interaction_text_input(sid, window, cx);
+                                }),
+                            )
+                            .child(if draft_text.is_empty() {
+                                "Type a custom reply…".to_string()
+                            } else if is_input_focused {
+                                format!("{draft_text}|")
+                            } else {
+                                draft_text.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("interaction-send-reply", pk))
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .hover(|s| s.bg(rgb(theme::BORDER_SUBTLE)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let trimmed = this
+                                    .state
+                                    .interaction_text_drafts
+                                    .get(&sid)
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                if let Some(text) = trimmed {
+                                    this.respond_interaction(
+                                        sid,
+                                        req_id_for_input.clone(),
+                                        None,
+                                        Some(true),
+                                        Some(text),
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child("Send"),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_chat_message_with_duration(
+    msg: &ChatMessage,
+    mono_font: &gpui::Font,
+    pane_key: u64,
+    idx: usize,
+    turn_duration_ms: Option<u64>,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let base = render_chat_message(msg, mono_font, pane_key, idx, cx);
+    let Some(ms) = turn_duration_ms else {
+        return base;
+    };
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(base)
+        .child(render_worked_for_caption(ms))
+        .into_any_element()
+}
+
 fn render_chat_message(
     msg: &ChatMessage,
     mono_font: &gpui::Font,
@@ -8763,6 +9485,9 @@ fn render_chat_message(
     idx: usize,
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
+    let has_text = !msg.content.trim().is_empty();
+    let has_attachments = !msg.attachments.is_empty();
+
     match msg.role {
         ChatRole::User => {
             let copy_content = msg.content.clone();
@@ -8782,22 +9507,37 @@ fn render_chat_message(
                         .py_2p5()
                         .rounded(px(12.))
                         .bg(rgb(theme::BG_USER_MSG))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
                         .text_size(px(13.5))
                         .line_height(relative(1.5))
                         .text_color(rgb(theme::TEXT_PRIMARY))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev, _window, cx| {
-                                this.on_chat_message_right_click(copy_content.clone(), ev, cx);
-                            }),
-                        )
-                        .child(markdown::render_markdown(
-                            &msg.content,
-                            mono_font.clone(),
-                            pane_key.wrapping_add(0x5553_4552),
-                            idx,
-                            cx,
-                        )),
+                        .when(has_text, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev, _window, cx| {
+                                    this.on_chat_message_right_click(copy_content.clone(), ev, cx);
+                                }),
+                            )
+                        })
+                        .when(has_attachments, |el| {
+                            el.child(render_message_attachments(
+                                &msg.attachments,
+                                pane_key,
+                                idx,
+                                cx,
+                            ))
+                        })
+                        .when(has_text, |el| {
+                            el.child(markdown::render_markdown(
+                                &msg.content,
+                                mono_font.clone(),
+                                pane_key.wrapping_add(0x5553_4552),
+                                idx,
+                                cx,
+                            ))
+                        }),
                 )
                 .into_any_element()
         }
@@ -8806,19 +9546,34 @@ fn render_chat_message(
             div()
                 .w_full()
                 .min_w(px(0.))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev, _window, cx| {
-                        this.on_chat_message_right_click(copy_content.clone(), ev, cx);
-                    }),
-                )
-                .child(render_assistant_markdown(
-                    &msg.content,
-                    mono_font,
-                    pane_key,
-                    idx,
-                    cx,
-                ))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when(has_text, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev, _window, cx| {
+                            this.on_chat_message_right_click(copy_content.clone(), ev, cx);
+                        }),
+                    )
+                })
+                .when(has_attachments, |el| {
+                    el.child(render_message_attachments(
+                        &msg.attachments,
+                        pane_key,
+                        idx,
+                        cx,
+                    ))
+                })
+                .when(has_text, |el| {
+                    el.child(render_assistant_markdown(
+                        &msg.content,
+                        mono_font,
+                        pane_key,
+                        idx,
+                        cx,
+                    ))
+                })
                 .into_any_element()
         }
         ChatRole::System => div()
@@ -8857,20 +9612,230 @@ fn render_chat_message(
     }
 }
 
+fn render_message_attachments(
+    attachments: &[ChatAttachment],
+    pane_key: u64,
+    msg_idx: usize,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_2()
+        .children(attachments.iter().enumerate().map(|(att_idx, att)| {
+            let size_label = xqcode_core::format_attachment_size(att.size_bytes);
+            let local_exists = att
+                .local_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file());
+            if att.is_raster_image() && local_exists {
+                let path = PathBuf::from(att.local_path.as_deref().unwrap_or_default());
+                let att_for_modal = att.clone();
+                let elem_id = pane_key
+                    .wrapping_mul(31)
+                    .wrapping_add((msg_idx as u64).wrapping_mul(1009))
+                    .wrapping_add(att_idx as u64);
+                div()
+                    .id(("msg-att-img", elem_id))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_1()
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .hover(|s| s.border_color(rgb(theme::BORDER_SUBTLE)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_image_lightbox(att_for_modal.clone(), cx);
+                    }))
+                    .child(
+                        img(path)
+                            .max_w(px(260.))
+                            .max_h(px(200.))
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(px(6.)),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(260.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_1()
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(att.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(size_label),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let badge = if att.is_raster_image() {
+                    "MISSING"
+                } else {
+                    att.mime_type
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("file")
+                        .split('+')
+                        .next()
+                        .unwrap_or("file")
+                };
+                div()
+                    .max_w(px(280.))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(badge.to_ascii_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(att.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(format!("{} · {size_label}", att.mime_type)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }))
+        .into_any_element()
+}
+
+enum ToolStepEntry<'a> {
+    Thought(&'a ChatMessage),
+    Tool {
+        call: Option<&'a ChatMessage>,
+        result: Option<&'a ChatMessage>,
+    },
+}
+
+fn pair_tool_group_items<'a>(items: &'a [&'a ChatMessage]) -> Vec<ToolStepEntry<'a>> {
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let cur = items[i];
+        match cur.role {
+            ChatRole::Thought => {
+                entries.push(ToolStepEntry::Thought(cur));
+                i += 1;
+            }
+            ChatRole::ToolCall => {
+                let next_result = items
+                    .get(i + 1)
+                    .copied()
+                    .filter(|m| m.role == ChatRole::ToolResult);
+                entries.push(ToolStepEntry::Tool {
+                    call: Some(cur),
+                    result: next_result,
+                });
+                i += if next_result.is_some() { 2 } else { 1 };
+            }
+            ChatRole::ToolResult => {
+                entries.push(ToolStepEntry::Tool {
+                    call: None,
+                    result: Some(cur),
+                });
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    entries
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_tool_group_accordion(
     app: &XqcodeApp,
     pane_key: u64,
     id: Uuid,
     items: &[&ChatMessage],
+    mono_font: &gpui::Font,
+    trailing_turn_duration_ms: Option<u64>,
     idx: usize,
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
     let expanded = app.state.is_tool_group_expanded(id);
+    let entries = pair_tool_group_items(items);
     let tool_count = items
         .iter()
         .filter(|m| m.role == ChatRole::ToolCall)
         .count();
     let thought_count = items.iter().filter(|m| m.role == ChatRole::Thought).count();
+    let error_count = items
+        .iter()
+        .filter(|m| {
+            m.role == ChatRole::ToolResult
+                && m.metadata
+                    .as_ref()
+                    .and_then(|v| v.get("is_error"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+        })
+        .count();
+
+    let summed_tool_ms: u64 = items
+        .iter()
+        .filter(|m| m.role == ChatRole::ToolResult)
+        .filter_map(|m| {
+            m.metadata
+                .as_ref()
+                .and_then(|v| v.get("duration_ms"))
+                .and_then(|v| v.as_u64())
+        })
+        .sum();
+    let worked_ms = trailing_turn_duration_ms.or((summed_tool_ms > 0).then_some(summed_tool_ms));
+
     let summary = match (thought_count, tool_count) {
         (0, 1) => {
             let name = items
@@ -8895,58 +9860,276 @@ fn render_tool_group_accordion(
         .child(
             div()
                 .id(("tool-group", pane_key.wrapping_add(idx as u64)))
+                .debug_selector(move || format!("tool-group-{idx}"))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1p5()
+                .flex_wrap()
+                .gap_2()
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
                 .hover(|s| s.text_color(rgb(theme::TEXT_SECONDARY)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool_group(id, cx)))
                 .child(if expanded { "▾" } else { "▸" })
-                .child(summary),
+                .child(summary)
+                .when(error_count > 0, |el| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgb(theme::DIFF_DEL_BG))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::STATUS_ERROR))
+                            .child(format!("{error_count} failed")),
+                    )
+                })
+                .when_some(worked_ms, |el, ms| {
+                    el.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("· Worked for {}", format_worked_duration(ms))),
+                    )
+                }),
         );
 
     if expanded {
         group = group.child(
             div()
-                .px_3()
-                .py_2()
+                .w_full()
+                .min_w(px(0.))
+                .p_2()
                 .rounded(px(8.))
                 .bg(rgb(theme::BG_SURFACE))
                 .border_1()
                 .border_color(rgb(theme::BORDER_HAIRLINE))
                 .flex()
                 .flex_col()
-                .gap_1p5()
-                .children(items.iter().map(|item| {
-                    let prefix = match item.role {
-                        ChatRole::Thought => "thought".to_string(),
-                        ChatRole::ToolCall => {
-                            item.tool_name.clone().unwrap_or_else(|| "tool".to_string())
+                .gap_2()
+                .debug_selector(move || format!("tool-group-body-{idx}"))
+                .children(entries.into_iter().enumerate().map(|(step_idx, entry)| {
+                    match entry {
+                        ToolStepEntry::Thought(thought) => div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Thought"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(truncate_chars(&thought.content, 600)),
+                            )
+                            .into_any_element(),
+                        ToolStepEntry::Tool { call, result } => {
+                            let tool_name = call
+                                .and_then(|c| c.tool_name.as_deref())
+                                .or_else(|| result.and_then(|r| r.tool_name.as_deref()))
+                                .unwrap_or("tool")
+                                .to_string();
+                            let args_summary = call.and_then(|c| {
+                                summarize_tool_call_args(
+                                    &tool_name,
+                                    &c.content,
+                                    c.metadata.as_ref(),
+                                )
+                            });
+                            let raw_args = call
+                                .map(|c| c.content.trim())
+                                .filter(|s| !is_empty_json_object_text(s))
+                                .map(|s| truncate_chars(s, 1200));
+                            let is_error = result
+                                .and_then(|r| r.metadata.as_ref())
+                                .and_then(|v| v.get("is_error"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let step_duration_ms = result
+                                .and_then(|r| r.metadata.as_ref())
+                                .and_then(|v| v.get("duration_ms"))
+                                .and_then(|v| v.as_u64());
+                            let output_text = result.map(|r| r.content.trim()).unwrap_or("");
+                            let has_output = !output_text.is_empty();
+                            let show_args_box = raw_args.is_some()
+                                && args_summary.as_deref().is_none_or(|s| {
+                                    s.chars().count() > 80
+                                        || raw_args.as_deref().is_some_and(|a| a.contains('\n'))
+                                });
+
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .rounded(px(6.))
+                                .bg(rgb(theme::BG_CHROME))
+                                .border_1()
+                                .border_color(rgb(if is_error {
+                                    theme::STATUS_ERROR
+                                } else {
+                                    theme::BORDER_HAIRLINE
+                                }))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(theme::BG_ELEVATED))
+                                                        .font(mono_font.clone())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(if is_error {
+                                                            theme::STATUS_ERROR
+                                                        } else {
+                                                            theme::CODE_INLINE_FG
+                                                        }))
+                                                        .child(tool_name),
+                                                )
+                                                .when_some(args_summary, |el, preview| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .truncate()
+                                                            .font(mono_font.clone())
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                                            .child(preview),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .when(is_error, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(10.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(theme::STATUS_ERROR))
+                                                            .child("Error"),
+                                                    )
+                                                })
+                                                .when_some(step_duration_ms, |el, ms| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(theme::TEXT_MUTED))
+                                                            .child(format_step_duration(ms)),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .when(show_args_box, |el| {
+                                    el.child(
+                                        div()
+                                            .id((
+                                                "tool-step-args",
+                                                pane_key
+                                                    .wrapping_mul(131)
+                                                    .wrapping_add((idx as u64).wrapping_mul(31))
+                                                    .wrapping_add(step_idx as u64),
+                                            ))
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .max_h(px(140.))
+                                            .overflow_y_scroll()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .border_t_1()
+                                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                                            .bg(rgb(theme::BG_TERMINAL))
+                                            .font(mono_font.clone())
+                                            .text_size(px(11.))
+                                            .line_height(relative(1.35))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(raw_args.clone().unwrap_or_default()),
+                                    )
+                                })
+                                .when(result.is_some(), |el| {
+                                    el.child(
+                                        div()
+                                            .id((
+                                                "tool-step-out",
+                                                pane_key
+                                                    .wrapping_mul(137)
+                                                    .wrapping_add((idx as u64).wrapping_mul(37))
+                                                    .wrapping_add(step_idx as u64),
+                                            ))
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .max_h(px(220.))
+                                            .overflow_y_scroll()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .border_t_1()
+                                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                                            .bg(rgb(if is_error {
+                                                theme::DIFF_DEL_BG
+                                            } else {
+                                                theme::BG_TERMINAL
+                                            }))
+                                            .font(mono_font.clone())
+                                            .text_size(px(11.))
+                                            .line_height(relative(1.35))
+                                            .text_color(rgb(if is_error {
+                                                theme::DIFF_DEL_TEXT
+                                            } else if has_output {
+                                                theme::TEXT_SECONDARY
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            }))
+                                            .child(if has_output {
+                                                truncate_chars(output_text, 2400)
+                                            } else {
+                                                "No output".to_string()
+                                            }),
+                                    )
+                                })
+                                .into_any_element()
                         }
-                        ChatRole::ToolResult => "result".to_string(),
-                        _ => String::new(),
-                    };
-                    let preview = truncate_chars(&item.content, 360);
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(prefix),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child(preview),
-                        )
+                    }
                 })),
         );
     }
@@ -8987,8 +10170,22 @@ fn render_composer_card(
             .and_then(|s| app.state.composer_drafts.get(&s.id))
             .map(String::as_str)
             .unwrap_or("");
-        let label = if !draft.trim().is_empty() {
+        let draft_att_count = session
+            .and_then(|s| app.state.composer_attachment_drafts.get(&s.id))
+            .map(Vec::len)
+            .unwrap_or(0);
+        let label = if !draft.trim().is_empty() && draft_att_count > 0 {
+            format!(
+                "Draft ({draft_att_count} att): {}",
+                truncate_chars(draft, 72)
+            )
+        } else if !draft.trim().is_empty() {
             format!("Draft: {}", truncate_chars(draft, 90))
+        } else if draft_att_count > 0 {
+            format!(
+                "Draft: {draft_att_count} attachment{}",
+                if draft_att_count == 1 { "" } else { "s" }
+            )
         } else {
             "Click to focus this pane and type a prompt…".to_string()
         };
@@ -9055,7 +10252,11 @@ fn render_composer_card(
     }
 
     let text = &app.state.composer_text;
-    let has_text = !text.trim().is_empty();
+    let attachments = &app.state.composer_attachments;
+    let attachment_error = app.state.composer_attachment_error.as_deref();
+    let has_content = !text.trim().is_empty() || !attachments.is_empty();
+    let is_chat_attach_mode = session.is_some_and(|s| s.mode == SessionMode::Gui)
+        || (session.is_none() && !app.state.launch_as_orchestrator);
 
     let telemetry_note = session.and_then(|s| {
         let total = s.telemetry.input_tokens + s.telemetry.output_tokens;
@@ -9118,6 +10319,54 @@ fn render_composer_card(
                 .flex()
                 .flex_col()
                 .gap_2p5()
+                .when_some(attachment_error, |el, err_msg| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(7.))
+                            .bg(rgb(theme::DIFF_DEL_BG))
+                            .border_1()
+                            .border_color(rgb(theme::STATUS_ERROR))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme::DIFF_DEL_TEXT))
+                                    .child(err_msg.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id(("btn-dismiss-att-error", pk))
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::DIFF_DEL_TEXT))
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_composer_attachment_error(cx);
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                })
+                .when(!attachments.is_empty(), |el| {
+                    el.child(render_composer_attachment_strip(attachments, cx))
+                })
                 .child(
                     // Native CJK IME + multiline wrapping + mouse/keyboard selectable text input
                     div()
@@ -9259,6 +10508,9 @@ fn render_composer_card(
                                 .when(recording, |el| {
                                     el.child(render_rec_pill(pk, app.anim_frame))
                                 })
+                                .when(is_chat_attach_mode, |el| {
+                                    el.child(render_attach_button(pane_id, pk, cx))
+                                })
                                 .child(render_mic_button(pk, recording, cx))
                                 .child(
                                     div()
@@ -9266,7 +10518,7 @@ fn render_composer_card(
                                         .w(px(28.))
                                         .h(px(28.))
                                         .rounded_full()
-                                        .bg(if has_text {
+                                        .bg(if has_content {
                                             rgb(theme::BTN_PRIMARY_BG)
                                         } else {
                                             rgb(theme::BG_SURFACE)
@@ -9276,7 +10528,7 @@ fn render_composer_card(
                                         .justify_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(if has_text {
+                                        .text_color(if has_content {
                                             rgb(theme::BTN_PRIMARY_FG)
                                         } else {
                                             rgb(theme::TEXT_MUTED)
@@ -9299,6 +10551,167 @@ fn render_composer_card(
 
 const PARTY_COMPOSER_PLACEHOLDER: &str =
     "Party Mode ON — ask for something wildly creative, surreal, or delightfully unhinged…";
+
+/// Paperclip attach button in the composer footer (images & files, Chat mode only).
+fn render_attach_button(pane_id: PaneId, pk: u64, cx: &mut Context<XqcodeApp>) -> AnyElement {
+    div()
+        .id(("btn-composer-attach", pk))
+        .w(px(28.))
+        .h(px(28.))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(rgb(theme::BG_SURFACE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(rgb(theme::BG_CANVAS)))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.focus_pane(pane_id, cx);
+            this.open_attachment_picker(cx);
+        }))
+        .child(
+            svg()
+                .path(icons::ICON_ATTACH)
+                .size(px(14.))
+                .text_color(rgb(theme::TEXT_SECONDARY)),
+        )
+        .into_any_element()
+}
+
+/// Preview strip for draft images and files inside `#composer-card` above `#composer-input`.
+fn render_composer_attachment_strip(
+    attachments: &[DraftAttachment],
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_2()
+        .children(attachments.iter().enumerate().map(|(idx, att)| {
+            let remove_id = att.id;
+            let size_label = xqcode_core::format_attachment_size(att.size_bytes);
+            if att.is_raster_image() {
+                div()
+                    .w(px(64.))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .relative()
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .h(px(56.))
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .bg(rgb(theme::BG_SURFACE))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .child(
+                                img(att.path.clone())
+                                    .w(px(56.))
+                                    .h(px(56.))
+                                    .object_fit(ObjectFit::Cover)
+                                    .rounded(px(6.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .truncate()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(att.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("btn-remove-att", idx))
+                            .absolute()
+                            .top(px(-4.))
+                            .right(px(4.))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded_full()
+                            .bg(rgb(theme::BG_CHROME))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .hover(|s| s.bg(rgb(theme::STATUS_ERROR)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_composer_attachment(remove_id, cx);
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .max_w(px(220.))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(att.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(size_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("btn-remove-att", idx))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .hover(|s| {
+                                s.bg(rgb(theme::BG_ELEVATED))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_composer_attachment(remove_id, cx);
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element()
+            }
+        }))
+        .into_any_element()
+}
 
 /// Push-to-talk mic toggle in the composer footer (also bound to ⌘⇧V).
 fn render_mic_button(pk: u64, recording: bool, cx: &mut Context<XqcodeApp>) -> AnyElement {
@@ -9373,7 +10786,8 @@ fn render_model_effort_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
     let state = &app.state;
     let active_provider = state.selected_provider;
     let active_model_id = state.selected_model_id.as_str();
-    let active_effort = state.selected_effort;
+    let active_effort = state.effective_selected_effort();
+    let available_efforts = state.available_efforts();
     let group_by = state.model_prefs.group_by;
 
     let provider_order = [
@@ -9914,6 +11328,7 @@ fn render_model_effort_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
         .child(
             // Effort level selector bar
             div()
+                .debug_selector(|| "effort-selector-bar".into())
                 .p_2p5()
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_HAIRLINE))
@@ -9928,16 +11343,33 @@ fn render_model_effort_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child("REASONING EFFORT"),
                 )
-                .child(
-                    div().flex().flex_row().gap_1().children(
-                        EffortLevel::all()
-                            .iter()
-                            .copied()
-                            .enumerate()
-                            .map(|(idx, level)| {
-                                let is_sel = level == active_effort;
+                .child(if available_efforts.is_empty() {
+                    div()
+                        .debug_selector(|| "effort-fixed-notice".into())
+                        .h(px(26.))
+                        .px_2()
+                        .rounded(px(6.))
+                        .bg(rgb(theme::BG_SURFACE))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Fixed reasoning budget")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .children(available_efforts.iter().copied().enumerate().map(
+                            |(idx, level)| {
+                                let is_sel = active_effort == Some(level);
+                                let slug = level.slug();
                                 div()
                                     .id(("effort-opt", idx))
+                                    .debug_selector(move || format!("effort-opt-{slug}"))
                                     .flex_1()
                                     .h(px(26.))
                                     .rounded(px(6.))
@@ -9980,9 +11412,10 @@ fn render_model_effort_popover(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> 
                                         EffortLevel::XHigh => "XHigh",
                                         other => other.label(),
                                     })
-                            }),
-                    ),
-                ),
+                            },
+                        ))
+                        .into_any_element()
+                }),
         )
 }
 
@@ -11195,6 +12628,131 @@ fn render_info_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl IntoEle
                 }))
                 .child("Open Terminal & Mega Mode Settings")
                 .child(div().text_color(rgb(theme::TEXT_MUTED)).child("⌘,")),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Image Lightbox Modal
+// ---------------------------------------------------------------------------
+
+fn render_image_lightbox(att: &ChatAttachment, cx: &mut Context<XqcodeApp>) -> impl IntoElement {
+    let size_label = xqcode_core::format_attachment_size(att.size_bytes);
+    let existing_path = att
+        .local_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+
+    div()
+        .id("image-lightbox-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x000000cc))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.close_image_lightbox(cx);
+        }))
+        .child(
+            div()
+                .id("image-lightbox-modal")
+                .max_w(px(1020.))
+                .max_h(px(780.))
+                .rounded(px(12.))
+                .bg(rgb(theme::BG_ELEVATED))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .shadow_lg()
+                .occlude()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h(px(44.))
+                        .px_4()
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(att.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(format!("{} · {size_label}", att.mime_type)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-image-lightbox")
+                                .w(px(26.))
+                                .h(px(26.))
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_SURFACE))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_image_lightbox(cx);
+                                }))
+                                .child("×"),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_4()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(theme::BG_CANVAS))
+                        .child(match existing_path {
+                            Some(path) => img(path)
+                                .max_w(px(960.))
+                                .max_h(px(680.))
+                                .object_fit(ObjectFit::Contain)
+                                .rounded(px(8.))
+                                .into_any_element(),
+                            None => div()
+                                .px_6()
+                                .py_8()
+                                .text_xs()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Image file is no longer available on disk.")
+                                .into_any_element(),
+                        }),
+                ),
         )
 }
 

@@ -1,7 +1,9 @@
 use crate::common::{
-    drain_stderr, emit_error_or_rate_limit, extract_text_content, is_explicit_rate_limit_line,
-    make_error_or_rate_limit_event, parse_retry_after_secs, parse_usage_json, read_line_lossy,
-    spawn_adapter_process,
+    drain_stderr, emit_error_or_rate_limit, existing_raster_image_paths, extract_duration_ms,
+    extract_text_content, is_explicit_rate_limit_line, make_error_or_rate_limit_event,
+    parse_plan_steps_array, parse_plan_steps_from_tool_call, parse_retry_after_secs,
+    parse_usage_json, prompt_with_attachment_refs, read_line_lossy, spawn_adapter_process,
+    unique_attachment_parent_dirs,
 };
 use crate::{AdapterRunRequest, AgentAdapter, AgentEvent};
 use async_trait::async_trait;
@@ -52,11 +54,27 @@ impl CodexAdapter {
             args.push("--model".to_string());
             args.push(model.to_string());
         }
+        for img_path in existing_raster_image_paths(&req.attachments) {
+            args.push("-i".to_string());
+            args.push(img_path.to_string_lossy().into_owned());
+        }
+        if resume.is_none() {
+            let non_image_attachments: Vec<_> = req
+                .attachments
+                .iter()
+                .filter(|att| !att.is_raster_image())
+                .cloned()
+                .collect();
+            for dir in unique_attachment_parent_dirs(&non_image_attachments, &req.workspace_path) {
+                args.push("--add-dir".to_string());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+        }
         args.push("--".to_string());
         if let Some(tok) = resume {
             args.push(tok.to_string());
         }
-        args.push(req.prompt.clone());
+        args.push(prompt_with_attachment_refs(&req.prompt, &req.attachments));
         args
     }
 }
@@ -466,7 +484,18 @@ fn parse_codex_item_started(item: &Value, events: &mut Vec<AgentEvent>) {
                 .or_else(|| item.get("args"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if let Some(steps) = parse_plan_steps_from_tool_call(&name, &args) {
+                events.push(AgentEvent::PlanUpdated { steps });
+            }
             events.push(AgentEvent::ToolCall { name, args });
+        }
+        "todo_list" => {
+            if let Some(items) = item.get("items").and_then(|v| v.as_array()) {
+                let steps = parse_plan_steps_array(items);
+                if !steps.is_empty() {
+                    events.push(AgentEvent::PlanUpdated { steps });
+                }
+            }
         }
         "file_change" => {
             let changes = item.get("changes").cloned().unwrap_or_else(|| json!([]));
@@ -524,7 +553,7 @@ fn parse_codex_item_completed(
             }
         }
         "command_execution" => {
-            let output = item
+            let mut output = item
                 .get("aggregated_output")
                 .or_else(|| item.get("output"))
                 .map(extract_text_content)
@@ -532,10 +561,21 @@ fn parse_codex_item_completed(
             let exit_code = item.get("exit_code").and_then(|v| v.as_i64());
             let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let is_error = exit_code.is_some_and(|c| c != 0) || status == "failed";
+            if let Some(code) = exit_code
+                && code != 0
+                && !output.contains("exit code")
+            {
+                output = if output.trim().is_empty() {
+                    format!("Command exited with code {code}.")
+                } else {
+                    format!("Command exited with code {code}.\n\n{output}")
+                };
+            }
             events.push(AgentEvent::ToolResult {
                 name: "command_execution".to_string(),
                 output,
                 is_error,
+                duration_ms: extract_duration_ms(item),
             });
         }
         "mcp_tool_call" | "function_call" | "tool_call" => {
@@ -560,7 +600,16 @@ fn parse_codex_item_completed(
                 name,
                 output,
                 is_error,
+                duration_ms: extract_duration_ms(item),
             });
+        }
+        "todo_list" => {
+            if let Some(items) = item.get("items").and_then(|v| v.as_array()) {
+                let steps = parse_plan_steps_array(items);
+                if !steps.is_empty() {
+                    events.push(AgentEvent::PlanUpdated { steps });
+                }
+            }
         }
         "file_change" => {
             let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -582,6 +631,7 @@ fn parse_codex_item_completed(
                 name: "file_change".to_string(),
                 output,
                 is_error: status == "failed",
+                duration_ms: extract_duration_ms(item),
             });
         }
         "web_search" => {
@@ -594,6 +644,7 @@ fn parse_codex_item_completed(
                 name: "web_search".to_string(),
                 output,
                 is_error: false,
+                duration_ms: extract_duration_ms(item),
             });
         }
         "error" => {
@@ -663,6 +714,7 @@ mod tests {
                 name: "command_execution".into(),
                 output: "test result: ok".into(),
                 is_error: false,
+                duration_ms: None,
             }]
         );
     }
@@ -700,6 +752,7 @@ mod tests {
             prompt: "refactor parser".into(),
             model: Some("o3".into()),
             resume_token: None,
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(
@@ -721,6 +774,7 @@ mod tests {
             prompt: "continue refactor".into(),
             model: Some("o3".into()),
             resume_token: Some("thread_abc".into()),
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(
@@ -744,6 +798,7 @@ mod tests {
             prompt: "next step".into(),
             model: None,
             resume_token: Some("thread_abc".into()),
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(
@@ -766,6 +821,7 @@ mod tests {
             prompt: "--dangerously-bypass-approvals-and-sandbox".into(),
             model: None,
             resume_token: Some("-c".into()),
+            attachments: vec![],
             extra_env: vec![],
         };
         let flag_args = CodexAdapter::build_args(&flag_like_req);

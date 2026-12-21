@@ -334,8 +334,91 @@ pub struct SessionInfo {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanStep>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Execution status of a single step in an agent's live plan/checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Skipped,
+}
+
+impl PlanStepStatus {
+    /// Normalizes status strings emitted across ACP, Claude Code, Codex, Antigravity, and Pi.
+    pub fn parse_flex(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "in_progress" | "inprogress" | "active" | "running" | "working" => Self::InProgress,
+            "completed" | "complete" | "done" | "finished" | "success" => Self::Completed,
+            "failed" | "fail" | "error" | "errored" => Self::Failed,
+            "skipped" | "skip" | "cancelled" | "canceled" => Self::Skipped,
+            _ => Self::Pending,
+        }
+    }
+
+    pub fn is_done(self) -> bool {
+        matches!(self, Self::Completed | Self::Skipped)
+    }
+}
+
+/// A single item in an agent's structured task plan (shown like Antigravity's live checklist).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    #[serde(default)]
+    pub status: PlanStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+/// A selectable option presented by an agent during a live permission approval or question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// User response delivered back to a paused agent over ACP / RPC stdin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct InteractionReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Active interactive permission request or multi-choice prompt awaiting user response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInteraction {
+    pub request_id: String,
+    pub session_id: SessionId,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<InteractionOption>,
+    #[serde(default)]
+    pub allow_free_text: bool,
+    #[serde(default = "default_permission_blocked_kind")]
+    pub kind: BlockedKind,
+}
+
+fn default_permission_blocked_kind() -> BlockedKind {
+    BlockedKind::Permission
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +433,63 @@ pub enum ChatRole {
     ApprovalRequest,
 }
 
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 8;
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_MESSAGE_ATTACHMENTS_BYTES: u64 = 50 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum AttachmentInput {
+    /// Local filesystem path accepted ONLY over trusted local Unix/stdio RPC.
+    /// Remote HTTP RPC must reject this variant to prevent arbitrary file reads.
+    LocalPath {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    /// Base64-encoded bytes accepted on both local and remote RPC (bounded by RPC line cap).
+    InlineBase64 {
+        name: String,
+        data_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: AttachmentKind,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+}
+
+impl ChatAttachment {
+    /// Returns true only for raster image MIME types safe to display inline.
+    /// Explicitly excludes active formats such as `image/svg+xml`.
+    pub fn is_raster_image(&self) -> bool {
+        matches!(
+            self.mime_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -358,6 +498,8 @@ pub struct ChatMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
@@ -393,6 +535,8 @@ pub struct ProviderModelInfo {
     pub label: String,
     #[serde(default)]
     pub supports_effort: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

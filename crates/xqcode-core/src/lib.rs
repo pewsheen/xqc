@@ -1,4 +1,5 @@
 pub mod artifacts;
+pub mod attachments;
 pub mod error;
 pub mod git;
 pub mod governor;
@@ -13,6 +14,15 @@ pub mod voice;
 pub mod worktree;
 
 pub use artifacts::{ArtifactServer, render_dark_markdown_html};
+pub use attachments::{
+    ATTACHMENTS_PROMPT_MARKER, ATTACHMENTS_SUBDIR, STAGING_SUBDIR, default_attachments_dir,
+    default_staging_dir, delete_session_attachments, ensure_private_dir,
+    format_attachment_prompt_block, format_attachment_size, ingest_inline_base64,
+    ingest_local_path, ingest_raw_bytes, is_raster_image_mime, preview_url_for,
+    prune_orphan_attachments, remove_attachment_files_best_effort, resolve_attachment_file,
+    safe_extension_from_name, sanitize_attachment_name, sniff_mime_and_kind,
+    stage_bytes_for_upload, validate_attachment_count, validate_total_attachment_bytes,
+};
 pub use error::{CoreError, CoreResult};
 pub use git::{get_git_diff, inspect_git_status};
 pub use governor::{GovernorConfig, GovernorDecision, HostTelemetry, SwarmGovernor};

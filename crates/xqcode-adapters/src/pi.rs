@@ -1,16 +1,19 @@
 use crate::common::{
-    drain_stderr, emit_error_or_rate_limit, extract_text_content, is_explicit_rate_limit_line,
-    make_error_or_rate_limit_event, parse_retry_after_secs, parse_usage_json, read_line_lossy,
+    MAX_INLINE_ADAPTER_IMAGE_BYTES, drain_stderr, emit_error_or_rate_limit, extract_duration_ms,
+    extract_text_content, is_explicit_rate_limit_line, make_error_or_rate_limit_event,
+    parse_plan_steps_from_tool_call, parse_retry_after_secs, parse_usage_json,
+    prompt_with_attachment_refs, read_image_attachment_base64, read_line_lossy,
     spawn_adapter_process,
 };
-use crate::{AdapterRunRequest, AgentAdapter, AgentEvent};
+use crate::{AdapterRunRequest, AgentAdapter, AgentEvent, InteractionBroker};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
-use xqcode_proto::{AgentKind, AgentState};
+use xqcode_proto::{AgentKind, AgentState, BlockedKind, InteractionOption};
 
 #[derive(Debug, Clone)]
 pub struct PiAdapter {
@@ -70,6 +73,15 @@ impl AgentAdapter for PiAdapter {
         req: AdapterRunRequest,
         tx: UnboundedSender<AgentEvent>,
     ) -> anyhow::Result<()> {
+        self.run_turn_interactive(req, tx, None).await
+    }
+
+    async fn run_turn_interactive(
+        &self,
+        req: AdapterRunRequest,
+        tx: UnboundedSender<AgentEvent>,
+        interaction_broker: Option<Arc<InteractionBroker>>,
+    ) -> anyhow::Result<()> {
         let args = Self::build_args(&req);
         let mut child = spawn_adapter_process(&self.binary, &args, &req, true)?;
 
@@ -93,11 +105,7 @@ impl AgentAdapter for PiAdapter {
 
         let stderr_handle = tokio::spawn(drain_stderr(stderr));
 
-        let prompt_cmd = json!({
-            "id": format!("req-{}", req.session_id),
-            "type": "prompt",
-            "message": req.prompt,
-        });
+        let prompt_cmd = build_prompt_command(&req);
         let mut cmd_line = serde_json::to_string(&prompt_cmd)?;
         cmd_line.push('\n');
         stdin
@@ -121,6 +129,96 @@ impl AgentAdapter for PiAdapter {
             }
 
             let raw_json = serde_json::from_str::<Value>(trimmed).ok();
+            if let Some(ref val) = raw_json
+                && val.get("type").and_then(|t| t.as_str()) == Some("extension_ui_request")
+            {
+                let req_id = val
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pi-ui")
+                    .to_string();
+                let method = val
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("confirm");
+                let prompt = val
+                    .get("title")
+                    .or_else(|| val.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Pi requested your input")
+                    .to_string();
+                let detail = val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .filter(|m| *m != prompt)
+                    .map(ToString::to_string);
+                let (options, allow_free_text, kind) = match method {
+                    "confirm" => (
+                        vec![
+                            InteractionOption {
+                                id: "confirm".to_string(),
+                                label: "Confirm".to_string(),
+                                description: None,
+                                kind: Some("allow_once".to_string()),
+                            },
+                            InteractionOption {
+                                id: "cancel".to_string(),
+                                label: "Cancel".to_string(),
+                                description: None,
+                                kind: Some("reject_once".to_string()),
+                            },
+                        ],
+                        false,
+                        BlockedKind::Permission,
+                    ),
+                    "select" => {
+                        let opts = val
+                            .get("options")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|o| {
+                                        let label = o.as_str()?;
+                                        Some(InteractionOption {
+                                            id: label.to_string(),
+                                            label: label.to_string(),
+                                            description: None,
+                                            kind: None,
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        (opts, false, BlockedKind::Question)
+                    }
+                    "input" | "editor" => (Vec::new(), true, BlockedKind::Question),
+                    _ => continue,
+                };
+                let resp_payload = if let Some(ref broker) = interaction_broker {
+                    let reply = broker
+                        .request(
+                            req_id.clone(),
+                            prompt,
+                            detail,
+                            options,
+                            allow_free_text,
+                            kind,
+                        )
+                        .await;
+                    build_pi_ui_response(&req_id, method, reply)
+                } else {
+                    json!({
+                        "type": "extension_ui_response",
+                        "id": req_id,
+                        "cancelled": true,
+                    })
+                };
+                let mut line = serde_json::to_string(&resp_payload)?;
+                line.push('\n');
+                let _ = stdin.write_all(line.as_bytes()).await;
+                let _ = stdin.flush().await;
+                continue;
+            }
             let tool_call_id = raw_json.as_ref().and_then(|v| {
                 v.get("toolCallId")
                     .and_then(|id| id.as_str())
@@ -197,6 +295,97 @@ impl AgentAdapter for PiAdapter {
 
         Ok(())
     }
+}
+
+fn build_pi_ui_response(
+    req_id: &str,
+    method: &str,
+    reply: Option<xqcode_proto::InteractionReply>,
+) -> Value {
+    let Some(reply) = reply else {
+        return json!({
+            "type": "extension_ui_response",
+            "id": req_id,
+            "cancelled": true,
+        });
+    };
+    match method {
+        "confirm" => {
+            let confirmed = match reply.option_id.as_deref() {
+                Some("confirm") => true,
+                Some("cancel") => false,
+                _ => reply.approved.unwrap_or(false),
+            };
+            json!({
+                "type": "extension_ui_response",
+                "id": req_id,
+                "confirmed": confirmed,
+            })
+        }
+        "select" => {
+            if let Some(val) = reply.option_id.or(reply.text) {
+                json!({
+                    "type": "extension_ui_response",
+                    "id": req_id,
+                    "value": val,
+                })
+            } else {
+                json!({
+                    "type": "extension_ui_response",
+                    "id": req_id,
+                    "cancelled": true,
+                })
+            }
+        }
+        "input" | "editor" => {
+            if let Some(val) = reply.text.or(reply.option_id) {
+                json!({
+                    "type": "extension_ui_response",
+                    "id": req_id,
+                    "value": val,
+                })
+            } else {
+                json!({
+                    "type": "extension_ui_response",
+                    "id": req_id,
+                    "cancelled": true,
+                })
+            }
+        }
+        _ => json!({
+            "type": "extension_ui_response",
+            "id": req_id,
+            "cancelled": true,
+        }),
+    }
+}
+
+/// Builds a Pi RPC `prompt` command payload, attaching base64 raster images when readable.
+fn build_prompt_command(req: &AdapterRunRequest) -> Value {
+    let mut cmd = json!({
+        "id": format!("req-{}", req.session_id),
+        "type": "prompt",
+        "message": prompt_with_attachment_refs(&req.prompt, &req.attachments),
+    });
+    let images: Vec<Value> = req
+        .attachments
+        .iter()
+        .filter_map(|att| {
+            let (mime_type, data) =
+                read_image_attachment_base64(att, MAX_INLINE_ADAPTER_IMAGE_BYTES)?;
+            Some(json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime_type,
+            }))
+        })
+        .collect();
+    if !images.is_empty()
+        && let Some(obj) = cmd.as_object_mut()
+    {
+        obj.insert("images".to_string(), Value::Array(images));
+    }
+    cmd
 }
 
 /// Pure NDJSON parser for `pi --mode rpc` stdout events.
@@ -282,6 +471,9 @@ pub fn parse_pi_rpc_line(line: &str) -> Vec<AgentEvent> {
                 .or_else(|| val.get("arguments"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if let Some(steps) = parse_plan_steps_from_tool_call(&name, &args) {
+                events.push(AgentEvent::PlanUpdated { steps });
+            }
             events.push(AgentEvent::ToolCall { name, args });
         }
         "tool_execution_end" => {
@@ -304,6 +496,7 @@ pub fn parse_pi_rpc_line(line: &str) -> Vec<AgentEvent> {
                 name,
                 output,
                 is_error,
+                duration_ms: extract_duration_ms(&val),
             });
         }
         "auto_retry_start" => {
@@ -472,6 +665,7 @@ mod tests {
                 name: "bash".into(),
                 output: "Cargo.toml".into(),
                 is_error: false,
+                duration_ms: None,
             }]
         );
     }
@@ -507,5 +701,82 @@ mod tests {
                 summary: Some("All done.".into()),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn pi_rpc_interactive_extension_ui_request_replies_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("fake-pi");
+        let script = r#"#!/bin/sh
+IFS= read -r prompt_line
+echo '{"type":"extension_ui_request","id":"ui-1","method":"select","title":"Choose target","options":["dev","prod"]}'
+IFS= read -r ui_resp
+case "$ui_resp" in
+  *'"id":"ui-1"'*'"value":"prod"'*)
+    echo '{"type":"text_delta","delta":"deployed to prod"}'
+    echo '{"type":"agent_end","summary":"done"}'
+    exit 0
+    ;;
+  *)
+    echo '{"type":"error","message":"unexpected ui response"}'
+    exit 1
+    ;;
+esac
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sid = xqcode_proto::new_id();
+        let broker = Arc::new(InteractionBroker::new(sid, tx.clone()));
+        let req = AdapterRunRequest {
+            session_id: sid,
+            workspace_path: dir.path().display().to_string(),
+            prompt: "deploy".into(),
+            model: None,
+            resume_token: None,
+            attachments: vec![],
+            extra_env: vec![],
+        };
+
+        let adapter = PiAdapter::with_binary(script_path.to_str().unwrap());
+        let broker_task = broker.clone();
+        let runner = tokio::spawn(async move {
+            adapter
+                .run_turn_interactive(req, tx, Some(broker_task))
+                .await
+                .unwrap();
+        });
+
+        let mut saw_ui = false;
+        let mut saw_deployed = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::InteractionRequested { interaction } => {
+                    saw_ui = true;
+                    assert_eq!(interaction.prompt, "Choose target");
+                    assert_eq!(interaction.options.len(), 2);
+                    assert!(broker.respond(
+                        &interaction.request_id,
+                        xqcode_proto::InteractionReply {
+                            option_id: Some("prod".into()),
+                            approved: None,
+                            text: None,
+                        }
+                    ));
+                }
+                AgentEvent::TextDelta(t) if t.contains("deployed to prod") => {
+                    saw_deployed = true;
+                }
+                AgentEvent::Completed { .. } => break,
+                _ => {}
+            }
+        }
+
+        runner.await.unwrap();
+        assert!(saw_ui);
+        assert!(saw_deployed);
     }
 }

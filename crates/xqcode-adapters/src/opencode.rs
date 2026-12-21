@@ -1,6 +1,7 @@
-use crate::acp_client::run_acp_turn;
-use crate::{AdapterRunRequest, AgentAdapter, AgentEvent};
+use crate::acp_client::run_acp_turn_interactive;
+use crate::{AdapterRunRequest, AgentAdapter, AgentEvent, InteractionBroker};
 use async_trait::async_trait;
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use xqcode_proto::AgentKind;
 
@@ -53,7 +54,16 @@ impl AgentAdapter for OpenCodeAdapter {
         req: AdapterRunRequest,
         tx: UnboundedSender<AgentEvent>,
     ) -> anyhow::Result<()> {
-        run_acp_turn(&self.binary, &["acp"], req, tx).await
+        run_acp_turn_interactive(&self.binary, &["acp"], req, tx, None).await
+    }
+
+    async fn run_turn_interactive(
+        &self,
+        req: AdapterRunRequest,
+        tx: UnboundedSender<AgentEvent>,
+        interaction_broker: Option<Arc<InteractionBroker>>,
+    ) -> anyhow::Result<()> {
+        run_acp_turn_interactive(&self.binary, &["acp"], req, tx, interaction_broker).await
     }
 }
 

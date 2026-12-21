@@ -989,6 +989,7 @@ mod tests {
             telemetry: UsageTelemetry::default(),
             cwd: None,
             resume_command: None,
+            plan: Vec::new(),
             created_at: updated_at - Duration::minutes(5),
             updated_at,
         }
@@ -1081,6 +1082,7 @@ mod tests {
             role: ChatRole::User,
             content: "cook it".to_string(),
             tool_name: None,
+            attachments: Vec::new(),
             metadata: None,
             created_at: t0,
         };

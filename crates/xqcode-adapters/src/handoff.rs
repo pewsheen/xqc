@@ -201,6 +201,22 @@ fn collect_touched_files(workspace_path: &str, messages: &[ChatMessage]) -> Vec<
         if files.len() >= MAX_TOUCHED_FILES {
             break;
         }
+        // Preserve attached images/files (including on User messages) across handoffs.
+        for att in &msg.attachments {
+            if files.len() >= MAX_TOUCHED_FILES {
+                break;
+            }
+            if let Some(path) = att
+                .local_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                maybe_push_file_path(path, workspace_path, &mut files, &mut seen);
+            } else if !att.name.trim().is_empty() {
+                push_unique(&mut files, &mut seen, att.name.trim().to_string());
+            }
+        }
         if !matches!(
             msg.role,
             ChatRole::ToolCall | ChatRole::ToolResult | ChatRole::Assistant
@@ -556,6 +572,7 @@ mod tests {
             telemetry: UsageTelemetry::default(),
             cwd: Some("/repo".into()),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -574,6 +591,7 @@ mod tests {
             role,
             content: content.into(),
             tool_name: tool_name.map(ToString::to_string),
+            attachments: Vec::new(),
             metadata,
             created_at: Utc::now(),
         }
@@ -690,5 +708,47 @@ mod tests {
             Some("429 RESOURCE_EXHAUSTED")
         );
         assert!(pkt.next_concrete_step.contains("Resume the mission"));
+    }
+
+    #[test]
+    fn retains_user_message_attachments_in_handoff_touched_files() {
+        let session = sample_session(AgentKind::Claude, AgentState::Idle);
+        let sid = session.id;
+        let mut user_msg = msg(
+            sid,
+            ChatRole::User,
+            "Inspect the attached screenshot and spec",
+            None,
+            None,
+        );
+        user_msg.attachments = vec![
+            xqcode_proto::ChatAttachment {
+                id: new_id(),
+                name: "screen.png".into(),
+                kind: xqcode_proto::AttachmentKind::Image,
+                mime_type: "image/png".into(),
+                size_bytes: 128,
+                sha256: "abc".into(),
+                local_path: Some("/repo/uploads/screen.png".into()),
+                preview_url: None,
+            },
+            xqcode_proto::ChatAttachment {
+                id: new_id(),
+                name: "inline.txt".into(),
+                kind: xqcode_proto::AttachmentKind::File,
+                mime_type: "text/plain".into(),
+                size_bytes: 16,
+                sha256: "def".into(),
+                local_path: None,
+                preview_url: None,
+            },
+        ];
+
+        let pkt = build_handoff_packet(&session, &[user_msg], AgentKind::Codex, None, None);
+        assert!(
+            pkt.touched_files
+                .contains(&"uploads/screen.png".to_string())
+        );
+        assert!(pkt.touched_files.contains(&"inline.txt".to_string()));
     }
 }

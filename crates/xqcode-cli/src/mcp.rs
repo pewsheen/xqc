@@ -12,8 +12,9 @@ use tokio::io::{
 };
 use uuid::Uuid;
 use xqcode_proto::{
-    AgentKind, AgentState, ChatMessage, ChatRole, DaemonRequest, KnowledgeMode, OneForAllConfig,
-    ProviderUsageLimitsConfig, QuotaPolicy, SessionInfo, SessionMode, SwarmPattern,
+    AgentKind, AgentState, AttachmentInput, ChatMessage, ChatRole, DaemonRequest, KnowledgeMode,
+    OneForAllConfig, ProviderUsageLimitsConfig, QuotaPolicy, SessionInfo, SessionMode,
+    SwarmPattern,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -389,6 +390,38 @@ fn optional_string_vec(args: &Map<String, Value>, key: &str) -> Result<Vec<Strin
     }
 }
 
+pub fn attachment_inputs_from_paths(paths: &[PathBuf]) -> Result<Vec<AttachmentInput>> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let abs = if let Ok(canonical) = std::fs::canonicalize(path) {
+            canonical
+        } else if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .context("failed to determine current directory")?
+                .join(path)
+        };
+        out.push(AttachmentInput::LocalPath {
+            path: abs.to_string_lossy().into_owned(),
+            name: None,
+            mime_type: None,
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_attachment_strings(raw_paths: &[String]) -> Result<Vec<AttachmentInput>> {
+    let mut paths = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        if raw.trim().is_empty() {
+            bail!("parameter 'attachments' entries must be non-empty path strings");
+        }
+        paths.push(PathBuf::from(raw));
+    }
+    attachment_inputs_from_paths(&paths)
+}
+
 fn required_agent_vec(args: &Map<String, Value>, key: &str) -> Result<Vec<AgentKind>> {
     let items = args
         .get(key)
@@ -722,6 +755,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     "prompt": {
                         "type": "string",
                         "description": "Prompt text to send to the agent."
+                    },
+                    "attachments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of local file or image paths to attach to the message."
                     },
                     "wait": {
                         "type": "boolean",
@@ -1629,21 +1667,35 @@ impl<B: DaemonBackend> McpServer<B> {
             }
             "xqcode_send_message" => {
                 let session_id = required_uuid(args, "session_id")?;
-                let prompt = required_non_empty_str(args, "prompt")?;
+                let attachment_paths = optional_string_vec(args, "attachments")?;
+                let attachments = resolve_attachment_strings(&attachment_paths)?;
+                let prompt = if attachments.is_empty() {
+                    required_non_empty_str(args, "prompt")?
+                } else {
+                    required_str(args, "prompt")?
+                };
                 let wait = optional_bool(args, "wait")?.unwrap_or(false);
                 let timeout = optional_timeout_duration(args, "timeout_secs")?;
 
                 if !wait {
                     return self
                         .backend
-                        .call(DaemonRequest::SendPrompt { session_id, prompt })
+                        .call(DaemonRequest::SendPrompt {
+                            session_id,
+                            prompt,
+                            attachments,
+                        })
                         .await;
                 }
 
                 let prev_count = fetch_message_count(&mut self.backend, session_id).await?;
                 let prompt_result = self
                     .backend
-                    .call(DaemonRequest::SendPrompt { session_id, prompt })
+                    .call(DaemonRequest::SendPrompt {
+                        session_id,
+                        prompt,
+                        attachments,
+                    })
                     .await?;
                 let outcome = wait_for_session_reply(
                     &mut self.backend,
@@ -1734,6 +1786,7 @@ impl<B: DaemonBackend> McpServer<B> {
                         .call(DaemonRequest::SendPrompt {
                             session_id,
                             prompt: prompt_text,
+                            attachments: Vec::new(),
                         })
                         .await?;
                     if wait {
@@ -2455,6 +2508,16 @@ mod tests {
                     "tool {name} must expose numeric 'timeout_secs' property"
                 );
             }
+            if name == "xqcode_send_message" {
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["attachments"]["type"], "array",
+                    "xqcode_send_message must expose array 'attachments' property"
+                );
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["attachments"]["items"]["type"], "string",
+                    "xqcode_send_message 'attachments' items must be strings"
+                );
+            }
             actual.insert(name);
         }
 
@@ -2788,6 +2851,7 @@ mod tests {
                 DaemonRequest::SendPrompt {
                     session_id: assistant_id,
                     prompt: "status report".to_string(),
+                    attachments: Vec::new(),
                 },
                 DaemonRequest::GetOneForAllConfig,
                 DaemonRequest::SetOneForAllConfig {
@@ -2912,6 +2976,7 @@ mod tests {
                 DaemonRequest::SendPrompt {
                     session_id: sid,
                     prompt: "run tests".to_string(),
+                    attachments: Vec::new(),
                 },
                 DaemonRequest::BroadcastPrompt {
                     prompt: "sync up".to_string(),
@@ -3861,6 +3926,99 @@ mod tests {
         .to_string();
         let bad_resp = err_server.handle_raw(&bad).await.unwrap();
         assert_eq!(bad_resp["result"]["isError"], true);
+        assert!(err_server.backend().recorded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_message_supports_optional_attachments() {
+        let sid = Uuid::now_v7();
+        let existing_path =
+            std::env::temp_dir().join(format!("xqc-mcp-att-{}.txt", Uuid::now_v7()));
+        std::fs::write(&existing_path, b"hello").unwrap();
+        let expected_existing = std::fs::canonicalize(&existing_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let missing_rel = format!("missing-mcp-att-{}.png", Uuid::now_v7());
+        let expected_missing_rel = std::env::current_dir()
+            .unwrap()
+            .join(&missing_rel)
+            .to_string_lossy()
+            .into_owned();
+
+        let mut server = McpServer::new(MockDaemon::empty());
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "xqcode_send_message",
+                "arguments": {
+                    "session_id": sid.to_string(),
+                    "prompt": "",
+                    "attachments": [existing_path.to_string_lossy(), missing_rel]
+                }
+            }
+        })
+        .to_string();
+        let resp = server.handle_raw(&req).await.unwrap();
+        let _ = std::fs::remove_file(&existing_path);
+
+        assert_eq!(resp["result"]["isError"], false, "got: {resp}");
+        assert_eq!(
+            server.backend().recorded,
+            vec![DaemonRequest::SendPrompt {
+                session_id: sid,
+                prompt: String::new(),
+                attachments: vec![
+                    AttachmentInput::LocalPath {
+                        path: expected_existing,
+                        name: None,
+                        mime_type: None,
+                    },
+                    AttachmentInput::LocalPath {
+                        path: expected_missing_rel,
+                        name: None,
+                        mime_type: None,
+                    },
+                ],
+            }]
+        );
+
+        let mut err_server = McpServer::new(MockDaemon::empty());
+        let bad_req = json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "xqcode_send_message",
+                "arguments": {
+                    "session_id": sid.to_string(),
+                    "prompt": "inspect",
+                    "attachments": ["   "]
+                }
+            }
+        })
+        .to_string();
+        let bad_resp = err_server.handle_raw(&bad_req).await.unwrap();
+        assert_eq!(bad_resp["result"]["isError"], true);
+        assert!(err_server.backend().recorded.is_empty());
+
+        let empty_prompt_req = json!({
+            "jsonrpc": "2.0",
+            "id": 203,
+            "method": "tools/call",
+            "params": {
+                "name": "xqcode_send_message",
+                "arguments": {
+                    "session_id": sid.to_string(),
+                    "prompt": ""
+                }
+            }
+        })
+        .to_string();
+        let empty_prompt_resp = err_server.handle_raw(&empty_prompt_req).await.unwrap();
+        assert_eq!(empty_prompt_resp["result"]["isError"], true);
         assert!(err_server.backend().recorded.is_empty());
     }
 }

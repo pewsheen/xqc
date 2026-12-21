@@ -321,12 +321,30 @@ fn first_non_empty_line(text: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn effort_sort_rank(slug: &str) -> u8 {
+    match slug {
+        "low" => 0,
+        "medium" => 1,
+        "high" => 2,
+        "xhigh" => 3,
+        "max" => 4,
+        _ => 255,
+    }
+}
+
+fn push_effort_level(levels: &mut Vec<String>, slug: &str) {
+    if !levels.iter().any(|l| l == slug) {
+        levels.push(slug.to_string());
+        levels.sort_by_key(|l| effort_sort_rank(l));
+    }
+}
+
 /// Parses the tab-separated output of `agy models` into deduplicated base models.
-/// Effort-suffixed variants (`-low`, `-medium`, `-high`, `-xhigh`) are collapsed into
-/// one base model with `supports_effort = true`.
+/// Effort-suffixed variants (`-low`, `-medium`, `-high`, `-xhigh`, `-max`) are collapsed into
+/// one base model with `supports_effort = true` and exact sorted `effort_levels`.
 pub fn parse_agy_models_output(raw: &str) -> Vec<ProviderModelInfo> {
     let mut out: Vec<ProviderModelInfo> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -341,13 +359,14 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<ProviderModelInfo> {
 
         let mut base_id = raw_id.to_string();
         let mut base_label = raw_label.to_string();
-        let mut supports_effort = false;
+        let mut effort_slug: Option<&'static str> = None;
 
-        for (id_suffix, label_suffix) in [
-            ("-xhigh", " (XHigh)"),
-            ("-high", " (High)"),
-            ("-medium", " (Medium)"),
-            ("-low", " (Low)"),
+        for (id_suffix, label_suffix, slug) in [
+            ("-xhigh", " (XHigh)", "xhigh"),
+            ("-medium", " (Medium)", "medium"),
+            ("-high", " (High)", "high"),
+            ("-low", " (Low)", "low"),
+            ("-max", " (Max)", "max"),
         ] {
             if let Some(stripped_id) = raw_id.strip_suffix(id_suffix) {
                 base_id = stripped_id.to_string();
@@ -356,19 +375,30 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<ProviderModelInfo> {
                     .unwrap_or(raw_label)
                     .trim()
                     .to_string();
-                supports_effort = true;
+                effort_slug = Some(slug);
                 break;
             }
         }
 
-        if seen.insert(base_id.clone()) {
+        if let Some(&idx) = index_by_id.get(&base_id) {
+            let existing = &mut out[idx];
+            if let Some(slug) = effort_slug {
+                existing.supports_effort = true;
+                push_effort_level(&mut existing.effort_levels, slug);
+            }
+        } else {
+            let mut effort_levels = Vec::new();
+            if let Some(slug) = effort_slug {
+                effort_levels.push(slug.to_string());
+            }
+            let supports_effort = !effort_levels.is_empty();
+            index_by_id.insert(base_id.clone(), out.len());
             out.push(ProviderModelInfo {
                 id: base_id,
                 label: base_label,
                 supports_effort,
+                effort_levels,
             });
-        } else if supports_effort && let Some(existing) = out.iter_mut().find(|m| m.id == base_id) {
-            existing.supports_effort = true;
         }
     }
 
@@ -877,23 +907,63 @@ mod tests {
     fn parses_live_agy_models_tsv_and_collapses_effort_suffixes() {
         let sample = "\
 Fetching available models...
-gemini-4-neon-high\tGemini 4 Neon (High)
-gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
-gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-4-neon-high\tGemini Neon (High)
+gemini-4-neon-xhigh\tGemini Neon (XHigh)
+gemini-4-neon-low\tGemini Neon (Low)
+gemini-helium-high\tGemini Helium (High)
+gemini-helium-xhigh\tGemini Helium (XHigh)
+gemini-helium-medium\tGemini Helium (Medium)
+gemini-helium-low\tGemini Helium (Low)
 gemini-pro-orchestrator-neon\tOrchestrator (Neon)
 claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)
+future-max-model-max\tFuture Max Model (Max)
+future-max-model-low\tFuture Max Model (Low)
+future-max-model-max\tFuture Max Model (Max)
 ";
         let parsed = parse_agy_models_output(sample);
-        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.len(), 5);
+
         assert_eq!(parsed[0].id, "gemini-4-neon");
-        assert_eq!(parsed[0].label, "Gemini 4 Neon");
+        assert_eq!(parsed[0].label, "Gemini Neon");
         assert!(parsed[0].supports_effort);
-        assert_eq!(parsed[1].id, "gemini-pro-orchestrator-neon");
-        assert_eq!(parsed[1].label, "Orchestrator (Neon)");
-        assert!(!parsed[1].supports_effort);
-        assert_eq!(parsed[2].id, "claude-opus-5-5");
-        assert_eq!(parsed[2].label, "Claude Opus 5.5");
-        assert!(parsed[2].supports_effort);
+        assert_eq!(parsed[0].effort_levels, vec!["low", "high", "xhigh"]);
+
+        assert_eq!(parsed[1].id, "gemini-helium");
+        assert_eq!(parsed[1].label, "Gemini Helium");
+        assert!(parsed[1].supports_effort);
+        assert_eq!(
+            parsed[1].effort_levels,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+
+        assert_eq!(parsed[2].id, "gemini-pro-orchestrator-neon");
+        assert_eq!(parsed[2].label, "Orchestrator (Neon)");
+        assert!(!parsed[2].supports_effort);
+        assert!(parsed[2].effort_levels.is_empty());
+
+        assert_eq!(parsed[3].id, "claude-opus-5-5");
+        assert_eq!(parsed[3].label, "Claude Opus 5.5");
+        assert!(parsed[3].supports_effort);
+        assert_eq!(parsed[3].effort_levels, vec!["low", "medium", "high"]);
+
+        assert_eq!(parsed[4].id, "future-max-model");
+        assert_eq!(parsed[4].label, "Future Max Model");
+        assert!(parsed[4].supports_effort);
+        assert_eq!(parsed[4].effort_levels, vec!["low", "max"]);
+    }
+
+    #[test]
+    fn provider_model_info_deserializes_without_effort_levels_field() {
+        let legacy_json =
+            r#"{"id":"gemini-helium","label":"Gemini Helium","supports_effort":true}"#;
+        let info: ProviderModelInfo = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(info.id, "gemini-helium");
+        assert!(info.supports_effort);
+        assert!(info.effort_levels.is_empty());
+        let reencoded = serde_json::to_string(&info).unwrap();
+        assert!(!reencoded.contains("effort_levels"));
     }
 
     #[test]

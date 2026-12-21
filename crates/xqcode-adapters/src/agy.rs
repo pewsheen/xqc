@@ -1,7 +1,9 @@
 use crate::common::{
-    drain_stderr, emit_error_or_rate_limit, extract_retry_after_from_json, extract_text_content,
-    is_explicit_rate_limit_line, is_rate_limit_error_text, make_error_or_rate_limit_event,
-    parse_retry_after_secs, parse_usage_json, read_line_lossy, spawn_adapter_process,
+    drain_stderr, emit_error_or_rate_limit, extract_duration_ms, extract_retry_after_from_json,
+    extract_text_content, is_explicit_rate_limit_line, is_rate_limit_error_text,
+    make_error_or_rate_limit_event, parse_plan_steps_from_tool_call, parse_retry_after_secs,
+    parse_usage_json, prompt_with_attachment_refs, read_line_lossy, spawn_adapter_process,
+    unique_attachment_parent_dirs,
 };
 use crate::{AdapterRunRequest, AgentAdapter, AgentEvent};
 use async_trait::async_trait;
@@ -38,7 +40,7 @@ impl AgyAdapter {
     pub fn build_args(req: &AdapterRunRequest) -> Vec<String> {
         let mut args = vec![
             "-p".to_string(),
-            req.prompt.clone(),
+            prompt_with_attachment_refs(&req.prompt, &req.attachments),
             "--output-format".to_string(),
             "stream-json".to_string(),
             "--mode".to_string(),
@@ -49,6 +51,10 @@ impl AgyAdapter {
         if let Some(resume) = req.resume_token.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push("--conversation".to_string());
             args.push(resume.to_string());
+        }
+        for dir in unique_attachment_parent_dirs(&req.attachments, &req.workspace_path) {
+            args.push("--add-dir".to_string());
+            args.push(dir.to_string_lossy().into_owned());
         }
         args
     }
@@ -320,14 +326,29 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                 || step_type.eq_ignore_ascii_case("reasoning");
 
             if is_tool_step {
+                let tool_info = step.get("tool_info").filter(|v| v.is_object());
                 let name = step
                     .get("tool_name")
                     .or_else(|| step.get("toolName"))
+                    .or_else(|| tool_info.and_then(|ti| ti.get("name")))
                     .or_else(|| step.get("name"))
                     .or_else(|| step.get("tool"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("tool")
                     .to_string();
+                let args = tool_info
+                    .and_then(|ti| {
+                        ti.get("parameters")
+                            .or_else(|| ti.get("args"))
+                            .or_else(|| ti.get("input"))
+                    })
+                    .or_else(|| step.get("tool_args"))
+                    .or_else(|| step.get("tool_input"))
+                    .or_else(|| step.get("args"))
+                    .or_else(|| step.get("arguments"))
+                    .or_else(|| step.get("input"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let is_done = step_state.eq_ignore_ascii_case("DONE")
                     || step_state.eq_ignore_ascii_case("COMPLETED")
                     || step_state.eq_ignore_ascii_case("ERROR")
@@ -336,15 +357,41 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                 let has_result = step
                     .get("tool_output")
                     .or_else(|| step.get("tool_result"))
+                    .or_else(|| {
+                        tool_info.and_then(|ti| {
+                            ti.get("output")
+                                .or_else(|| ti.get("result"))
+                                .or_else(|| ti.get("error"))
+                        })
+                    })
                     .or_else(|| step.get("output"))
                     .or_else(|| step.get("result"))
                     .is_some();
 
                 if step_type.eq_ignore_ascii_case("tool_result") || is_done || has_result {
-                    let err_val = step.get("error").filter(|v| !v.is_null());
+                    // Emit ToolCall first if DONE arrived without a prior ACTIVE step_update for this step.
+                    if let (Some(st), Some(idx)) = (state.as_deref_mut(), step_index)
+                        && st.emitted_tool_call_steps.insert(idx)
+                    {
+                        if let Some(steps) = parse_plan_steps_from_tool_call(&name, &args) {
+                            events.push(AgentEvent::PlanUpdated { steps });
+                        }
+                        events.push(AgentEvent::ToolCall {
+                            name: name.clone(),
+                            args: args.clone(),
+                        });
+                    }
+                    let err_val = step
+                        .get("error")
+                        .or_else(|| tool_info.and_then(|ti| ti.get("error")))
+                        .filter(|v| !v.is_null());
                     let is_error = step
                         .get("is_error")
                         .or_else(|| step.get("isError"))
+                        .or_else(|| {
+                            tool_info
+                                .and_then(|ti| ti.get("is_error").or_else(|| ti.get("isError")))
+                        })
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false)
                         || step_state.eq_ignore_ascii_case("ERROR")
@@ -353,7 +400,9 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                     let output = if let Some(err) = err_val {
                         extract_text_content(err)
                     } else {
-                        step.get("tool_output")
+                        tool_info
+                            .and_then(|ti| ti.get("output").or_else(|| ti.get("result")))
+                            .or_else(|| step.get("tool_output"))
                             .or_else(|| step.get("tool_result"))
                             .or_else(|| step.get("output"))
                             .or_else(|| step.get("result"))
@@ -361,10 +410,14 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                             .map(extract_text_content)
                             .unwrap_or_default()
                     };
+                    if let Some(steps) = parse_plan_steps_from_tool_call(&name, &args) {
+                        events.push(AgentEvent::PlanUpdated { steps });
+                    }
                     events.push(AgentEvent::ToolResult {
                         name,
                         output,
                         is_error,
+                        duration_ms: extract_duration_ms(step),
                     });
                 } else {
                     let should_emit = match (&mut state, step_index) {
@@ -372,14 +425,9 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                         _ => true,
                     };
                     if should_emit {
-                        let args = step
-                            .get("tool_args")
-                            .or_else(|| step.get("tool_input"))
-                            .or_else(|| step.get("args"))
-                            .or_else(|| step.get("arguments"))
-                            .or_else(|| step.get("input"))
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
+                        if let Some(steps) = parse_plan_steps_from_tool_call(&name, &args) {
+                            events.push(AgentEvent::PlanUpdated { steps });
+                        }
                         events.push(AgentEvent::ToolCall { name, args });
                     }
                 }
@@ -556,6 +604,9 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                                 .or_else(|| block.get("arguments"))
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
+                            if let Some(steps) = parse_plan_steps_from_tool_call(&name, &args) {
+                                events.push(AgentEvent::PlanUpdated { steps });
+                            }
                             events.push(AgentEvent::ToolCall { name, args });
                         }
                         "tool_result" => {
@@ -580,6 +631,7 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                                 name,
                                 output,
                                 is_error,
+                                duration_ms: extract_duration_ms(block),
                             });
                         }
                         _ => {}
@@ -732,6 +784,7 @@ fn parse_agy_json_event(val: &Value, mut state: Option<&mut AgyStreamState>) -> 
                 name,
                 output,
                 is_error,
+                duration_ms: extract_duration_ms(val),
             });
         }
         "usage" | "telemetry" => {
@@ -983,6 +1036,7 @@ mod tests {
             prompt: "explain architecture".into(),
             model: None,
             resume_token: None,
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(
@@ -1004,6 +1058,7 @@ mod tests {
             prompt: "continue".into(),
             model: Some("gemini-2.5-pro".into()),
             resume_token: Some("conv-123".into()),
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(
@@ -1069,8 +1124,46 @@ mod tests {
                 name: "read_file".into(),
                 output: "[workspace]".into(),
                 is_error: false,
+                duration_ms: None,
             }]
         );
+
+        // Real Antigravity CLI `step_update` schema: nested `tool_info.parameters`, `tool_info.output`, and `duration_seconds`.
+        let real_active = r#"{"event":"step_update","step_update":{"conversation_id":"d12","step_index":9,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hello"}}}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(real_active, Some(&mut state)),
+            vec![
+                AgentEvent::SessionToken("d12".into()),
+                AgentEvent::ToolCall {
+                    name: "run_command".into(),
+                    args: json!({"CommandLine": "echo hello"}),
+                }
+            ]
+        );
+        let real_done = r#"{"event":"step_update","step_update":{"conversation_id":"d12","step_index":9,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.534623,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hello"},"output":"Command exited with code 0.\n\nCommand output:\nhello\r\n"}}}"#;
+        assert_eq!(
+            parse_agy_output_line_with_state(real_done, Some(&mut state)),
+            vec![
+                AgentEvent::SessionToken("d12".into()),
+                AgentEvent::ToolResult {
+                    name: "run_command".into(),
+                    output: "Command exited with code 0.\n\nCommand output:\nhello\r\n".into(),
+                    is_error: false,
+                    duration_ms: Some(535),
+                }
+            ]
+        );
+
+        // `update_steps` emits structured PlanUpdated.
+        let plan_done = r#"{"event":"step_update","step_update":{"step_index":10,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect","status":"done"},{"title":"Fix","status":"in_progress"}]},"output":"OK"}}}"#;
+        let plan_evs = parse_agy_output_line_with_state(plan_done, Some(&mut state));
+        assert!(plan_evs.iter().any(|e| matches!(
+            e,
+            AgentEvent::PlanUpdated { steps }
+            if steps.len() == 2
+                && steps[0].status == xqcode_proto::PlanStepStatus::Completed
+                && steps[1].status == xqcode_proto::PlanStepStatus::InProgress
+        )));
 
         // Streaming agent response deltas followed by DONE snapshot must not duplicate text.
         let d1 = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}"#;
@@ -1128,6 +1221,7 @@ mod tests {
             prompt: "ship it".into(),
             model: Some("claude-opus-5-5-high".into()),
             resume_token: None,
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(
@@ -1151,6 +1245,7 @@ mod tests {
             prompt: "deep review".into(),
             model: Some("gemini-4-neon::max".into()),
             resume_token: Some("conv-99".into()),
+            attachments: vec![],
             extra_env: vec![],
         };
         assert_eq!(

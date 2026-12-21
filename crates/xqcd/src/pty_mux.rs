@@ -1332,6 +1332,7 @@ mod tests {
             telemetry: UsageTelemetry::default(),
             cwd: Some("/tmp/orig".into()),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         };

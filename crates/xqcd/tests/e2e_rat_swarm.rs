@@ -383,6 +383,7 @@ async fn e2e_quota_auto_retry_to_done_and_failover_handoff() {
         .call_ok(DaemonRequest::SendPrompt {
             session_id: retry_session.id,
             prompt: "[SIMULATE_429:0.4] prove auto retry recovery".into(),
+            attachments: Vec::new(),
         })
         .await;
 
@@ -453,6 +454,7 @@ async fn e2e_quota_auto_retry_to_done_and_failover_handoff() {
         .call_ok(DaemonRequest::SendPrompt {
             session_id: failover_session.id,
             prompt: "[SIMULATE_429:30] trigger automatic failover".into(),
+            attachments: Vec::new(),
         })
         .await;
 

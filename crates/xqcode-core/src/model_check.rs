@@ -842,6 +842,7 @@ impl DifferentialLedgerHarness {
             telemetry: UsageTelemetry::default(),
             cwd: None,
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         }

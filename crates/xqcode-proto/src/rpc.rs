@@ -1,9 +1,9 @@
 use crate::pairing::{PairedDevice, VoiceCaptureStatus};
 use crate::session::{
-    AgentKind, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, KnowledgeMode, MemoryEntry,
-    ModelPolicyConfig, OneForAllConfig, ProjectRecord, ProviderStatus, ProviderUsageLimitsConfig,
-    ProviderUsageSnapshot, QuotaPolicy, RemoteHostConfig, RemoteTransport, SessionId, SessionInfo,
-    SessionMode, UsageTelemetry,
+    AgentKind, ArtifactKind, ArtifactRef, AttachmentInput, ChatMessage, ChatRole, KnowledgeMode,
+    MemoryEntry, ModelPolicyConfig, OneForAllConfig, PendingInteraction, PlanStep, ProjectRecord,
+    ProviderStatus, ProviderUsageLimitsConfig, ProviderUsageSnapshot, QuotaPolicy,
+    RemoteHostConfig, RemoteTransport, SessionId, SessionInfo, SessionMode, UsageTelemetry,
 };
 use crate::swarm::{HandoffPacket, SwarmId, SwarmPattern, SwarmRun};
 use chrono::{DateTime, Utc};
@@ -50,6 +50,8 @@ pub enum DaemonRequest {
     SendPrompt {
         session_id: SessionId,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentInput>,
     },
     PtyInput {
         session_id: SessionId,
@@ -69,6 +71,16 @@ pub enum DaemonRequest {
         session_id: SessionId,
         approved: bool,
         note: Option<String>,
+    },
+    RespondInteraction {
+        session_id: SessionId,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     KillSession {
         session_id: SessionId,
@@ -359,6 +371,17 @@ pub enum DaemonEvent {
     },
     ModelPolicyUpdated {
         config: ModelPolicyConfig,
+    },
+    InteractionRequested {
+        interaction: PendingInteraction,
+    },
+    InteractionResolved {
+        session_id: SessionId,
+        request_id: String,
+    },
+    PlanUpdated {
+        session_id: SessionId,
+        steps: Vec<PlanStep>,
     },
 }
 

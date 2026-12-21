@@ -833,6 +833,19 @@ impl EntityInputHandler for XqcodeApp {
                 reversed: false,
             });
         }
+        if let Some(sid) = self.state.active_interaction_input {
+            let text = self
+                .state
+                .interaction_text_drafts
+                .get(&sid)
+                .map(String::as_str)
+                .unwrap_or("");
+            let end = offset_to_utf16(text, text.len());
+            return Some(UTF16Selection {
+                range: end..end,
+                reversed: false,
+            });
+        }
         if !self.is_composer_input_active() {
             return None;
         }
@@ -851,7 +864,10 @@ impl EntityInputHandler for XqcodeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.state.command_palette_open || self.state.is_renaming() {
+        if self.state.command_palette_open
+            || self.state.is_renaming()
+            || self.state.active_interaction_input.is_some()
+        {
             return self
                 .aux_marked_range
                 .clone()
@@ -911,6 +927,22 @@ impl EntityInputHandler for XqcodeApp {
             return;
         }
 
+        if let Some(sid) = self.state.active_interaction_input {
+            let draft = self.state.interaction_text_drafts.entry(sid).or_default();
+            let target = match range_utf16 {
+                Some(r) => range_from_utf16(draft, r),
+                None => self.aux_marked_range.take().unwrap_or_else(|| {
+                    let len = draft.len();
+                    len..len
+                }),
+            };
+            self.aux_marked_range = None;
+            let sanitized = new_text.replace(['\r', '\n'], " ");
+            draft.replace_range(target, &sanitized);
+            cx.notify();
+            return;
+        }
+
         if !self.is_composer_input_active() {
             return;
         }
@@ -964,6 +996,24 @@ impl EntityInputHandler for XqcodeApp {
             return;
         }
 
+        if let Some(sid) = self.state.active_interaction_input {
+            let draft = self.state.interaction_text_drafts.entry(sid).or_default();
+            let target = match range_utf16 {
+                Some(r) => range_from_utf16(draft, r),
+                None => self.aux_marked_range.take().unwrap_or_else(|| {
+                    let len = draft.len();
+                    len..len
+                }),
+            };
+            let start = target.start;
+            let sanitized = new_text.replace(['\r', '\n'], " ");
+            draft.replace_range(target, &sanitized);
+            self.aux_marked_range =
+                (!sanitized.is_empty()).then_some(start..start + sanitized.len());
+            cx.notify();
+            return;
+        }
+
         if !self.is_composer_input_active() {
             return;
         }
@@ -983,7 +1033,10 @@ impl EntityInputHandler for XqcodeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        if self.state.command_palette_open || self.state.is_renaming() {
+        if self.state.command_palette_open
+            || self.state.is_renaming()
+            || self.state.active_interaction_input.is_some()
+        {
             return Some(Bounds::new(
                 element_bounds.origin,
                 size(px(2.), px(COMPOSER_LINE_HEIGHT)),

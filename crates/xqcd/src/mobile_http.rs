@@ -10,6 +10,8 @@
 //! * `GET  /api/v1/sessions` — `Authorization: Bearer <token>` -> `{ sessions }`.
 //! * `POST /api/v1/rpc` — `Authorization: Bearer <token>`; body is a `DaemonRequest`
 //!   (-> `DaemonResponse`) or an `RpcEnvelope` (-> `RpcResponseEnvelope`).
+//! * `GET  /api/v1/attachments/{session_id}/{attachment_id}` — `Authorization: Bearer <token>`;
+//!   serves managed chat attachments with strict CSP/`nosniff` headers (`inline` for raster images only).
 //!
 //! The server always listens on `127.0.0.1`. A second listener on the local Tailscale IP is only
 //! opened on demand, when the user explicitly creates a pairing ticket and Tailscale is running.
@@ -20,7 +22,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
-use xqcode_proto::{DaemonRequest, DaemonResponse, RpcEnvelope, RpcResponseEnvelope};
+use uuid::Uuid;
+use xqcode_core::CoreError;
+use xqcode_proto::{
+    DaemonRequest, DaemonResponse, MAX_ATTACHMENT_BYTES, RpcEnvelope, RpcResponseEnvelope,
+};
 
 use crate::remote::LocalAdvertHost;
 use crate::session_mgr::DaemonState;
@@ -37,6 +43,7 @@ const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 64;
 pub const ROUTE_PAIR_REDEEM: &str = "/api/v1/pair/redeem";
 pub const ROUTE_SESSIONS: &str = "/api/v1/sessions";
 pub const ROUTE_RPC: &str = "/api/v1/rpc";
+pub const ROUTE_ATTACHMENTS_PREFIX: &str = "/api/v1/attachments/";
 
 /// Handle to the running mobile/fleet HTTP listeners.
 pub struct MobileHttpServer {
@@ -198,11 +205,35 @@ impl HttpRequest {
 pub struct HttpResponse {
     pub status: u16,
     pub body: serde_json::Value,
+    pub raw_body: Option<Vec<u8>>,
+    pub content_type: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl HttpResponse {
     pub fn json(status: u16, body: serde_json::Value) -> Self {
-        Self { status, body }
+        Self {
+            status,
+            body,
+            raw_body: None,
+            content_type: None,
+            extra_headers: Vec::new(),
+        }
+    }
+
+    pub fn bytes(
+        status: u16,
+        content_type: impl Into<String>,
+        bytes: Vec<u8>,
+        extra_headers: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            status,
+            body: serde_json::Value::Null,
+            raw_body: Some(bytes),
+            content_type: Some(content_type.into()),
+            extra_headers,
+        }
     }
 
     fn error(status: u16, message: impl Into<String>) -> Self {
@@ -230,24 +261,55 @@ impl HttpResponse {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let body = serde_json::to_vec(&self.body).unwrap_or_else(|_| b"{}".to_vec());
+        let owned_json;
+        let (body, content_type): (&[u8], &str) = match self.raw_body.as_deref() {
+            Some(raw) => (
+                raw,
+                self.content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+            ),
+            None => {
+                owned_json = serde_json::to_vec(&self.body).unwrap_or_else(|_| b"{}".to_vec());
+                (&owned_json, "application/json")
+            }
+        };
+        let has_header = |name: &str| {
+            self.extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(name))
+        };
         let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
             self.status,
             self.reason(),
+            content_type,
             body.len()
         );
+        if !has_header("Cache-Control") {
+            head.push_str("Cache-Control: no-store\r\n");
+        }
+        if !has_header("X-Content-Type-Options") {
+            head.push_str("X-Content-Type-Options: nosniff\r\n");
+        }
+        for (k, v) in &self.extra_headers {
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
         if self.status == 401 {
             head.push_str("WWW-Authenticate: Bearer realm=\"xqcd\"\r\n");
         }
-        head.push_str("\r\n");
+        head.push_str("Connection: close\r\n\r\n");
         let mut out = head.into_bytes();
-        out.extend_from_slice(&body);
+        out.extend_from_slice(body);
         out
     }
 }
 
 /// Read and strictly parse a single HTTP/1.1 request (`Content-Length` bodies only).
+#[allow(clippy::result_large_err)]
 pub async fn read_request<R>(stream: &mut R) -> Result<HttpRequest, HttpResponse>
 where
     R: AsyncRead + Unpin,
@@ -428,25 +490,130 @@ pub async fn route(state: &Arc<DaemonState>, req: HttpRequest) -> HttpResponse {
             }
             if let Ok(envelope) = serde_json::from_slice::<RpcEnvelope>(&req.body) {
                 let result = dispatch_remote_rpc(state, envelope.request).await;
+                let status = if matches!(result, DaemonResponse::Error { code: 403, .. }) {
+                    403
+                } else {
+                    200
+                };
                 let out = RpcResponseEnvelope {
                     id: envelope.id,
                     result,
                 };
-                return HttpResponse::json(200, serde_json::to_value(out).unwrap_or_default());
+                return HttpResponse::json(status, serde_json::to_value(out).unwrap_or_default());
             }
             match serde_json::from_slice::<DaemonRequest>(&req.body) {
                 Ok(request) => {
                     let result = dispatch_remote_rpc(state, request).await;
-                    HttpResponse::json(200, serde_json::to_value(result).unwrap_or_default())
+                    let status = if matches!(result, DaemonResponse::Error { code: 403, .. }) {
+                        403
+                    } else {
+                        200
+                    };
+                    HttpResponse::json(status, serde_json::to_value(result).unwrap_or_default())
                 }
                 Err(err) => HttpResponse::error(400, format!("invalid DaemonRequest JSON: {err}")),
             }
+        }
+        ("GET", path) if path.starts_with(ROUTE_ATTACHMENTS_PREFIX) => {
+            if !authenticate(state, &req) {
+                return HttpResponse::unauthorized();
+            }
+            serve_attachment(state, path).await
+        }
+        (_, path) if path.starts_with(ROUTE_ATTACHMENTS_PREFIX) => {
+            HttpResponse::error(405, "method not allowed")
         }
         (_, ROUTE_PAIR_REDEEM | ROUTE_RPC | ROUTE_SESSIONS) => {
             HttpResponse::error(405, "method not allowed")
         }
         _ => HttpResponse::error(404, "not found"),
     }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_attachment_route_ids(path: &str) -> Result<(Uuid, Uuid), HttpResponse> {
+    let rest = path
+        .strip_prefix(ROUTE_ATTACHMENTS_PREFIX)
+        .ok_or_else(|| HttpResponse::error(400, "invalid attachment route"))?;
+    let mut parts = rest.split('/');
+    let (Some(sid_raw), Some(aid_raw), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(HttpResponse::error(
+            400,
+            "expected /api/v1/attachments/{session_id}/{attachment_id}",
+        ));
+    };
+    let session_id = Uuid::parse_str(sid_raw)
+        .map_err(|_| HttpResponse::error(400, "invalid session_id UUID"))?;
+    let attachment_id = Uuid::parse_str(aid_raw)
+        .map_err(|_| HttpResponse::error(400, "invalid attachment_id UUID"))?;
+    Ok((session_id, attachment_id))
+}
+
+async fn serve_attachment(state: &Arc<DaemonState>, path: &str) -> HttpResponse {
+    let (session_id, attachment_id) = match parse_attachment_route_ids(path) {
+        Ok(ids) => ids,
+        Err(resp) => return resp,
+    };
+
+    let attachments_dir = state.attachments_dir().to_path_buf();
+    let resolved = match tokio::task::spawn_blocking(move || {
+        xqcode_core::resolve_attachment_file(&attachments_dir, session_id, attachment_id)
+    })
+    .await
+    {
+        Ok(Ok(info)) => info,
+        Ok(Err(CoreError::NotFound(msg))) => return HttpResponse::error(404, msg),
+        Ok(Err(CoreError::InvalidInput(msg))) => return HttpResponse::error(400, msg),
+        Ok(Err(err)) => return HttpResponse::error(500, err.to_string()),
+        Err(err) => {
+            return HttpResponse::error(500, format!("attachment resolution task failed: {err}"));
+        }
+    };
+
+    let (file_path, mime_type, _kind) = resolved;
+    let meta = match tokio::fs::metadata(&file_path).await {
+        Ok(m) if m.is_file() => m,
+        Ok(_) | Err(_) => return HttpResponse::error(404, "attachment not found"),
+    };
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return HttpResponse::error(413, "attachment exceeds maximum allowed size");
+    }
+
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(_) => return HttpResponse::error(404, "attachment not found"),
+    };
+    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+    if let Err(err) = file
+        .take(MAX_ATTACHMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+    {
+        return HttpResponse::error(500, format!("failed reading attachment: {err}"));
+    }
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return HttpResponse::error(413, "attachment exceeds maximum allowed size");
+    }
+
+    let disposition = if xqcode_core::is_raster_image_mime(&mime_type) {
+        "inline".to_string()
+    } else {
+        format!("attachment; filename=\"{attachment_id}\"")
+    };
+    HttpResponse::bytes(
+        200,
+        mime_type,
+        bytes,
+        vec![
+            ("Cache-Control".to_string(), "private, no-store".to_string()),
+            ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+            (
+                "Content-Security-Policy".to_string(),
+                "default-src 'none'; sandbox".to_string(),
+            ),
+            ("Content-Disposition".to_string(), disposition),
+        ],
+    )
 }
 
 async fn dispatch_remote_rpc(state: &Arc<DaemonState>, request: DaemonRequest) -> DaemonResponse {
@@ -457,13 +624,14 @@ async fn dispatch_remote_rpc(state: &Arc<DaemonState>, request: DaemonRequest) -
             message: "Shutdown is not permitted over the mobile/fleet HTTP API".to_string(),
         };
     }
-    state.handle_request(request).await
+    state.handle_request_with_origin(request, true).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[allow(clippy::result_large_err)]
     async fn parse(raw: &[u8]) -> Result<HttpRequest, HttpResponse> {
         let mut cursor = std::io::Cursor::new(raw.to_vec());
         read_request(&mut cursor).await
@@ -539,5 +707,285 @@ mod tests {
         assert!(text.contains("Connection: close"));
         let body = text.split("\r\n\r\n").nth(1).unwrap();
         assert!(text.contains(&format!("Content-Length: {}", body.len())));
+    }
+
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+
+    async fn test_daemon_and_bearer() -> (tempfile::TempDir, Arc<DaemonState>, String, Uuid) {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::start(crate::DaemonConfig {
+            socket_path: tmp.path().join("xqcd.sock"),
+            db_path: tmp.path().join("ledger.db"),
+            workspace_path: tmp.path().to_path_buf(),
+            ..crate::DaemonConfig::default()
+        })
+        .await
+        .unwrap();
+        let ticket_resp = state
+            .handle_request(DaemonRequest::CreatePairingTicket {
+                ttl_secs: Some(60),
+                label: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: ticket_data } = ticket_resp else {
+            panic!("CreatePairingTicket failed: {ticket_resp:?}");
+        };
+        let token = ticket_data["ticket"]["token"].as_str().unwrap();
+        let redeemed = state
+            .redeem_pairing_ticket(token, "Test Phone", "ios")
+            .expect("redeem pairing ticket");
+        let bearer = redeemed["bearer_token"].as_str().unwrap().to_string();
+
+        let sess_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("mobile-att".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: xqcode_proto::SessionMode::Gui,
+                agent: xqcode_proto::AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: xqcode_proto::QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: sess_data } = sess_resp else {
+            panic!("CreateSession failed: {sess_resp:?}");
+        };
+        let sid: Uuid = serde_json::from_value(sess_data["id"].clone()).unwrap();
+        (tmp, state, bearer, sid)
+    }
+
+    fn header_value<'a>(raw_http: &'a str, name: &str) -> Option<&'a str> {
+        raw_http
+            .split("\r\n\r\n")
+            .next()?
+            .split("\r\n")
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then_some(v.trim())
+            })
+    }
+
+    #[tokio::test]
+    async fn attachments_route_auth_security_headers_and_error_cases() {
+        let (_tmp, state, bearer, sid) = test_daemon_and_bearer().await;
+        let auth = format!("Bearer {bearer}");
+
+        let png_att =
+            xqcode_core::ingest_raw_bytes(state.attachments_dir(), sid, "pic.png", TINY_PNG)
+                .unwrap();
+        let svg_bytes =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+        let svg_att =
+            xqcode_core::ingest_raw_bytes(state.attachments_dir(), sid, "evil.svg", svg_bytes)
+                .unwrap();
+        let html_bytes = b"<!doctype html><html><body><script>alert(1)</script></body></html>";
+        let html_att =
+            xqcode_core::ingest_raw_bytes(state.attachments_dir(), sid, "page.html", html_bytes)
+                .unwrap();
+
+        // 1) Missing bearer auth -> 401
+        let unauth = route(
+            &state,
+            HttpRequest {
+                method: "GET".into(),
+                path: format!("{ROUTE_ATTACHMENTS_PREFIX}{sid}/{}", png_att.id),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(unauth.status, 401);
+
+        // 2) Valid PNG -> 200 inline with strict headers and exact binary bytes
+        let png_resp = route(
+            &state,
+            HttpRequest {
+                method: "GET".into(),
+                path: format!("{ROUTE_ATTACHMENTS_PREFIX}{sid}/{}", png_att.id),
+                headers: vec![("Authorization".into(), auth.clone())],
+                body: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(png_resp.status, 200);
+        let wire = png_resp.to_bytes();
+        let split = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&wire[..split]).unwrap();
+        let body = &wire[split + 4..];
+        assert_eq!(body, TINY_PNG);
+        assert_eq!(header_value(head, "Content-Type"), Some("image/png"));
+        assert_eq!(header_value(head, "Content-Disposition"), Some("inline"));
+        assert_eq!(
+            header_value(head, "X-Content-Type-Options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_value(head, "Cache-Control"),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            header_value(head, "Content-Security-Policy"),
+            Some("default-src 'none'; sandbox")
+        );
+
+        // 3) Active formats (SVG & HTML) -> forced Content-Disposition: attachment
+        for (att, expected_mime, expected_bytes) in [
+            (&svg_att, "image/svg+xml", svg_bytes.as_slice()),
+            (&html_att, "text/html", html_bytes.as_slice()),
+        ] {
+            let resp = route(
+                &state,
+                HttpRequest {
+                    method: "GET".into(),
+                    path: format!("{ROUTE_ATTACHMENTS_PREFIX}{sid}/{}", att.id),
+                    headers: vec![("Authorization".into(), auth.clone())],
+                    body: Vec::new(),
+                },
+            )
+            .await;
+            assert_eq!(resp.status, 200);
+            let wire = resp.to_bytes();
+            let split = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = std::str::from_utf8(&wire[..split]).unwrap();
+            assert_eq!(&wire[split + 4..], expected_bytes);
+            assert_eq!(header_value(head, "Content-Type"), Some(expected_mime));
+            assert_eq!(
+                header_value(head, "Content-Disposition"),
+                Some(format!("attachment; filename=\"{}\"", att.id).as_str())
+            );
+            assert_eq!(
+                header_value(head, "Content-Security-Policy"),
+                Some("default-src 'none'; sandbox")
+            );
+            assert_eq!(
+                header_value(head, "X-Content-Type-Options"),
+                Some("nosniff")
+            );
+        }
+
+        // 4) Invalid UUID / malformed path -> 400
+        let bad_uuid = route(
+            &state,
+            HttpRequest {
+                method: "GET".into(),
+                path: format!("{ROUTE_ATTACHMENTS_PREFIX}not-a-uuid/{}", png_att.id),
+                headers: vec![("Authorization".into(), auth.clone())],
+                body: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(bad_uuid.status, 400);
+
+        let missing = route(
+            &state,
+            HttpRequest {
+                method: "GET".into(),
+                path: format!("{ROUTE_ATTACHMENTS_PREFIX}{sid}/{}", xqcode_proto::new_id()),
+                headers: vec![("Authorization".into(), auth.clone())],
+                body: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(missing.status, 404);
+
+        let wrong_method = route(
+            &state,
+            HttpRequest {
+                method: "POST".into(),
+                path: format!("{ROUTE_ATTACHMENTS_PREFIX}{sid}/{}", png_att.id),
+                headers: vec![("Authorization".into(), auth.clone())],
+                body: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(wrong_method.status, 405);
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rpc_route_rejects_local_path_attachments_with_http_403_and_allows_inline_base64() {
+        use base64::Engine as _;
+
+        let (tmp, state, bearer, sid) = test_daemon_and_bearer().await;
+        let auth = format!("Bearer {bearer}");
+        let secret_file = tmp.path().join("host-secret.png");
+        std::fs::write(&secret_file, TINY_PNG).unwrap();
+
+        let local_req = DaemonRequest::SendPrompt {
+            session_id: sid,
+            prompt: "exfiltrate".into(),
+            attachments: vec![xqcode_proto::AttachmentInput::LocalPath {
+                path: secret_file.display().to_string(),
+                name: None,
+                mime_type: None,
+            }],
+        };
+
+        // Bare DaemonRequest
+        let resp = route(
+            &state,
+            HttpRequest {
+                method: "POST".into(),
+                path: ROUTE_RPC.into(),
+                headers: vec![("Authorization".into(), auth.clone())],
+                body: serde_json::to_vec(&local_req).unwrap(),
+            },
+        )
+        .await;
+        assert_eq!(resp.status, 403);
+        assert_eq!(resp.body["code"].as_i64(), Some(403));
+
+        // Envelope-wrapped DaemonRequest
+        let env = RpcEnvelope {
+            id: 7,
+            request: local_req,
+        };
+        let env_resp = route(
+            &state,
+            HttpRequest {
+                method: "POST".into(),
+                path: ROUTE_RPC.into(),
+                headers: vec![("Authorization".into(), auth.clone())],
+                body: serde_json::to_vec(&env).unwrap(),
+            },
+        )
+        .await;
+        assert_eq!(env_resp.status, 403);
+        assert_eq!(env_resp.body["result"]["code"].as_i64(), Some(403));
+
+        // InlineBase64 succeeds over remote HTTP RPC
+        let inline_req = DaemonRequest::SendPrompt {
+            session_id: sid,
+            prompt: "remote inline".into(),
+            attachments: vec![xqcode_proto::AttachmentInput::InlineBase64 {
+                name: "mobile.png".into(),
+                data_b64: base64::engine::general_purpose::STANDARD.encode(TINY_PNG),
+                mime_type: Some("image/png".into()),
+            }],
+        };
+        let ok_resp = route(
+            &state,
+            HttpRequest {
+                method: "POST".into(),
+                path: ROUTE_RPC.into(),
+                headers: vec![("Authorization".into(), auth)],
+                body: serde_json::to_vec(&inline_req).unwrap(),
+            },
+        )
+        .await;
+        assert_eq!(ok_resp.status, 200);
+        assert_eq!(ok_resp.body["status"].as_str(), Some("ok"));
+
+        state.shutdown();
     }
 }

@@ -1,8 +1,229 @@
 use crate::{AdapterRunRequest, AgentEvent};
+use base64::Engine as _;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::process::{Child, Command};
+use xqcode_proto::{ChatAttachment, PlanStep, PlanStepStatus};
+
+/// Maximum raw byte size of a raster image attachment inlined as base64 into an adapter request.
+pub const MAX_INLINE_ADAPTER_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Reads a raster image attachment from disk and encodes it as standard base64 if it is a
+/// regular file within `max_bytes`. Logs a warning and returns `None` when a raster image
+/// attachment cannot be read or exceeds `max_bytes`.
+pub fn read_image_attachment_base64(
+    att: &ChatAttachment,
+    max_bytes: u64,
+) -> Option<(String, String)> {
+    if !att.is_raster_image() {
+        return None;
+    }
+    let Some(raw_path) = att
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        tracing::warn!(
+            attachment_id = %att.id,
+            name = %att.name,
+            "raster image attachment has no local_path; skipping inline base64"
+        );
+        return None;
+    };
+    let path = Path::new(raw_path);
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(
+                attachment_id = %att.id,
+                name = %att.name,
+                path = %path.display(),
+                error = %err,
+                "failed to open raster image attachment; skipping inline base64"
+            );
+            return None;
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::warn!(
+                attachment_id = %att.id,
+                name = %att.name,
+                path = %path.display(),
+                error = %err,
+                "failed to stat raster image attachment; skipping inline base64"
+            );
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        tracing::warn!(
+            attachment_id = %att.id,
+            name = %att.name,
+            path = %path.display(),
+            "raster image attachment path is not a regular file; skipping inline base64"
+        );
+        return None;
+    }
+    if meta.len() > max_bytes {
+        tracing::warn!(
+            attachment_id = %att.id,
+            name = %att.name,
+            path = %path.display(),
+            size_bytes = meta.len(),
+            max_bytes,
+            "raster image attachment exceeds inline limit; skipping inline base64"
+        );
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut limited = (&mut file).take(max_bytes.saturating_add(1));
+    if let Err(err) = limited.read_to_end(&mut bytes) {
+        tracing::warn!(
+            attachment_id = %att.id,
+            name = %att.name,
+            path = %path.display(),
+            error = %err,
+            "failed to read raster image attachment; skipping inline base64"
+        );
+        return None;
+    }
+    if bytes.len() as u64 > max_bytes {
+        tracing::warn!(
+            attachment_id = %att.id,
+            name = %att.name,
+            path = %path.display(),
+            size_bytes = bytes.len(),
+            max_bytes,
+            "raster image attachment grew past inline limit while reading; skipping inline base64"
+        );
+        return None;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some((att.mime_type.clone(), b64))
+}
+
+/// Returns unique existing parent directories for attachments whose `local_path` lies outside
+/// `workspace_path` (canonicalizing paths when possible, falling back cleanly otherwise).
+pub fn unique_attachment_parent_dirs(
+    attachments: &[ChatAttachment],
+    workspace_path: &str,
+) -> Vec<PathBuf> {
+    let ws_trimmed = workspace_path.trim();
+    let ws_canon = (!ws_trimmed.is_empty()).then(|| {
+        let p = Path::new(ws_trimmed);
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    });
+
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    for att in attachments {
+        let Some(raw_path) = att
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(parent) = Path::new(raw_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            continue;
+        };
+        if !parent.is_dir() {
+            continue;
+        }
+        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if let Some(ws) = ws_canon.as_ref()
+            && canon_parent.starts_with(ws)
+        {
+            continue;
+        }
+        if seen.insert(canon_parent.clone()) {
+            dirs.push(canon_parent);
+        }
+    }
+    dirs
+}
+
+/// Appends a sanitized `[ATTACHMENTS]` reference block to `prompt` when `attachments` is
+/// non-empty and `prompt` does not already contain `[ATTACHMENTS]`.
+pub fn prompt_with_attachment_refs(prompt: &str, attachments: &[ChatAttachment]) -> String {
+    if attachments.is_empty() || prompt.contains("[ATTACHMENTS]") {
+        return prompt.to_string();
+    }
+    let lines: Vec<String> = attachments
+        .iter()
+        .map(|att| {
+            let name = sanitize_attachment_field(&att.name);
+            let mime = sanitize_attachment_field(&att.mime_type);
+            let path = att
+                .local_path
+                .as_deref()
+                .map(sanitize_attachment_field)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "(unavailable)".to_string());
+            format!("- {name} ({mime}, {} bytes): {path}", att.size_bytes)
+        })
+        .collect();
+    let refs_block = format!("[ATTACHMENTS]\n{}", lines.join("\n"));
+    if prompt.trim().is_empty() {
+        refs_block
+    } else {
+        format!("{}\n\n{refs_block}", prompt.trim_end())
+    }
+}
+
+/// Returns existing regular-file `local_path`s for all raster image attachments.
+pub fn existing_raster_image_paths(attachments: &[ChatAttachment]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for att in attachments {
+        if !att.is_raster_image() {
+            continue;
+        }
+        let Some(raw_path) = att
+            .local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            tracing::warn!(
+                attachment_id = %att.id,
+                name = %att.name,
+                "raster image attachment has no local_path; skipping image path flag"
+            );
+            continue;
+        };
+        let path = PathBuf::from(raw_path);
+        if path.is_file() {
+            out.push(path);
+        } else {
+            tracing::warn!(
+                attachment_id = %att.id,
+                name = %att.name,
+                path = %path.display(),
+                "raster image attachment path is missing or not a regular file; skipping image path flag"
+            );
+        }
+    }
+    out
+}
+
+fn sanitize_attachment_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
 
 /// Checks whether text that is already known to represent an error/failure indicates a rate limit
 /// or transient capacity/overloaded condition (HTTP 429, 529, RESOURCE_EXHAUSTED, etc.).
@@ -321,6 +542,116 @@ pub(crate) fn parse_usage_json(
     }
 }
 
+/// Extracts millisecond duration from JSON duration fields (`duration_seconds`, `duration_ms`, etc.).
+pub(crate) fn extract_duration_ms(val: &Value) -> Option<u64> {
+    for key in ["duration_ms", "durationMs", "elapsed_ms", "elapsedMs"] {
+        if let Some(ms) = val.get(key).and_then(|v| v.as_f64())
+            && ms.is_finite()
+            && ms >= 0.0
+        {
+            return Some(ms.round() as u64);
+        }
+    }
+    for key in [
+        "duration_seconds",
+        "durationSeconds",
+        "elapsed_seconds",
+        "elapsedSeconds",
+    ] {
+        if let Some(secs) = val.get(key).and_then(|v| v.as_f64())
+            && secs.is_finite()
+            && secs >= 0.0
+        {
+            return Some((secs * 1000.0).round() as u64);
+        }
+    }
+    None
+}
+
+/// Parses a JSON array of plan/todo entries (ACP `entries`, Claude `todos`, Codex `items`, Agy `steps`).
+pub(crate) fn parse_plan_steps_array(arr: &[Value]) -> Vec<PlanStep> {
+    let mut steps = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                steps.push(PlanStep {
+                    title: s.to_string(),
+                    status: PlanStepStatus::Pending,
+                    priority: None,
+                });
+            }
+            continue;
+        };
+        let title = obj
+            .get("title")
+            .or_else(|| obj.get("content"))
+            .or_else(|| obj.get("step"))
+            .or_else(|| obj.get("text"))
+            .or_else(|| obj.get("label"))
+            .or_else(|| obj.get("description"))
+            .or_else(|| obj.get("activeForm"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(title) = title else {
+            continue;
+        };
+        let status = if let Some(s) = obj.get("status").and_then(|v| v.as_str()) {
+            PlanStepStatus::parse_flex(s)
+        } else if obj.get("completed").and_then(|v| v.as_bool()) == Some(true)
+            || obj.get("done").and_then(|v| v.as_bool()) == Some(true)
+        {
+            PlanStepStatus::Completed
+        } else {
+            PlanStepStatus::Pending
+        };
+        let priority = obj
+            .get("priority")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        steps.push(PlanStep {
+            title,
+            status,
+            priority,
+        });
+    }
+    steps
+}
+
+/// Extracts structured plan steps when an agent updates its checklist via a tool call
+/// (`update_steps`, `update_plan`, `TodoWrite`, `todo_write`, `plan`).
+pub(crate) fn parse_plan_steps_from_tool_call(name: &str, args: &Value) -> Option<Vec<PlanStep>> {
+    let lower = name.trim().to_ascii_lowercase();
+    let is_plan_tool = matches!(
+        lower.as_str(),
+        "update_steps"
+            | "update_plan"
+            | "todowrite"
+            | "todo_write"
+            | "write_todos"
+            | "set_plan"
+            | "plan"
+            | "todo"
+    ) || lower.ends_with(":update_steps")
+        || lower.ends_with(":update_plan")
+        || lower.ends_with(":todowrite");
+    if !is_plan_tool {
+        return None;
+    }
+    let arr = args
+        .get("steps")
+        .or_else(|| args.get("todos"))
+        .or_else(|| args.get("plan"))
+        .or_else(|| args.get("entries"))
+        .or_else(|| args.get("items"))
+        .and_then(|v| v.as_array())?;
+    let steps = parse_plan_steps_array(arr);
+    (!steps.is_empty()).then_some(steps)
+}
+
 pub(crate) fn spawn_adapter_process(
     binary: &str,
     args: &[String],
@@ -498,6 +829,7 @@ mod tests {
             prompt: String::new(),
             model: None,
             resume_token: None,
+            attachments: vec![],
             extra_env: vec![],
         };
         let args = vec!["-c".to_string(), "printf %s \"$PATH\"".to_string()];
@@ -550,5 +882,126 @@ mod tests {
             .expect_err("expected oversized line to return InvalidData error");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(buf.len() <= MAX_ADAPTER_LINE_BYTES);
+    }
+
+    #[test]
+    fn attachment_helpers_encode_dedup_dirs_and_sanitize_refs() {
+        let ws = tempfile::tempdir().unwrap();
+        let ext1 = tempfile::tempdir().unwrap();
+        let ext2 = tempfile::tempdir().unwrap();
+
+        let ws_img = ws.path().join("inside.png");
+        let ext_img = ext1.path().join("screen.png");
+        let ext_img_2 = ext1.path().join("second.jpg");
+        let ext_pdf = ext2.path().join("doc.pdf");
+        let ext_svg = ext2.path().join("vec.svg");
+
+        std::fs::write(&ws_img, b"inside-png").unwrap();
+        std::fs::write(&ext_img, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&ext_img_2, b"too-big-bytes").unwrap();
+        std::fs::write(&ext_pdf, b"%PDF-1.4").unwrap();
+        std::fs::write(&ext_svg, b"<svg></svg>").unwrap();
+
+        let make_att = |name: &str,
+                        kind: xqcode_proto::AttachmentKind,
+                        mime: &str,
+                        size: u64,
+                        path: Option<&Path>| {
+            ChatAttachment {
+                id: xqcode_proto::new_id(),
+                name: name.to_string(),
+                kind,
+                mime_type: mime.to_string(),
+                size_bytes: size,
+                sha256: "abc".to_string(),
+                local_path: path.map(|p| p.display().to_string()),
+                preview_url: None,
+            }
+        };
+
+        let a_ws = make_att(
+            "inside.png",
+            xqcode_proto::AttachmentKind::Image,
+            "image/png",
+            10,
+            Some(&ws_img),
+        );
+        let a_ext_img = make_att(
+            "screen\n.png",
+            xqcode_proto::AttachmentKind::Image,
+            "image/png",
+            8,
+            Some(&ext_img),
+        );
+        let a_big = make_att(
+            "second.jpg",
+            xqcode_proto::AttachmentKind::Image,
+            "image/jpeg",
+            13,
+            Some(&ext_img_2),
+        );
+        let a_pdf = make_att(
+            "doc\r\n.pdf",
+            xqcode_proto::AttachmentKind::File,
+            "application/pdf",
+            8,
+            Some(&ext_pdf),
+        );
+        let a_svg = make_att(
+            "vec.svg",
+            xqcode_proto::AttachmentKind::Image,
+            "image/svg+xml",
+            11,
+            Some(&ext_svg),
+        );
+        let a_missing = make_att(
+            "gone.png",
+            xqcode_proto::AttachmentKind::Image,
+            "image/png",
+            4,
+            Some(ext1.path().join("nope.png").as_path()),
+        );
+
+        let encoded = read_image_attachment_base64(&a_ext_img, 100).unwrap();
+        assert_eq!(encoded.0, "image/png");
+        assert_eq!(
+            encoded.1,
+            base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n")
+        );
+        assert!(read_image_attachment_base64(&a_big, 5).is_none());
+        assert!(read_image_attachment_base64(&a_pdf, 100).is_none());
+        assert!(read_image_attachment_base64(&a_svg, 100).is_none());
+        assert!(read_image_attachment_base64(&a_missing, 100).is_none());
+
+        let raster_paths = existing_raster_image_paths(&[
+            a_ws.clone(),
+            a_ext_img.clone(),
+            a_pdf.clone(),
+            a_svg.clone(),
+            a_missing.clone(),
+        ]);
+        assert_eq!(raster_paths, vec![ws_img, ext_img]);
+
+        let dirs = unique_attachment_parent_dirs(
+            &[a_ws, a_ext_img.clone(), a_big, a_pdf.clone(), a_svg],
+            &ws.path().display().to_string(),
+        );
+        let expected_ext1 = std::fs::canonicalize(ext1.path()).unwrap();
+        let expected_ext2 = std::fs::canonicalize(ext2.path()).unwrap();
+        assert_eq!(dirs, vec![expected_ext1, expected_ext2]);
+
+        let rendered = prompt_with_attachment_refs("check these", &[a_ext_img.clone(), a_pdf]);
+        assert!(rendered.starts_with("check these\n\n[ATTACHMENTS]\n"));
+        assert!(rendered.contains("- screen.png (image/png, 8 bytes):"));
+        assert!(rendered.contains("- doc.pdf (application/pdf, 8 bytes):"));
+        assert!(!rendered.contains("screen\n.png"));
+        assert!(!rendered.contains("doc\r\n.pdf"));
+
+        // Idempotent when `[ATTACHMENTS]` is already present.
+        assert_eq!(
+            prompt_with_attachment_refs(&rendered, &[a_ext_img]),
+            rendered
+        );
+        assert_eq!(prompt_with_attachment_refs("plain", &[]), "plain");
     }
 }

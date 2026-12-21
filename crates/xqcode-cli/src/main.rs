@@ -10,8 +10,8 @@ use xqcode_cli::client::{XqClient, default_socket_path};
 use xqcode_cli::doctor;
 use xqcode_cli::mcp::{
     self, DEFAULT_WAIT_POLL_INTERVAL, DEFAULT_WAIT_TIMEOUT_SECS, DaemonTarget, WaitReplyOutcome,
-    fetch_message_count, parse_agent_kind, parse_knowledge_mode, parse_session_mode,
-    wait_for_session_reply,
+    attachment_inputs_from_paths, fetch_message_count, parse_agent_kind, parse_knowledge_mode,
+    parse_session_mode, wait_for_session_reply,
 };
 use xqcode_proto::{
     AgentKind, AgentState, ArtifactKind, ArtifactRef, ChatMessage, ChatRole, DaemonRequest,
@@ -201,9 +201,13 @@ struct SendArgs {
     /// Session UUID (or unique prefix)
     session_id: String,
 
-    /// Prompt text to send
-    #[arg(required = true, num_args = 1..)]
+    /// Prompt text to send (optional when --attach is provided)
+    #[arg(required_unless_present = "attach", num_args = 0..)]
     prompt: Vec<String>,
+
+    /// Local file or image path to attach (repeatable)
+    #[arg(long = "attach", value_name = "PATH")]
+    attach: Vec<PathBuf>,
 
     /// Wait for the agent to finish its reply and print it
     #[arg(long)]
@@ -1384,13 +1388,20 @@ async fn main() -> Result<()> {
             }
             let session_id = resolve_session_id(&mut client, &args.session_id).await?;
             let prompt = args.prompt.join(" ");
+            let attachments = attachment_inputs_from_paths(&args.attach)?;
+            let attachment_count = attachments.len();
+            let prompt_is_empty = prompt.is_empty();
             let prev_count = if args.wait {
                 Some(fetch_message_count(&mut client, session_id).await?)
             } else {
                 None
             };
             let data = client
-                .call(DaemonRequest::SendPrompt { session_id, prompt })
+                .call(DaemonRequest::SendPrompt {
+                    session_id,
+                    prompt,
+                    attachments,
+                })
                 .await?;
             if args.wait {
                 let outcome = wait_for_session_reply(
@@ -1416,8 +1427,14 @@ async fn main() -> Result<()> {
                 }
             } else if cli.json {
                 print_json(&data)?;
-            } else {
+            } else if attachment_count == 0 {
                 println!("Sent prompt to session {session_id}");
+            } else if prompt_is_empty {
+                println!("Sent {attachment_count} attachment(s) to session {session_id}");
+            } else {
+                println!(
+                    "Sent prompt with {attachment_count} attachment(s) to session {session_id}"
+                );
             }
         }
         Command::Capture(args) => {
@@ -1459,13 +1476,7 @@ async fn main() -> Result<()> {
                 println!("No chat messages for session {session_id}.");
             } else {
                 for msg in slice {
-                    let ts = msg.created_at.format("%H:%M:%S");
-                    let role = chat_role_str(msg.role);
-                    if let Some(tool) = &msg.tool_name {
-                        println!("[{ts}] {role}({tool}): {}", msg.content);
-                    } else {
-                        println!("[{ts}] {role}: {}", msg.content);
-                    }
+                    println!("{}", format_chat_message(msg));
                 }
             }
         }
@@ -2039,7 +2050,11 @@ async fn main() -> Result<()> {
                     None
                 };
                 let send_data = client
-                    .call(DaemonRequest::SendPrompt { session_id, prompt })
+                    .call(DaemonRequest::SendPrompt {
+                        session_id,
+                        prompt,
+                        attachments: Vec::new(),
+                    })
                     .await?;
                 if args.wait {
                     let outcome = wait_for_session_reply(
@@ -2422,6 +2437,35 @@ fn normalize_tags(raw: Vec<String>) -> Vec<String> {
         })
         .filter(|t| !t.is_empty())
         .collect()
+}
+
+fn format_chat_message(msg: &ChatMessage) -> String {
+    let ts = msg.created_at.format("%H:%M:%S");
+    let role = chat_role_str(msg.role);
+    let mut out = if let Some(tool) = &msg.tool_name {
+        format!("[{ts}] {role}({tool}): {}", msg.content)
+    } else {
+        format!("[{ts}] {role}: {}", msg.content)
+    };
+    for att in &msg.attachments {
+        let loc = att
+            .local_path
+            .as_deref()
+            .or(att.preview_url.as_deref())
+            .unwrap_or("");
+        if loc.is_empty() {
+            out.push_str(&format!(
+                "\n  [attachment] {} ({}, {} bytes)",
+                att.name, att.mime_type, att.size_bytes
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n  [attachment] {} ({}, {} bytes) {loc}",
+                att.name, att.mime_type, att.size_bytes
+            ));
+        }
+    }
+    out
 }
 
 fn print_wait_outcome(outcome: &WaitReplyOutcome) {
@@ -3947,5 +3991,175 @@ mod tests {
         let agy = extracted.limit_for(AgentKind::Agy);
         assert!(agy.enabled);
         assert_eq!(agy.min_remaining_5h_pct, Some(50));
+    }
+
+    #[test]
+    fn cli_send_attach_parsing_and_conversion() {
+        use xqcode_proto::AttachmentInput;
+
+        let sid = Uuid::now_v7().to_string();
+
+        // Backwards compatible prompt-only send
+        let cli = Cli::try_parse_from(["xqc", "send", &sid, "hello", "world"]).unwrap();
+        match cli.command {
+            Command::Send(args) => {
+                assert_eq!(args.session_id, sid);
+                assert_eq!(args.prompt, vec!["hello", "world"]);
+                assert!(args.attach.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Neither prompt nor --attach must fail
+        assert!(Cli::try_parse_from(["xqc", "send", &sid]).is_err());
+        assert!(Cli::try_parse_from(["xqc", "send", &sid, "--wait"]).is_err());
+
+        // Attachment-only send with repeatable --attach
+        let cli = Cli::try_parse_from([
+            "xqc",
+            "send",
+            &sid,
+            "--attach",
+            "shot.png",
+            "--attach",
+            "/tmp/notes.md",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Send(args) => {
+                assert!(args.prompt.is_empty());
+                assert_eq!(
+                    args.attach,
+                    vec![PathBuf::from("shot.png"), PathBuf::from("/tmp/notes.md")]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Prompt after --attach and prompt before --attach
+        let cli_after =
+            Cli::try_parse_from(["xqc", "send", &sid, "--attach", "a.png", "describe", "this"])
+                .unwrap();
+        match cli_after.command {
+            Command::Send(args) => {
+                assert_eq!(args.prompt, vec!["describe", "this"]);
+                assert_eq!(args.attach, vec![PathBuf::from("a.png")]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_before =
+            Cli::try_parse_from(["xqc", "send", &sid, "describe", "this", "--attach", "a.png"])
+                .unwrap();
+        match cli_before.command {
+            Command::Send(args) => {
+                assert_eq!(args.prompt, vec!["describe", "this"]);
+                assert_eq!(args.attach, vec![PathBuf::from("a.png")]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Path conversion to AttachmentInput::LocalPath (canonicalized + cwd-joined + abs)
+        let temp_file = std::env::temp_dir().join(format!("xqc-cli-att-{}.png", Uuid::now_v7()));
+        std::fs::write(&temp_file, b"png").unwrap();
+        let expected_canon = std::fs::canonicalize(&temp_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let rel_missing = PathBuf::from(format!("missing-cli-att-{}.txt", Uuid::now_v7()));
+        let expected_rel = std::env::current_dir()
+            .unwrap()
+            .join(&rel_missing)
+            .to_string_lossy()
+            .into_owned();
+        let abs_missing = PathBuf::from("/tmp/nonexistent-xqc-att-check.bin");
+
+        let inputs =
+            attachment_inputs_from_paths(&[temp_file.clone(), rel_missing, abs_missing.clone()])
+                .unwrap();
+        let _ = std::fs::remove_file(&temp_file);
+
+        assert_eq!(
+            inputs,
+            vec![
+                AttachmentInput::LocalPath {
+                    path: expected_canon,
+                    name: None,
+                    mime_type: None,
+                },
+                AttachmentInput::LocalPath {
+                    path: expected_rel,
+                    name: None,
+                    mime_type: None,
+                },
+                AttachmentInput::LocalPath {
+                    path: abs_missing.to_string_lossy().into_owned(),
+                    name: None,
+                    mime_type: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn format_chat_message_renders_attachment_summaries() {
+        let sid = Uuid::now_v7();
+        let plain: ChatMessage = serde_json::from_value(serde_json::json!({
+            "id": Uuid::now_v7(),
+            "session_id": sid,
+            "role": "user",
+            "content": "hello",
+            "created_at": "2026-12-21T14:05:09Z"
+        }))
+        .unwrap();
+        assert_eq!(format_chat_message(&plain), "[14:05:09] user: hello");
+
+        let with_attachments: ChatMessage = serde_json::from_value(serde_json::json!({
+            "id": Uuid::now_v7(),
+            "session_id": sid,
+            "role": "user",
+            "content": "check these",
+            "attachments": [
+                {
+                    "id": Uuid::now_v7(),
+                    "name": "shot.png",
+                    "kind": "image",
+                    "mime_type": "image/png",
+                    "size_bytes": 2048,
+                    "sha256": "abc",
+                    "local_path": "/var/xqcode/attachments/shot.png",
+                    "preview_url": "http://127.0.0.1:7500/att/1"
+                },
+                {
+                    "id": Uuid::now_v7(),
+                    "name": "remote.pdf",
+                    "kind": "file",
+                    "mime_type": "application/pdf",
+                    "size_bytes": 4096,
+                    "sha256": "def",
+                    "preview_url": "http://127.0.0.1:7500/att/2"
+                },
+                {
+                    "id": Uuid::now_v7(),
+                    "name": "inline.txt",
+                    "kind": "file",
+                    "mime_type": "text/plain",
+                    "size_bytes": 12,
+                    "sha256": "ghi"
+                }
+            ],
+            "created_at": "2026-12-21T14:05:09Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            format_chat_message(&with_attachments),
+            [
+                "[14:05:09] user: check these",
+                "  [attachment] shot.png (image/png, 2048 bytes) /var/xqcode/attachments/shot.png",
+                "  [attachment] remote.pdf (application/pdf, 4096 bytes) http://127.0.0.1:7500/att/2",
+                "  [attachment] inline.txt (text/plain, 12 bytes)",
+            ]
+            .join("\n")
+        );
     }
 }

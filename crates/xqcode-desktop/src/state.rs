@@ -11,14 +11,54 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use xqcode_core::{HubSyncReport, SkillEntry, discover_skills, sync_workspace_hub};
-use xqcode_proto::{
-    AgentKind, AgentState, ArtifactKind, ArtifactRef, BlockedKind, ChatMessage, ChatRole,
-    DaemonEvent, GitDiffResult, GitStatusSnapshot, MemoryEntry, ModelPolicyConfig, OneForAllConfig,
-    OscEvent, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus,
-    ProviderUsageLimitsConfig, ProviderUsageSnapshot, RemoteHostConfig, RemoteTransport, SessionId,
-    SessionInfo, SessionMode, SessionRole, SwarmRun, VoiceCaptureStatus, new_id,
+use xqcode_core::{
+    HubSyncReport, SkillEntry, discover_skills, format_attachment_size, is_raster_image_mime,
+    sync_workspace_hub, validate_attachment_count,
 };
+use xqcode_proto::{
+    AgentKind, AgentState, ArtifactKind, ArtifactRef, AttachmentInput, AttachmentKind, BlockedKind,
+    ChatAttachment, ChatMessage, ChatRole, DaemonEvent, GitDiffResult, GitStatusSnapshot,
+    MAX_ATTACHMENT_BYTES, MAX_MESSAGE_ATTACHMENTS_BYTES, MemoryEntry, ModelPolicyConfig,
+    OneForAllConfig, OscEvent, PairedDevice, PairingTicket, PendingInteraction, ProjectRecord,
+    ProviderStatus, ProviderUsageLimitsConfig, ProviderUsageSnapshot, RemoteHostConfig,
+    RemoteTransport, SessionId, SessionInfo, SessionMode, SessionRole, SwarmRun,
+    VoiceCaptureStatus, new_id,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftAttachment {
+    pub id: Uuid,
+    pub name: String,
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub kind: AttachmentKind,
+    pub size_bytes: u64,
+    /// True only for desktop-created clipboard staging files under `~/.xqcode/staging`
+    /// that should be deleted when removed/sent. NEVER delete user's original files!
+    pub is_staged_temp: bool,
+}
+
+impl DraftAttachment {
+    pub fn is_raster_image(&self) -> bool {
+        self.kind == AttachmentKind::Image && is_raster_image_mime(&self.mime_type)
+    }
+
+    pub fn to_attachment_input(&self) -> AttachmentInput {
+        AttachmentInput::LocalPath {
+            path: self.path.to_string_lossy().into_owned(),
+            name: Some(self.name.clone()),
+            mime_type: Some(self.mime_type.clone()),
+        }
+    }
+}
+
+fn cleanup_temp_draft_attachments(attachments: Vec<DraftAttachment>) {
+    for att in attachments {
+        if att.is_staged_temp {
+            let _ = std::fs::remove_file(&att.path);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectEntry {
@@ -488,7 +528,7 @@ pub fn model_provider_group_label(provider: AgentKind) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EffortLevel {
     Low,
     Medium,
@@ -500,6 +540,21 @@ pub enum EffortLevel {
 impl EffortLevel {
     pub fn all() -> &'static [Self] {
         &[Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max]
+    }
+
+    pub fn clamp_to(self, allowed: &[Self]) -> Option<Self> {
+        if allowed.is_empty() {
+            return None;
+        }
+        if allowed.contains(&self) {
+            return Some(self);
+        }
+        allowed
+            .iter()
+            .copied()
+            .filter(|lvl| *lvl <= self)
+            .max()
+            .or_else(|| allowed.iter().copied().min())
     }
 
     pub fn label(self) -> &'static str {
@@ -567,6 +622,45 @@ pub struct ModelOption {
     pub label: String,
     pub provider: AgentKind,
     pub supports_effort: bool,
+    pub effort_levels: Vec<EffortLevel>,
+}
+
+impl ModelOption {
+    pub fn available_efforts(&self) -> &[EffortLevel] {
+        if !self.supports_effort {
+            &[]
+        } else if !self.effort_levels.is_empty() {
+            &self.effort_levels
+        } else {
+            EffortLevel::all()
+        }
+    }
+}
+
+fn format_agy_model_arg(model: &ModelOption, preferred_effort: EffortLevel) -> String {
+    match preferred_effort.clamp_to(model.available_efforts()) {
+        Some(
+            effort @ (EffortLevel::Low
+            | EffortLevel::Medium
+            | EffortLevel::High
+            | EffortLevel::XHigh),
+        ) => format!("{}-{}", model.id, effort.slug()),
+        Some(EffortLevel::Max) => format!("{}::max", model.id),
+        None => model.id.clone(),
+    }
+}
+
+fn parse_effort_levels(slugs: &[String]) -> Vec<EffortLevel> {
+    let mut parsed: Vec<EffortLevel> = Vec::new();
+    for slug in slugs {
+        if let Some(level) = EffortLevel::from_slug(slug)
+            && !parsed.contains(&level)
+        {
+            parsed.push(level);
+        }
+    }
+    parsed.sort();
+    parsed
 }
 
 pub fn default_model_catalog() -> Vec<ModelOption> {
@@ -576,96 +670,122 @@ pub fn default_model_catalog() -> Vec<ModelOption> {
             label: "Gemini 4 Neon".into(),
             provider: AgentKind::Agy,
             supports_effort: true,
+            effort_levels: vec![
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::XHigh,
+            ],
         },
         ModelOption {
             id: "gemini-4-carbon".into(),
             label: "Gemini 4 Carbon".into(),
             provider: AgentKind::Agy,
             supports_effort: true,
+            effort_levels: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
         },
         ModelOption {
             id: "gemini-4-hydrogen".into(),
             label: "Gemini 4 Hydrogen".into(),
             provider: AgentKind::Agy,
             supports_effort: true,
+            effort_levels: vec![
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::XHigh,
+            ],
         },
         ModelOption {
             id: "gemini-pro-orchestrator-neon".into(),
             label: "Orchestrator (Neon)".into(),
             provider: AgentKind::Agy,
-            supports_effort: true,
+            supports_effort: false,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "claude-opus-5-5".into(),
             label: "Claude Opus 5.5".into(),
             provider: AgentKind::Agy,
             supports_effort: true,
+            effort_levels: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
         },
         ModelOption {
             id: "claude-sonnet-5-5".into(),
             label: "Claude Sonnet 5.5".into(),
             provider: AgentKind::Agy,
             supports_effort: true,
+            effort_levels: vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
         },
         ModelOption {
             id: "claude-opus-5-5".into(),
             label: "Claude Opus 5.5".into(),
             provider: AgentKind::Claude,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "claude-sonnet-5-5".into(),
             label: "Claude Sonnet 5.5".into(),
             provider: AgentKind::Claude,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "claude-opus-4-6".into(),
             label: "Claude Opus 4.6".into(),
             provider: AgentKind::Claude,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "claude-sonnet-4-6".into(),
             label: "Claude Sonnet 4.6".into(),
             provider: AgentKind::Claude,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "gpt-6.3".into(),
             label: "GPT-6.3".into(),
             provider: AgentKind::Codex,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "gpt-5.4".into(),
             label: "GPT-5.4".into(),
             provider: AgentKind::Codex,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "gpt-5.3-codex".into(),
             label: "GPT-5.3-Codex".into(),
             provider: AgentKind::Codex,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "o3".into(),
             label: "o3".into(),
             provider: AgentKind::Codex,
             supports_effort: true,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "default".into(),
             label: "Pi Default".into(),
             provider: AgentKind::Pi,
             supports_effort: false,
+            effort_levels: Vec::new(),
         },
         ModelOption {
             id: "default".into(),
             label: "OpenCode Default".into(),
             provider: AgentKind::OpenCode,
             supports_effort: false,
+            effort_levels: Vec::new(),
         },
     ]
 }
@@ -747,8 +867,17 @@ pub struct WorkspaceState {
     pub streaming_thought: HashMap<SessionId, String>,
     pub streaming_reply: HashMap<SessionId, String>,
     pub expanded_tool_groups: HashSet<Uuid>,
+    pub pending_interactions: HashMap<SessionId, PendingInteraction>,
+    pub plan_expanded_overrides: HashMap<SessionId, bool>,
+    pub interaction_text_drafts: HashMap<SessionId, String>,
+    pub active_interaction_input: Option<SessionId>,
     pub terminals: HashMap<SessionId, TerminalPaneState>,
     pub composer_drafts: HashMap<SessionId, String>,
+    pub composer_attachments: Vec<DraftAttachment>,
+    pub composer_attachment_drafts: HashMap<SessionId, Vec<DraftAttachment>>,
+    pub composer_attachment_error: Option<String>,
+    pub composer_file_drag_over: bool,
+    pub image_lightbox: Option<ChatAttachment>,
     pub hydrated_terminals: HashSet<SessionId>,
     pub terminal_prefs: TerminalPreferences,
     pub general_prefs: GeneralPreferences,
@@ -881,8 +1010,17 @@ impl WorkspaceState {
             streaming_thought: HashMap::new(),
             streaming_reply: HashMap::new(),
             expanded_tool_groups: HashSet::new(),
+            pending_interactions: HashMap::new(),
+            plan_expanded_overrides: HashMap::new(),
+            interaction_text_drafts: HashMap::new(),
+            active_interaction_input: None,
             terminals: HashMap::new(),
             composer_drafts: HashMap::new(),
+            composer_attachments: Vec::new(),
+            composer_attachment_drafts: HashMap::new(),
+            composer_attachment_error: None,
+            composer_file_drag_over: false,
+            image_lightbox: None,
             hydrated_terminals: HashSet::new(),
             terminal_prefs: TerminalPreferences::default(),
             general_prefs: GeneralPreferences::default(),
@@ -2404,6 +2542,23 @@ impl WorkspaceState {
             .collect()
     }
 
+    pub fn available_efforts(&self) -> &[EffortLevel] {
+        self.selected_model_option()
+            .map(ModelOption::available_efforts)
+            .unwrap_or(&[])
+    }
+
+    pub fn effective_selected_effort(&self) -> Option<EffortLevel> {
+        self.selected_model_option()
+            .and_then(|m| self.selected_effort.clamp_to(m.available_efforts()))
+    }
+
+    fn clamp_selected_effort(&mut self) {
+        if let Some(clamped) = self.effective_selected_effort() {
+            self.selected_effort = clamped;
+        }
+    }
+
     pub fn resolve_model_arg(&self) -> Option<String> {
         let model = self.selected_model_option()?;
         if self.is_model_hidden(model.provider, &model.id) {
@@ -2412,14 +2567,8 @@ impl WorkspaceState {
         if model.id.is_empty() || model.id == "default" {
             return None;
         }
-        if model.provider == AgentKind::Agy && model.supports_effort {
-            let slug = self.selected_effort.slug();
-            return match self.selected_effort {
-                EffortLevel::Low | EffortLevel::Medium | EffortLevel::High | EffortLevel::XHigh => {
-                    Some(format!("{}-{slug}", model.id))
-                }
-                EffortLevel::Max => Some(format!("{}::{slug}", model.id)),
-            };
+        if model.provider == AgentKind::Agy {
+            return Some(format_agy_model_arg(model, self.selected_effort));
         }
         Some(model.id.clone())
     }
@@ -2439,15 +2588,8 @@ impl WorkspaceState {
             if opt.id.is_empty() || opt.id == "default" {
                 return None;
             }
-            if opt.provider == AgentKind::Agy && opt.supports_effort {
-                let slug = self.selected_effort.slug();
-                return match self.selected_effort {
-                    EffortLevel::Low
-                    | EffortLevel::Medium
-                    | EffortLevel::High
-                    | EffortLevel::XHigh => Some(format!("{}-{slug}", opt.id)),
-                    EffortLevel::Max => Some(format!("{}::{slug}", opt.id)),
-                };
+            if opt.provider == AgentKind::Agy {
+                return Some(format_agy_model_arg(opt, self.selected_effort));
             }
             return Some(opt.id.clone());
         }
@@ -2475,6 +2617,7 @@ impl WorkspaceState {
             if let Some(eff) = parsed_effort {
                 self.selected_effort = eff;
             }
+            self.clamp_selected_effort();
         } else {
             self.sync_model_for_provider();
         }
@@ -2507,15 +2650,22 @@ impl WorkspaceState {
                 let label = matched
                     .map(|m| m.label.clone())
                     .unwrap_or_else(|| base_id.to_string());
-                let supports_effort = matched.map(|m| m.supports_effort).unwrap_or_else(|| {
-                    parsed_effort.is_some()
+                let effort = if let Some(m) = matched {
+                    if m.supports_effort {
+                        parsed_effort
+                            .or_else(|| self.selected_effort.clamp_to(m.available_efforts()))
+                            .map(EffortLevel::label)
+                    } else {
+                        None
+                    }
+                } else {
+                    let supports_effort = parsed_effort.is_some()
                         || matches!(
                             sess.agent,
                             AgentKind::Agy | AgentKind::Claude | AgentKind::Codex
-                        )
-                });
-                let effort =
-                    supports_effort.then(|| parsed_effort.unwrap_or(self.selected_effort).label());
+                        );
+                    supports_effort.then(|| parsed_effort.unwrap_or(self.selected_effort).label())
+                };
                 return (label, effort);
             }
             let matched = if self.selected_provider == sess.agent {
@@ -2526,7 +2676,9 @@ impl WorkspaceState {
             if let Some(opt) = matched {
                 return (
                     opt.label.clone(),
-                    opt.supports_effort.then(|| self.selected_effort.label()),
+                    self.selected_effort
+                        .clamp_to(opt.available_efforts())
+                        .map(EffortLevel::label),
                 );
             }
             let supports_effort = matches!(
@@ -2542,7 +2694,9 @@ impl WorkspaceState {
         if let Some(opt) = self.selected_model_option() {
             (
                 opt.label.clone(),
-                opt.supports_effort.then(|| self.selected_effort.label()),
+                self.selected_effort
+                    .clamp_to(opt.available_efforts())
+                    .map(EffortLevel::label),
             )
         } else {
             (
@@ -2699,6 +2853,7 @@ impl WorkspaceState {
         self.selected_model_id = model_id.clone();
         self.provider_user_selected = true;
         self.model_menu_open = false;
+        self.clamp_selected_effort();
 
         let key = Self::model_key(provider, &model_id);
         self.model_prefs.recent_models.retain(|k| k != &key);
@@ -2708,7 +2863,10 @@ impl WorkspaceState {
     }
 
     pub fn set_effort(&mut self, effort: EffortLevel) {
-        self.selected_effort = effort;
+        let allowed = self.available_efforts();
+        if let Some(clamped) = effort.clamp_to(allowed) {
+            self.selected_effort = clamped;
+        }
     }
 
     pub fn set_new_agent_project(&mut self, project: Option<String>) {
@@ -2769,10 +2927,12 @@ impl WorkspaceState {
                 && !self.is_model_hidden(m.provider, &m.id)
         });
         if already_matches {
+            self.clamp_selected_effort();
             return;
         }
         if let Some(first) = self.first_enabled_model_for_provider(self.selected_provider) {
             self.selected_model_id = first.id.clone();
+            self.clamp_selected_effort();
             return;
         }
         // Current provider has ZERO enabled models: automatically switch to the first enabled
@@ -2784,6 +2944,7 @@ impl WorkspaceState {
         {
             self.selected_provider = next_provider;
             self.selected_model_id = next_id;
+            self.clamp_selected_effort();
         }
     }
 
@@ -2804,17 +2965,23 @@ impl WorkspaceState {
             let live_opts: Vec<ModelOption> = p
                 .models
                 .iter()
-                .map(|m| ModelOption {
-                    id: m.id.clone(),
-                    label: m.label.clone(),
-                    provider: p.agent,
-                    supports_effort: m.supports_effort,
+                .map(|m| {
+                    let effort_levels = parse_effort_levels(&m.effort_levels);
+                    let supports_effort = m.supports_effort || !effort_levels.is_empty();
+                    ModelOption {
+                        id: m.id.clone(),
+                        label: m.label.clone(),
+                        provider: p.agent,
+                        supports_effort,
+                        effort_levels,
+                    }
                 })
                 .collect();
             let insert_at = first_idx.min(self.models.len());
             self.models.splice(insert_at..insert_at, live_opts);
         }
         self.sync_model_for_provider();
+        self.clamp_selected_effort();
     }
 
     // -------------------------------------------------------------------------
@@ -3015,6 +3182,7 @@ impl WorkspaceState {
                 .unwrap_or_else(|| self.composer_selection.clone()),
         };
         self.composer_marked_range = None;
+        self.composer_attachment_error = None;
         self.push_composer_undo();
         self.composer_text.replace_range(target.clone(), text);
         let new_pos = target.start + text.len();
@@ -3074,6 +3242,7 @@ impl WorkspaceState {
         self.normalize_composer_selection();
         self.composer_preferred_x = None;
         self.composer_marked_range = None;
+        self.composer_attachment_error = None;
         if !self.composer_selection.is_empty() {
             let sel = self.composer_selection.clone();
             self.push_composer_undo();
@@ -3098,6 +3267,7 @@ impl WorkspaceState {
         self.normalize_composer_selection();
         self.composer_preferred_x = None;
         self.composer_marked_range = None;
+        self.composer_attachment_error = None;
         if !self.composer_selection.is_empty() {
             let sel = self.composer_selection.clone();
             self.push_composer_undo();
@@ -3324,6 +3494,62 @@ impl WorkspaceState {
         std::mem::take(&mut self.composer_text)
     }
 
+    pub fn add_composer_attachment(&mut self, att: DraftAttachment) -> Result<(), String> {
+        if self.composer_attachments.iter().any(|a| a.path == att.path) {
+            let msg = format!("'{}' is already attached.", att.name);
+            self.composer_attachment_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if let Err(err) = validate_attachment_count(self.composer_attachments.len() + 1) {
+            let msg = err.to_string();
+            self.composer_attachment_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if att.size_bytes > MAX_ATTACHMENT_BYTES {
+            let msg = format!(
+                "'{}' ({}) exceeds max size of {}.",
+                att.name,
+                format_attachment_size(att.size_bytes),
+                format_attachment_size(MAX_ATTACHMENT_BYTES)
+            );
+            self.composer_attachment_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let current_total = self
+            .composer_attachments
+            .iter()
+            .try_fold(0u64, |acc, a| acc.checked_add(a.size_bytes))
+            .unwrap_or(u64::MAX);
+        let new_total = current_total.saturating_add(att.size_bytes);
+        if new_total > MAX_MESSAGE_ATTACHMENTS_BYTES {
+            let msg = format!(
+                "Total attachment size ({}) exceeds limit of {} per message.",
+                format_attachment_size(new_total),
+                format_attachment_size(MAX_MESSAGE_ATTACHMENTS_BYTES)
+            );
+            self.composer_attachment_error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.composer_attachments.push(att);
+        self.composer_attachment_error = None;
+        Ok(())
+    }
+
+    pub fn remove_composer_attachment(&mut self, id: Uuid) -> Option<DraftAttachment> {
+        let idx = self.composer_attachments.iter().position(|a| a.id == id)?;
+        self.composer_attachment_error = None;
+        Some(self.composer_attachments.remove(idx))
+    }
+
+    pub fn take_composer_attachments(&mut self) -> Vec<DraftAttachment> {
+        self.composer_attachment_error = None;
+        std::mem::take(&mut self.composer_attachments)
+    }
+
+    pub fn clear_composer_attachment_error(&mut self) {
+        self.composer_attachment_error = None;
+    }
+
     // -------------------------------------------------------------------------
     // Sessions, Messages & Terminals
     // -------------------------------------------------------------------------
@@ -3339,15 +3565,21 @@ impl WorkspaceState {
     }
 
     fn save_current_composer_draft(&mut self) {
+        let draft = self.composer_clear();
+        let attachments = self.take_composer_attachments();
         if let Some(prev_id) = self.selected_session_id {
-            let draft = self.composer_clear();
             if draft.is_empty() {
                 self.composer_drafts.remove(&prev_id);
             } else {
                 self.composer_drafts.insert(prev_id, draft);
             }
+            if attachments.is_empty() {
+                self.composer_attachment_drafts.remove(&prev_id);
+            } else {
+                self.composer_attachment_drafts.insert(prev_id, attachments);
+            }
         } else {
-            self.composer_clear();
+            cleanup_temp_draft_attachments(attachments);
         }
     }
 
@@ -3355,6 +3587,10 @@ impl WorkspaceState {
         self.composer_text = id
             .and_then(|sid| self.composer_drafts.get(&sid).cloned())
             .unwrap_or_default();
+        self.composer_attachments = id
+            .and_then(|sid| self.composer_attachment_drafts.get(&sid).cloned())
+            .unwrap_or_default();
+        self.composer_attachment_error = None;
         let len = self.composer_text.len();
         self.composer_selection = len..len;
         self.composer_selection_reversed = false;
@@ -3451,8 +3687,21 @@ impl WorkspaceState {
         self.messages.remove(&session_id);
         self.streaming_thought.remove(&session_id);
         self.streaming_reply.remove(&session_id);
+        self.pending_interactions.remove(&session_id);
+        self.plan_expanded_overrides.remove(&session_id);
+        self.interaction_text_drafts.remove(&session_id);
+        if self.active_interaction_input == Some(session_id) {
+            self.active_interaction_input = None;
+        }
         self.terminals.remove(&session_id);
         self.composer_drafts.remove(&session_id);
+        if let Some(removed_atts) = self.composer_attachment_drafts.remove(&session_id) {
+            cleanup_temp_draft_attachments(removed_atts);
+        }
+        if self.selected_session_id == Some(session_id) {
+            let active_atts = self.take_composer_attachments();
+            cleanup_temp_draft_attachments(active_atts);
+        }
         self.hydrated_terminals.remove(&session_id);
         self.thread_order.retain(|&id| id != session_id);
         self.multi_selected_sessions.remove(&session_id);
@@ -4049,6 +4298,7 @@ impl WorkspaceState {
                         role: ChatRole::System,
                         content: pkt.render_markdown(),
                         tool_name: None,
+                        attachments: Vec::new(),
                         metadata: None,
                         created_at: Utc::now(),
                     });
@@ -4134,6 +4384,13 @@ impl WorkspaceState {
             }
             DaemonEvent::SessionUpdated { session } => {
                 let updated_id = session.id;
+                if !matches!(session.state, AgentState::Blocked { .. }) {
+                    self.pending_interactions.remove(&updated_id);
+                    self.interaction_text_drafts.remove(&updated_id);
+                    if self.active_interaction_input == Some(updated_id) {
+                        self.active_interaction_input = None;
+                    }
+                }
                 if matches!(
                     session.state,
                     AgentState::Idle | AgentState::Done { .. } | AgentState::Error { .. }
@@ -4222,6 +4479,7 @@ impl WorkspaceState {
                     role: ChatRole::System,
                     content: packet.render_markdown(),
                     tool_name: None,
+                    attachments: Vec::new(),
                     metadata: None,
                     created_at: Utc::now(),
                 });
@@ -4265,6 +4523,32 @@ impl WorkspaceState {
                 self.usage_refreshing = false;
             }
             DaemonEvent::ModelPolicyUpdated { .. } => {}
+            DaemonEvent::InteractionRequested { interaction } => {
+                let sid = interaction.session_id;
+                self.pending_interactions.insert(sid, interaction);
+            }
+            DaemonEvent::InteractionResolved {
+                session_id,
+                request_id,
+            } => {
+                if self
+                    .pending_interactions
+                    .get(&session_id)
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    self.pending_interactions.remove(&session_id);
+                    self.interaction_text_drafts.remove(&session_id);
+                    if self.active_interaction_input == Some(session_id) {
+                        self.active_interaction_input = None;
+                    }
+                }
+            }
+            DaemonEvent::PlanUpdated { session_id, steps } => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    session.plan = steps;
+                    session.updated_at = Utc::now();
+                }
+            }
             DaemonEvent::MemoryUpdated { entry } => {
                 upsert_memory(&mut self.shared_memories, entry);
             }
@@ -4742,6 +5026,142 @@ fn upsert_memory(memories: &mut Vec<MemoryEntry>, entry: MemoryEntry) {
     }
 }
 
+/// Formats total turn/group elapsed milliseconds as a human-friendly `"42s"`, `"3m 12s"`, or `"1h 5m"`.
+pub fn format_worked_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        return "<1s".to_string();
+    }
+    let total_secs = (ms + 500) / 1_000;
+    let hours = total_secs / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    } else if mins > 0 {
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {secs}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Formats individual tool step latency (`"0.5s"`, `"<0.1s"`, `"12s"`, `"1m 4s"`).
+pub fn format_step_duration(ms: u64) -> String {
+    if ms < 50 {
+        "<0.1s".to_string()
+    } else if ms < 1_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        format_worked_duration(ms)
+    }
+}
+
+/// Returns true when `s` is empty whitespace or an empty JSON object `{}`.
+pub fn is_empty_json_object_text(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty() || trimmed == "{}"
+}
+
+/// Extracts a concise single-line target/command preview from a tool call's metadata or JSON args.
+pub fn summarize_tool_call_args(
+    name: &str,
+    content: &str,
+    metadata: Option<&serde_json::Value>,
+) -> Option<String> {
+    let parsed_owned;
+    let obj = if let Some(m) = metadata.and_then(|v| v.as_object()) {
+        m
+    } else {
+        parsed_owned = serde_json::from_str::<serde_json::Value>(content).ok()?;
+        parsed_owned.as_object()?
+    };
+    if obj.is_empty() {
+        return None;
+    }
+
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "update_steps" | "update_plan" | "todowrite" | "todo_write" | "write_todos"
+    ) && let Some(arr) = obj
+        .get("steps")
+        .or_else(|| obj.get("todos"))
+        .or_else(|| obj.get("plan"))
+        .and_then(|v| v.as_array())
+    {
+        let count = arr.len();
+        return Some(if count == 1 {
+            "1 step".to_string()
+        } else {
+            format!("{count} steps")
+        });
+    }
+
+    for key in [
+        "CommandLine",
+        "command",
+        "cmd",
+        "TargetFile",
+        "Path",
+        "path",
+        "file_path",
+        "AbsolutePath",
+        "SearchPath",
+        "DirectoryPath",
+        "Query",
+        "query",
+        "url",
+        "pattern",
+        "toolSummary",
+        "Prompt",
+        "prompt",
+        "message",
+        "topic",
+    ] {
+        if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+            let compact = val.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !compact.is_empty() {
+                return Some(truncate_single_line(&compact, 110));
+            }
+        }
+    }
+
+    // Fallback: summarize first scalar entry without rendering raw `{}`.
+    for (k, v) in obj {
+        let preview = match v {
+            serde_json::Value::String(s) => s.split_whitespace().collect::<Vec<_>>().join(" "),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        if !preview.is_empty() {
+            return Some(truncate_single_line(&format!("{k}: {preview}"), 110));
+        }
+    }
+    None
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut end = s.len();
+    for (i, (byte_idx, _)) in s.char_indices().enumerate() {
+        if i == max_chars {
+            end = byte_idx;
+            break;
+        }
+    }
+    format!("{}…", s[..end].trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4776,6 +5196,7 @@ mod tests {
             telemetry: UsageTelemetry::default(),
             cwd: Some(workspace_path.to_string()),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -4990,6 +5411,7 @@ mod tests {
                 role: ChatRole::Thought,
                 content: "step 1 step 2".into(),
                 tool_name: None,
+                attachments: Vec::new(),
                 metadata: None,
                 created_at: Utc::now(),
             },
@@ -5080,6 +5502,7 @@ mod tests {
             role: ChatRole::User,
             content: "msg only in s1".to_string(),
             tool_name: None,
+            attachments: Vec::new(),
             metadata: None,
             created_at: Utc::now(),
         });
@@ -5245,9 +5668,75 @@ mod tests {
         );
 
         state.set_effort(EffortLevel::Max);
+        // Gemini 4 Neon tops out at xhigh, so Max clamps to xhigh instead of emitting `::max`.
+        assert_eq!(state.selected_effort, EffortLevel::XHigh);
         assert_eq!(
             state.resolve_model_arg().as_deref(),
-            Some("gemini-4-neon::max")
+            Some("gemini-4-neon-xhigh")
+        );
+
+        // Orchestrator has a fixed reasoning budget: no effort suffix and set_effort is a no-op.
+        state.select_model(AgentKind::Agy, "gemini-pro-orchestrator-neon".into());
+        assert!(state.available_efforts().is_empty());
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        let prev_effort = state.selected_effort;
+        state.set_effort(EffortLevel::Low);
+        assert_eq!(state.selected_effort, prev_effort);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+
+        // A live Agy model that explicitly advertises `max` still resolves to `::max`.
+        state.merge_live_provider_models(&[ProviderStatus {
+            agent: AgentKind::Agy,
+            binary_name: "agy".into(),
+            installed: true,
+            binary_path: Some("/usr/local/bin/agy".into()),
+            version: None,
+            models: vec![
+                xqcode_proto::ProviderModelInfo {
+                    id: "gemini-helium".into(),
+                    label: "Gemini Helium".into(),
+                    supports_effort: true,
+                    effort_levels: vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                    ],
+                },
+                xqcode_proto::ProviderModelInfo {
+                    id: "future-max-model".into(),
+                    label: "Future Max Model".into(),
+                    supports_effort: true,
+                    effort_levels: vec!["low".into(), "high".into(), "max".into()],
+                },
+            ],
+        }]);
+        state.select_model(AgentKind::Agy, "gemini-helium".into());
+        state.set_effort(EffortLevel::Max);
+        assert_eq!(state.selected_effort, EffortLevel::XHigh);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-helium-xhigh")
+        );
+        state.select_model(AgentKind::Agy, "future-max-model".into());
+        state.set_effort(EffortLevel::Max);
+        assert_eq!(state.selected_effort, EffortLevel::Max);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("future-max-model::max")
+        );
+        // Switching back to gemini-helium clamps Max down to XHigh.
+        state.select_model(AgentKind::Agy, "gemini-helium".into());
+        assert_eq!(state.selected_effort, EffortLevel::XHigh);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-helium-xhigh")
         );
 
         // Selecting a model updates provider, model id, and closes the menu.
@@ -5964,30 +6453,44 @@ mod tests {
         s2.model = Some("claude-opus-5-5".into());
         let s2_id = s2.id;
 
-        let s3 = make_session("gamma", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        let mut s3 = make_session("gamma", "/tmp/xqc", SessionMode::Gui, AgentState::Idle);
+        s3.agent = AgentKind::Agy;
+        s3.model = Some("gemini-pro-orchestrator-neon".into());
         let s3_id = s3.id;
 
         state.upsert_session(s1);
         state.upsert_session(s2);
         state.upsert_session(s3);
 
-        // Selecting s1 syncs provider/model/effort from its session state.
+        // Selecting s1 (stale `::max` on Neon) clamps selected_effort to XHigh so future sends
+        // never emit invalid `::max`, while the display label truthfully reflects stored `Max`.
         state.select_session(s1_id);
         assert_eq!(state.selected_provider, AgentKind::Agy);
         assert_eq!(state.selected_model_id, "gemini-4-neon");
-        assert_eq!(state.selected_effort, EffortLevel::Max);
+        assert_eq!(state.selected_effort, EffortLevel::XHigh);
+        assert_eq!(
+            state.resolve_model_arg().as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
         assert_eq!(
             state.format_composer_model_label(state.session_by_id(s1_id)),
             "Gemini 4 Neon · Max"
         );
 
-        // Switching to s2 syncs Claude Opus 5.5 and displays both label and effort.
+        // Selecting fixed-budget Orchestrator omits any effort suffix in the footer label.
+        state.select_session(s3_id);
+        assert_eq!(
+            state.format_composer_model_label(state.session_by_id(s3_id)),
+            "Orchestrator (Neon)"
+        );
+
+        // Switching to s2 syncs Claude Opus 5.5 and displays both label and clamped effort.
         state.select_session(s2_id);
         assert_eq!(state.selected_provider, AgentKind::Claude);
         assert_eq!(state.selected_model_id, "claude-opus-5-5");
         assert_eq!(
             state.format_composer_model_label(state.session_by_id(s2_id)),
-            "Claude Opus 5.5 · Max"
+            "Claude Opus 5.5 · Extra High"
         );
 
         // Single pane -> split_grouped_session_ids is empty.
@@ -6004,6 +6507,55 @@ mod tests {
         // Closing split pane returns all threads seamlessly to project sections.
         assert!(state.close_pane(p2));
         assert!(state.split_grouped_session_ids().is_empty());
+    }
+
+    #[test]
+    fn effort_clamp_satisfies_bounds_monotonicity_and_idempotence_for_all_subsets() {
+        let all = EffortLevel::all();
+        for mask in 0u8..(1u8 << all.len()) {
+            let allowed: Vec<EffortLevel> = all
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(i, _)| (mask & (1 << i)) != 0)
+                .map(|(_, lvl)| lvl)
+                .collect();
+
+            let mut prev_out: Option<EffortLevel> = None;
+            for &preferred in all {
+                let result = preferred.clamp_to(&allowed);
+                if allowed.is_empty() {
+                    assert_eq!(result, None);
+                    continue;
+                }
+                let chosen = result.expect("non-empty allowed set must produce a clamped level");
+                assert!(
+                    allowed.contains(&chosen),
+                    "clamped {chosen:?} must belong to {allowed:?}"
+                );
+                if allowed.contains(&preferred) {
+                    assert_eq!(chosen, preferred, "supported effort must stay exact");
+                }
+                // Idempotence: clamping a clamped value is a no-op.
+                assert_eq!(chosen.clamp_to(&allowed), Some(chosen));
+                // Monotonicity: raising preferred effort never lowers clamped output.
+                if let Some(prev) = prev_out {
+                    assert!(
+                        chosen >= prev,
+                        "monotonicity violated for {allowed:?}: {prev:?} -> {chosen:?}"
+                    );
+                }
+                // If any allowed level is <= preferred, chosen is the maximum such level.
+                if let Some(expected_max) =
+                    allowed.iter().copied().filter(|l| *l <= preferred).max()
+                {
+                    assert_eq!(chosen, expected_max);
+                } else {
+                    assert_eq!(chosen, allowed[0]);
+                }
+                prev_out = Some(chosen);
+            }
+        }
     }
 
     #[test]
@@ -6357,5 +6909,264 @@ mod tests {
             ],
         );
         assert_eq!(resolved, "/tmp/my-app");
+    }
+
+    #[test]
+    fn draft_attachment_validation_dedup_and_error_lifecycle() {
+        let mut state = WorkspaceState::new_with_projects("/projects/xqc", Vec::new(), false);
+        let mk = |name: &str, path: &str, size_bytes: u64| DraftAttachment {
+            id: new_id(),
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            mime_type: "image/png".to_string(),
+            kind: AttachmentKind::Image,
+            size_bytes,
+            is_staged_temp: false,
+        };
+
+        // First attachment succeeds.
+        assert!(
+            state
+                .add_composer_attachment(mk("a.png", "/tmp/a.png", 100))
+                .is_ok()
+        );
+        assert!(state.composer_attachment_error.is_none());
+
+        // Duplicate exact path is rejected with a visible error.
+        let dup_err = state.add_composer_attachment(mk("a-dup.png", "/tmp/a.png", 100));
+        assert!(dup_err.is_err());
+        assert!(
+            state
+                .composer_attachment_error
+                .as_deref()
+                .unwrap()
+                .contains("already attached")
+        );
+
+        // Editing text clears the attachment error.
+        state.composer_insert("hi");
+        assert!(state.composer_attachment_error.is_none());
+
+        // Oversized single file rejected.
+        assert!(
+            state
+                .add_composer_attachment(mk("huge.png", "/tmp/huge.png", MAX_ATTACHMENT_BYTES + 1))
+                .is_err()
+        );
+        assert!(state.composer_attachment_error.is_some());
+
+        // Total message size cap (50 MiB) enforced across valid <=20 MiB files.
+        let mut total_state = WorkspaceState::new_with_projects("/projects/xqc", Vec::new(), false);
+        let twenty_mb = 20 * 1024 * 1024;
+        assert!(
+            total_state
+                .add_composer_attachment(mk("1.bin", "/tmp/1.bin", twenty_mb))
+                .is_ok()
+        );
+        assert!(
+            total_state
+                .add_composer_attachment(mk("2.bin", "/tmp/2.bin", twenty_mb))
+                .is_ok()
+        );
+        let over_total = total_state.add_composer_attachment(mk("3.bin", "/tmp/3.bin", twenty_mb));
+        assert!(over_total.is_err());
+        assert!(
+            total_state
+                .composer_attachment_error
+                .as_deref()
+                .unwrap()
+                .contains("Total attachment size")
+        );
+
+        // Count cap (8 attachments max).
+        let mut count_state = WorkspaceState::new_with_projects("/projects/xqc", Vec::new(), false);
+        for i in 0..xqcode_proto::MAX_ATTACHMENTS_PER_MESSAGE {
+            assert!(
+                count_state
+                    .add_composer_attachment(mk(
+                        &format!("f{i}.txt"),
+                        &format!("/tmp/f{i}.txt"),
+                        10
+                    ))
+                    .is_ok()
+            );
+        }
+        assert!(
+            count_state
+                .add_composer_attachment(mk("overflow.txt", "/tmp/overflow.txt", 10))
+                .is_err()
+        );
+        assert!(
+            count_state
+                .composer_attachment_error
+                .as_deref()
+                .unwrap()
+                .contains("Too many attachments")
+        );
+    }
+
+    #[test]
+    fn draft_attachments_survive_session_switch_and_remove_session_cleans_only_temp() {
+        let dir = std::env::temp_dir().join(format!("xqcode-state-att-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let user_file = dir.join("user-doc.md");
+        let temp_file = dir.join("clipboard-shot.png");
+        std::fs::write(&user_file, b"# keep me").unwrap();
+        std::fs::write(&temp_file, b"png").unwrap();
+
+        let mut state = WorkspaceState::new_with_projects("/projects/xqc", Vec::new(), false);
+        let s1 = make_session("s1", "/projects/xqc", SessionMode::Gui, AgentState::Idle);
+        let s2 = make_session("s2", "/projects/xqc", SessionMode::Gui, AgentState::Idle);
+        state.upsert_session(s1.clone());
+        state.upsert_session(s2.clone());
+        state.select_session(s1.id);
+
+        state.composer_insert("draft 1");
+        state
+            .add_composer_attachment(DraftAttachment {
+                id: new_id(),
+                name: "user-doc.md".into(),
+                path: user_file.clone(),
+                mime_type: "text/markdown".into(),
+                kind: AttachmentKind::File,
+                size_bytes: 9,
+                is_staged_temp: false,
+            })
+            .unwrap();
+        state
+            .add_composer_attachment(DraftAttachment {
+                id: new_id(),
+                name: "clipboard-shot.png".into(),
+                path: temp_file.clone(),
+                mime_type: "image/png".into(),
+                kind: AttachmentKind::Image,
+                size_bytes: 3,
+                is_staged_temp: true,
+            })
+            .unwrap();
+
+        // composer_clear clears text ONLY; attachments remain.
+        let cleared = state.composer_clear();
+        assert_eq!(cleared, "draft 1");
+        assert_eq!(state.composer_attachments.len(), 2);
+        state.composer_insert("draft 1 edited");
+
+        // Switch to s2 -> s1's text and attachments are saved, s2 starts empty.
+        state.select_session(s2.id);
+        assert_eq!(state.composer_text, "");
+        assert!(state.composer_attachments.is_empty());
+
+        // Switch back to s1 -> both text and attachments restored.
+        state.select_session(s1.id);
+        assert_eq!(state.composer_text, "draft 1 edited");
+        assert_eq!(state.composer_attachments.len(), 2);
+
+        // Removing s1 cleans up ONLY is_staged_temp file, NEVER the user's original file.
+        state.remove_session(s1.id);
+        assert!(
+            user_file.exists(),
+            "user original file must never be deleted"
+        );
+        assert!(!temp_file.exists(), "staged temp file must be cleaned up");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_durations_and_summarize_tool_args() {
+        assert_eq!(format_worked_duration(400), "<1s");
+        assert_eq!(format_worked_duration(1_200), "1s");
+        assert_eq!(format_worked_duration(42_300), "42s");
+        assert_eq!(format_worked_duration(60_000), "1m");
+        assert_eq!(format_worked_duration(192_000), "3m 12s");
+        assert_eq!(format_worked_duration(3_600_000), "1h");
+        assert_eq!(format_worked_duration(3_900_000), "1h 5m");
+
+        assert_eq!(format_step_duration(20), "<0.1s");
+        assert_eq!(format_step_duration(535), "0.5s");
+        assert_eq!(format_step_duration(12_400), "12s");
+
+        assert!(is_empty_json_object_text("{}"));
+        assert!(is_empty_json_object_text("  \n "));
+        assert!(!is_empty_json_object_text(r#"{"CommandLine":"echo hi"}"#));
+
+        assert_eq!(summarize_tool_call_args("run_command", "{}", None), None);
+        assert_eq!(
+            summarize_tool_call_args("run_command", r#"{"CommandLine":"echo hello"}"#, None,),
+            Some("echo hello".to_string())
+        );
+        assert_eq!(
+            summarize_tool_call_args(
+                "edit_file",
+                "",
+                Some(&serde_json::json!({"Path": "crates/xqcode-desktop/src/views.rs"})),
+            ),
+            Some("crates/xqcode-desktop/src/views.rs".to_string())
+        );
+        assert_eq!(
+            summarize_tool_call_args(
+                "update_steps",
+                "",
+                Some(&serde_json::json!({"steps": [{"title": "A"}, {"title": "B"}]})),
+            ),
+            Some("2 steps".to_string())
+        );
+    }
+
+    #[test]
+    fn daemon_events_update_plan_and_pending_interaction_state() {
+        let mut state = WorkspaceState::new_with_projects("/tmp/ws", vec![], false);
+        let sess = make_session(
+            "Thread",
+            "/tmp/ws",
+            SessionMode::Gui,
+            AgentState::Working {
+                progress: None,
+                message: None,
+            },
+        );
+        let sid = sess.id;
+        state.sessions.push(sess);
+
+        state.apply_daemon_event(DaemonEvent::PlanUpdated {
+            session_id: sid,
+            steps: vec![
+                xqcode_proto::PlanStep {
+                    title: "Inspect".into(),
+                    status: xqcode_proto::PlanStepStatus::Completed,
+                    priority: Some("high".into()),
+                },
+                xqcode_proto::PlanStep {
+                    title: "Build".into(),
+                    status: xqcode_proto::PlanStepStatus::InProgress,
+                    priority: None,
+                },
+            ],
+        });
+        assert_eq!(state.sessions[0].plan.len(), 2);
+
+        state.apply_daemon_event(DaemonEvent::InteractionRequested {
+            interaction: PendingInteraction {
+                request_id: "req-1".into(),
+                session_id: sid,
+                prompt: "Run command?".into(),
+                detail: Some("cargo test".into()),
+                options: vec![xqcode_proto::InteractionOption {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    description: None,
+                    kind: Some("allow_once".into()),
+                }],
+                allow_free_text: false,
+                kind: BlockedKind::Permission,
+            },
+        });
+        assert!(state.pending_interactions.contains_key(&sid));
+
+        state.apply_daemon_event(DaemonEvent::InteractionResolved {
+            session_id: sid,
+            request_id: "req-1".into(),
+        });
+        assert!(!state.pending_interactions.contains_key(&sid));
     }
 }

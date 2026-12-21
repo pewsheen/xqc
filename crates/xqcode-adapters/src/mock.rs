@@ -1,10 +1,13 @@
-use crate::{AdapterRunRequest, AgentAdapter, AgentEvent};
+use crate::{AdapterRunRequest, AgentAdapter, AgentEvent, InteractionBroker};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
-use xqcode_proto::{AgentKind, AgentState, BlockedKind, SessionId, UsageTelemetry};
+use xqcode_proto::{
+    AgentKind, AgentState, BlockedKind, InteractionOption, PlanStep, PlanStepStatus, SessionId,
+    UsageTelemetry,
+};
 
 /// Deterministic scriptable adapter for headless E2E and daemon tests.
 #[derive(Debug, Default)]
@@ -47,6 +50,15 @@ impl AgentAdapter for MockAdapter {
         req: AdapterRunRequest,
         tx: UnboundedSender<AgentEvent>,
     ) -> anyhow::Result<()> {
+        self.run_turn_interactive(req, tx, None).await
+    }
+
+    async fn run_turn_interactive(
+        &self,
+        req: AdapterRunRequest,
+        tx: UnboundedSender<AgentEvent>,
+        interaction_broker: Option<Arc<InteractionBroker>>,
+    ) -> anyhow::Result<()> {
         let attempt = {
             let mut guard = self.call_counts.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.entry(req.session_id).or_insert(0);
@@ -74,6 +86,93 @@ impl AgentAdapter for MockAdapter {
             return Ok(());
         }
 
+        if req.prompt.contains("[SIMULATE_OPTIONS]") {
+            let options = vec![
+                InteractionOption {
+                    id: "allow_once".to_string(),
+                    label: "Allow once".to_string(),
+                    description: Some("Run the requested command once".to_string()),
+                    kind: Some("allow_once".to_string()),
+                },
+                InteractionOption {
+                    id: "allow_always".to_string(),
+                    label: "Allow always".to_string(),
+                    description: Some("Trust this command for the session".to_string()),
+                    kind: Some("allow_always".to_string()),
+                },
+                InteractionOption {
+                    id: "deny".to_string(),
+                    label: "Deny".to_string(),
+                    description: Some("Cancel the tool call".to_string()),
+                    kind: Some("reject_once".to_string()),
+                },
+            ];
+            let chosen = if let Some(broker) = interaction_broker {
+                broker
+                    .request(
+                        format!("mock-opt-{}", req.session_id),
+                        "Allow mock command `cargo test --workspace`?".to_string(),
+                        Some("{\"CommandLine\": \"cargo test --workspace\"}".to_string()),
+                        options,
+                        true,
+                        BlockedKind::Permission,
+                    )
+                    .await
+                    .and_then(|r| r.option_id.or(r.text))
+                    .unwrap_or_else(|| "cancelled".to_string())
+            } else {
+                let _ = tx.send(AgentEvent::StateChanged(AgentState::Blocked {
+                    kind: BlockedKind::Permission,
+                    message: Some("Allow mock command `cargo test --workspace`?".to_string()),
+                    resume_at: None,
+                }));
+                return Ok(());
+            };
+            let _ = tx.send(AgentEvent::PlanUpdated {
+                steps: vec![
+                    PlanStep {
+                        title: "Request permission".to_string(),
+                        status: PlanStepStatus::Completed,
+                        priority: None,
+                    },
+                    PlanStep {
+                        title: format!("Apply choice: {chosen}"),
+                        status: PlanStepStatus::Completed,
+                        priority: None,
+                    },
+                ],
+            });
+            let _ = tx.send(AgentEvent::TextDelta(format!(
+                "Received interactive response: `{chosen}`."
+            )));
+            let _ = tx.send(AgentEvent::Completed {
+                summary: Some(format!("Interactive turn completed with `{chosen}`.")),
+            });
+            return Ok(());
+        }
+
+        if req.prompt.contains("[SIMULATE_PLAN]") {
+            let _ = tx.send(AgentEvent::PlanUpdated {
+                steps: vec![
+                    PlanStep {
+                        title: "Inspect workspace".to_string(),
+                        status: PlanStepStatus::Completed,
+                        priority: Some("high".to_string()),
+                    },
+                    PlanStep {
+                        title: "Apply implementation".to_string(),
+                        status: PlanStepStatus::InProgress,
+                        priority: Some("high".to_string()),
+                    },
+                    PlanStep {
+                        title: "Run verification suite".to_string(),
+                        status: PlanStepStatus::Pending,
+                        priority: None,
+                    },
+                ],
+            });
+        }
+
         let _ = tx.send(AgentEvent::ThoughtDelta(
             "Reviewing workspace context and planning mock execution.".to_string(),
         ));
@@ -88,6 +187,7 @@ impl AgentAdapter for MockAdapter {
             name: "read_file".to_string(),
             output: "Mock file read ok".to_string(),
             is_error: false,
+            duration_ms: Some(120),
         });
         let _ = tx.send(AgentEvent::TextDelta(format!(
             "Mock response (attempt {attempt}): "
@@ -96,6 +196,18 @@ impl AgentAdapter for MockAdapter {
             "completed task for prompt `{}`.",
             summarize_prompt(&req.prompt)
         )));
+        if !req.attachments.is_empty() {
+            let summary = req
+                .attachments
+                .iter()
+                .map(|att| format!("{} ({}, {} B)", att.name, att.mime_type, att.size_bytes))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = tx.send(AgentEvent::TextDelta(format!(
+                "\nReceived {} attachment(s): {summary}",
+                req.attachments.len()
+            )));
+        }
         let _ = tx.send(AgentEvent::Usage(UsageTelemetry {
             input_tokens: 128,
             output_tokens: 42,
@@ -168,6 +280,7 @@ mod tests {
             prompt: prompt.into(),
             model: None,
             resume_token: None,
+            attachments: vec![],
             extra_env: vec![],
         }
     }

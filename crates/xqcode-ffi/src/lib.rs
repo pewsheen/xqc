@@ -168,7 +168,11 @@ impl XqcodeMobileBridge {
         let session_id = parse_session_id(&session_id)?;
         let envelope = RpcEnvelope {
             id: req_id,
-            request: DaemonRequest::SendPrompt { session_id, prompt },
+            request: DaemonRequest::SendPrompt {
+                session_id,
+                prompt,
+                attachments: Vec::new(),
+            },
         };
 
         Ok(serde_json::to_string(&envelope)?)
@@ -894,6 +898,7 @@ mod tests {
             DaemonRequest::SendPrompt {
                 session_id: Uuid::parse_str(sid).unwrap(),
                 prompt: "Run full suite".to_string(),
+                attachments: Vec::new(),
             }
         );
 

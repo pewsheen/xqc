@@ -17,6 +17,7 @@ pub const ICON_CLOSE_PANE: &str = "icons/close_pane.svg";
 pub const ICON_MIC: &str = "icons/mic.svg";
 pub const ICON_COMMAND: &str = "icons/command.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
+pub const ICON_ATTACH: &str = "icons/attach.svg";
 
 /// Returns `(svg_asset_path, brand_rgb_hex)` for any thread's agent, Shepherd assistant, or meeting role.
 /// When no coding agent is active (`AgentKind::Shell`), shows the crisp Shell terminal icon.
@@ -142,6 +143,11 @@ const SVG_MORE: &[u8] =
   <circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>
 </svg>"#;
 
+// Minimalist paperclip icon for attaching images and files in Chat mode
+const SVG_ATTACH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M12.35 7.4L7.25 12.5C5.9 13.85 3.7 13.85 2.35 12.5C1 11.15 1 8.95 2.35 7.6L8.2 1.75C9.1 0.85 10.55 0.85 11.45 1.75C12.35 2.65 12.35 4.1 11.45 5L5.6 10.85C5.15 11.3 4.42 11.3 3.97 10.85C3.52 10.4 3.52 9.67 3.97 9.22L9.1 4.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
 pub struct EmbeddedAssets;
 
 impl AssetSource for EmbeddedAssets {
@@ -162,6 +168,7 @@ impl AssetSource for EmbeddedAssets {
             ICON_MIC => Some(SVG_MIC),
             ICON_COMMAND => Some(SVG_COMMAND),
             ICON_MORE => Some(SVG_MORE),
+            ICON_ATTACH => Some(SVG_ATTACH),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -184,6 +191,7 @@ impl AssetSource for EmbeddedAssets {
             ICON_MIC,
             ICON_COMMAND,
             ICON_MORE,
+            ICON_ATTACH,
         ];
         Ok(all
             .into_iter()
@@ -216,6 +224,7 @@ mod tests {
             ICON_MIC,
             ICON_COMMAND,
             ICON_MORE,
+            ICON_ATTACH,
         ] {
             let loaded = assets.load(path).unwrap().expect("asset must exist");
             let text = std::str::from_utf8(&loaded).unwrap();

@@ -355,7 +355,10 @@ fn event_matches_filter(event: &DaemonEvent, filter: Option<SessionId>) -> bool 
         | DaemonEvent::PtyOutput { session_id, .. }
         | DaemonEvent::QuotaRetryScheduled { session_id, .. }
         | DaemonEvent::HandoffCompleted { session_id, .. }
-        | DaemonEvent::TelemetryUpdated { session_id, .. } => *session_id == target,
+        | DaemonEvent::TelemetryUpdated { session_id, .. }
+        | DaemonEvent::InteractionResolved { session_id, .. }
+        | DaemonEvent::PlanUpdated { session_id, .. } => *session_id == target,
+        DaemonEvent::InteractionRequested { interaction } => interaction.session_id == target,
         DaemonEvent::ChatMessageAdded { message } => message.session_id == target,
         DaemonEvent::SwarmUpdated { swarm } => {
             swarm.workers.iter().any(|w| w.session_id == Some(target))

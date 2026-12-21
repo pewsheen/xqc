@@ -10,21 +10,28 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::AbortHandle;
 use xqcode_adapters::discovery::{evaluate_usage_limit, find_binary_in_path, probe_provider_usage};
-use xqcode_adapters::{AdapterRegistry, AdapterRunRequest, AgentEvent, build_handoff_packet};
+use xqcode_adapters::{
+    AdapterRegistry, AdapterRunRequest, AgentEvent, InteractionBroker, build_handoff_packet,
+};
 use xqcode_core::{
-    ArtifactServer, AudioRecorder, CustomizationHub, GovernorConfig, GovernorDecision, Ledger,
-    PairingTicketStore, QuotaConfig, RetryDecision, SkillEntry, SwarmGovernor, SystemAudioRecorder,
-    VoicePipeline, WorktreeHandle, WorktreeManager, evaluate_failure, get_git_diff,
+    ATTACHMENTS_PROMPT_MARKER, ArtifactServer, AudioRecorder, CustomizationHub, GovernorConfig,
+    GovernorDecision, Ledger, NormalizedPrompt, PairingTicketStore, QuotaConfig, RetryDecision,
+    SkillEntry, SwarmGovernor, SystemAudioRecorder, VoicePipeline, WorktreeHandle, WorktreeManager,
+    default_attachments_dir, delete_session_attachments, evaluate_failure,
+    format_attachment_prompt_block, get_git_diff, ingest_inline_base64, ingest_local_path,
     inspect_git_status, is_usage_limit_error, normalize_prompt, parse_retry_after_seconds,
+    prune_orphan_attachments, remove_attachment_files_best_effort, validate_attachment_count,
+    validate_total_attachment_bytes,
 };
 use xqcode_plugins::{OverlayPipeline, discover_antigravity_hooks, discover_plugins};
 use xqcode_proto::{
-    AgentKind, AgentState, ArtifactRef, BlockedKind, ChatMessage, ChatRole, DaemonEvent,
-    DaemonRequest, DaemonResponse, DaemonStatusInfo, GitDiffResult, GitStatusSnapshot,
-    KnowledgeMode, MemoryEntry, ModelPolicyConfig, OverlayContext, OverlayHookPoint,
-    OverlayVerdict, ProjectRecord, ProviderUsageLimitsConfig, ProviderUsageSnapshot,
-    ProviderUsageWindow, RemoteHostConfig, SessionId, SessionInfo, SessionMode, SessionRole,
-    SwarmPattern, SwarmRun, UsageTelemetry, WorkerSpec, WorkerState, new_id,
+    AgentKind, AgentState, ArtifactRef, AttachmentInput, BlockedKind, ChatAttachment, ChatMessage,
+    ChatRole, DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatusInfo, GitDiffResult,
+    GitStatusSnapshot, InteractionReply, KnowledgeMode, MemoryEntry, ModelPolicyConfig,
+    OverlayContext, OverlayHookPoint, OverlayVerdict, PendingInteraction, ProjectRecord,
+    ProviderUsageLimitsConfig, ProviderUsageSnapshot, ProviderUsageWindow, RemoteHostConfig,
+    SessionId, SessionInfo, SessionMode, SessionRole, SwarmPattern, SwarmRun, UsageTelemetry,
+    WorkerSpec, WorkerState, new_id,
 };
 
 use crate::mobile_http::MobileHttpServer;
@@ -94,7 +101,72 @@ impl Default for DaemonConfig {
 #[derive(Debug, Clone)]
 struct PendingRetryState {
     prompt: String,
+    attachments: Vec<ChatAttachment>,
     attempt: u32,
+}
+
+struct AttachmentRollbackGuard {
+    attachments: Vec<ChatAttachment>,
+    active: bool,
+}
+
+impl AttachmentRollbackGuard {
+    fn new(attachments: Vec<ChatAttachment>) -> Self {
+        let active = !attachments.is_empty();
+        Self {
+            attachments,
+            active,
+        }
+    }
+
+    fn into_attachments(mut self) -> Vec<ChatAttachment> {
+        self.active = false;
+        std::mem::take(&mut self.attachments)
+    }
+}
+
+impl Drop for AttachmentRollbackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            remove_attachment_files_best_effort(&self.attachments);
+        }
+    }
+}
+
+fn resolve_attachments_dir(config: &DaemonConfig) -> PathBuf {
+    if config.db_path == Ledger::default_path() {
+        default_attachments_dir()
+    } else if config.db_path == Path::new(":memory:") {
+        config
+            .socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(xqcode_core::ATTACHMENTS_SUBDIR))
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("xqcode-attachments-{}", new_id()))
+            })
+    } else {
+        config
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(xqcode_core::ATTACHMENTS_SUBDIR))
+            .unwrap_or_else(default_attachments_dir)
+    }
+}
+
+fn append_attachments_block(base: String, attachments: &[ChatAttachment]) -> String {
+    if attachments.is_empty() {
+        return base;
+    }
+    let block = format_attachment_prompt_block(attachments);
+    if block.is_empty() {
+        base
+    } else if base.is_empty() {
+        block
+    } else {
+        format!("{base}\n\n{block}")
+    }
 }
 
 struct AbortOnDrop(Option<AbortHandle>);
@@ -117,8 +189,11 @@ impl Drop for AbortOnDrop {
     }
 }
 
+type PendingInteractionMap = HashMap<SessionId, (PendingInteraction, Arc<InteractionBroker>)>;
+
 pub struct DaemonState {
     config: DaemonConfig,
+    attachments_dir: PathBuf,
     started_at: Instant,
     ledger: Arc<Ledger>,
     adapters: Arc<AdapterRegistry>,
@@ -131,8 +206,12 @@ pub struct DaemonState {
     pending_retries: Arc<Mutex<HashMap<SessionId, PendingRetryState>>>,
     retry_attempts: Arc<Mutex<HashMap<SessionId, u32>>>,
     last_prompts: Arc<Mutex<HashMap<SessionId, String>>>,
+    last_attachments: Arc<Mutex<HashMap<SessionId, Vec<ChatAttachment>>>>,
+    #[cfg(test)]
+    last_adapter_requests: Arc<Mutex<Vec<AdapterRunRequest>>>,
     resume_tokens: Arc<Mutex<HashMap<SessionId, String>>>,
     active_turns: Arc<Mutex<HashMap<SessionId, (uuid::Uuid, AbortHandle)>>>,
+    pending_interactions: Arc<Mutex<PendingInteractionMap>>,
     closed_sessions: Arc<Mutex<HashSet<SessionId>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -169,10 +248,15 @@ impl DaemonState {
             })?)
         };
 
+        let attachments_dir = resolve_attachments_dir(&config);
+
         // Clean up any legacy closed sessions or orphaned dead terminal sessions from a prior
         // daemon run, and reset any GUI sessions left in `AgentState::Working` from a crash so
         // stale spinners never persist forever.
+        let mut valid_session_ids = HashSet::new();
+        let mut listed_sessions_ok = false;
         if let Ok(sessions) = ledger.list_sessions() {
+            listed_sessions_ok = true;
             let now = Utc::now();
             for mut session in sessions {
                 let is_legacy_closed = matches!(
@@ -208,6 +292,29 @@ impl DaemonState {
                             "failed migrating/resetting session on startup: {err}"
                         );
                     }
+                }
+                valid_session_ids.insert(session.id);
+            }
+        }
+        if listed_sessions_ok {
+            let prune_dir = attachments_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                prune_orphan_attachments(&prune_dir, &valid_session_ids)
+            })
+            .await
+            {
+                Ok(Ok(pruned)) if pruned > 0 => {
+                    tracing::info!(pruned, "pruned orphan attachment directories on startup");
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        dir = %attachments_dir.display(),
+                        "failed pruning orphan attachments on startup: {err}"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("orphan attachment pruning task failed: {err}");
                 }
             }
         }
@@ -259,6 +366,7 @@ impl DaemonState {
 
         let state = Arc::new(Self {
             config,
+            attachments_dir,
             started_at: Instant::now(),
             ledger,
             adapters,
@@ -271,8 +379,12 @@ impl DaemonState {
             pending_retries: Arc::new(Mutex::new(HashMap::new())),
             retry_attempts: Arc::new(Mutex::new(HashMap::new())),
             last_prompts: Arc::new(Mutex::new(HashMap::new())),
+            last_attachments: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            last_adapter_requests: Arc::new(Mutex::new(Vec::new())),
             resume_tokens: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            pending_interactions: Arc::new(Mutex::new(HashMap::new())),
             closed_sessions,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
@@ -306,6 +418,10 @@ impl DaemonState {
 
     pub fn config(&self) -> &DaemonConfig {
         &self.config
+    }
+
+    pub fn attachments_dir(&self) -> &Path {
+        &self.attachments_dir
     }
 
     pub fn ledger(&self) -> &Arc<Ledger> {
@@ -366,6 +482,15 @@ impl DaemonState {
     }
 
     fn stop_runtime_resources(&self) {
+        let brokers: Vec<Arc<InteractionBroker>> = self
+            .pending_interactions
+            .lock()
+            .drain()
+            .map(|(_, (_, b))| b)
+            .collect();
+        for b in brokers {
+            b.cancel_all();
+        }
         let handles: Vec<AbortHandle> = self
             .active_turns
             .lock()
@@ -387,7 +512,15 @@ impl DaemonState {
     }
 
     pub async fn handle_request(self: &Arc<Self>, request: DaemonRequest) -> DaemonResponse {
-        match self.dispatch_request(request).await {
+        self.handle_request_with_origin(request, false).await
+    }
+
+    pub async fn handle_request_with_origin(
+        self: &Arc<Self>,
+        request: DaemonRequest,
+        is_remote: bool,
+    ) -> DaemonResponse {
+        match self.dispatch_request(request, is_remote).await {
             Ok(data) => DaemonResponse::Ok { data },
             Err(err) => DaemonResponse::Error {
                 code: err.code,
@@ -399,6 +532,7 @@ impl DaemonState {
     async fn dispatch_request(
         self: &Arc<Self>,
         request: DaemonRequest,
+        is_remote: bool,
     ) -> Result<serde_json::Value, RpcError> {
         match request {
             DaemonRequest::Ping => Ok(serde_json::json!({ "pong": true })),
@@ -510,8 +644,13 @@ impl DaemonState {
                 Ok(serde_json::to_value(messages)?)
             }
 
-            DaemonRequest::SendPrompt { session_id, prompt } => {
-                self.send_prompt(session_id, prompt).await
+            DaemonRequest::SendPrompt {
+                session_id,
+                prompt,
+                attachments,
+            } => {
+                self.send_prompt(session_id, prompt, attachments, is_remote)
+                    .await
             }
 
             DaemonRequest::PtyInput {
@@ -592,6 +731,17 @@ impl DaemonState {
                 approved,
                 note,
             } => self.approve_action(session_id, approved, note).await,
+
+            DaemonRequest::RespondInteraction {
+                session_id,
+                request_id,
+                option_id,
+                approved,
+                text,
+            } => {
+                self.respond_interaction(session_id, request_id, option_id, approved, text)
+                    .await
+            }
 
             DaemonRequest::KillSession { session_id } => self.kill_session(session_id).await,
 
@@ -899,6 +1049,7 @@ impl DaemonState {
                     self.pending_retries.lock().clear();
                     self.retry_attempts.lock().clear();
                     self.last_prompts.lock().clear();
+                    self.last_attachments.lock().clear();
                 }
 
                 // Defer notifying shutdown waiters slightly so the JSON-RPC Ok frame
@@ -1580,7 +1731,9 @@ impl DaemonState {
         {
             // `send_prompt` runs Spellcaster itself, so pass the raw transcript to normalize once
             // and preserve directive extraction exactly as for typed prompts.
-            dispatched = self.send_prompt(sid, raw_transcript.clone()).await?;
+            dispatched = self
+                .send_prompt(sid, raw_transcript.clone(), Vec::new(), false)
+                .await?;
         }
 
         Ok(serde_json::json!({
@@ -1719,6 +1872,7 @@ impl DaemonState {
             telemetry: UsageTelemetry::default(),
             cwd: Some(workspace_path.clone()),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -1810,13 +1964,31 @@ impl DaemonState {
         self: &Arc<Self>,
         session_id: SessionId,
         prompt: String,
+        attachment_inputs: Vec<AttachmentInput>,
+        is_remote: bool,
     ) -> Result<serde_json::Value, RpcError> {
         let mut session = self
             .ledger
             .get_session(session_id)?
             .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
 
+        if is_remote
+            && attachment_inputs
+                .iter()
+                .any(|a| matches!(a, AttachmentInput::LocalPath { .. }))
+        {
+            return Err(RpcError::forbidden(
+                "Local filesystem attachment paths are not permitted over remote HTTP RPC."
+                    .to_string(),
+            ));
+        }
+
         if session.mode == SessionMode::Terminal {
+            if !attachment_inputs.is_empty() {
+                return Err(RpcError::invalid(
+                    "File and image attachments are only supported in Chat mode.".to_string(),
+                ));
+            }
             let payload = format!("{prompt}\n");
             self.pty
                 .write_input(session_id, payload.as_bytes())
@@ -1827,6 +1999,9 @@ impl DaemonState {
                 "written": true,
             }));
         }
+
+        validate_attachment_count(attachment_inputs.len())
+            .map_err(|err| RpcError::invalid(err.to_string()))?;
 
         if let Some((reason, reset_at)) = self
             .check_provider_usage_guard(session.agent, session.model.as_deref())
@@ -1857,7 +2032,64 @@ impl DaemonState {
             }));
         }
 
-        let norm = normalize_prompt(&prompt);
+        let norm = if prompt.is_empty() && !attachment_inputs.is_empty() {
+            NormalizedPrompt {
+                original: String::new(),
+                normalized: String::new(),
+                directives: Vec::new(),
+                target_model: None,
+            }
+        } else {
+            normalize_prompt(&prompt)
+        };
+
+        let ingested_attachments = if attachment_inputs.is_empty() {
+            Vec::new()
+        } else {
+            let attachments_dir = self.attachments_dir.clone();
+            tokio::task::spawn_blocking(move || -> Result<Vec<ChatAttachment>, String> {
+                let mut ingested = Vec::with_capacity(attachment_inputs.len());
+                for input in attachment_inputs {
+                    let res = match input {
+                        AttachmentInput::LocalPath { path, name, .. } => {
+                            if is_remote {
+                                remove_attachment_files_best_effort(&ingested);
+                                return Err(
+                                    "Local filesystem attachment paths are not permitted over remote HTTP RPC."
+                                        .to_string(),
+                                );
+                            }
+                            ingest_local_path(
+                                &attachments_dir,
+                                session_id,
+                                Path::new(&path),
+                                name.as_deref(),
+                            )
+                        }
+                        AttachmentInput::InlineBase64 { name, data_b64, .. } => {
+                            ingest_inline_base64(&attachments_dir, session_id, &name, &data_b64)
+                        }
+                    };
+                    match res {
+                        Ok(att) => ingested.push(att),
+                        Err(err) => {
+                            remove_attachment_files_best_effort(&ingested);
+                            return Err(err.to_string());
+                        }
+                    }
+                }
+                if let Err(err) = validate_total_attachment_bytes(&ingested) {
+                    remove_attachment_files_best_effort(&ingested);
+                    return Err(err.to_string());
+                }
+                Ok(ingested)
+            })
+            .await
+            .map_err(|err| RpcError::internal(format!("attachment ingest task failed: {err}")))?
+            .map_err(RpcError::invalid)?
+        };
+        let rollback = AttachmentRollbackGuard::new(ingested_attachments);
+
         let ctx = OverlayContext {
             hook_point: OverlayHookPoint::PromptBeforeDispatch,
             session_id: Some(session_id),
@@ -1869,6 +2101,7 @@ impl DaemonState {
                 "target_model": norm.target_model,
                 "agent": session.agent,
                 "model": session.model,
+                "attachments": &rollback.attachments,
             }),
         };
 
@@ -1919,17 +2152,19 @@ impl DaemonState {
 
         // Natural emergency meeting trigger when speaking to an Orchestrator session.
         if session.role == SessionRole::Orchestrator && is_meeting_trigger(&effective_prompt) {
-            self.append_and_emit_message(
+            self.append_and_emit_message_with_attachments(
                 session_id,
                 ChatRole::User,
                 effective_prompt.clone(),
                 None,
+                rollback.attachments.clone(),
                 Some(serde_json::json!({
                     "original_prompt": norm.original,
                     "directives": norm.directives,
                     "target_model": norm.target_model,
                 })),
             )?;
+            let attachments = rollback.into_attachments();
             let meeting = self.create_meeting_internal(session_id, effective_prompt.clone())?;
             self.append_and_emit_message(
                 session_id,
@@ -1956,6 +2191,7 @@ impl DaemonState {
                 "meeting": meeting,
                 "normalized_prompt": effective_prompt,
                 "directives": norm.directives,
+                "attachments": attachments,
             }));
         }
 
@@ -1966,22 +2202,24 @@ impl DaemonState {
             )));
         }
 
-        // Always persist the user's clean prompt in ChatRole::User.
-        self.append_and_emit_message(
+        // Always persist the user's clean prompt (and managed attachments) in ChatRole::User.
+        self.append_and_emit_message_with_attachments(
             session_id,
             ChatRole::User,
             effective_prompt.clone(),
             None,
+            rollback.attachments.clone(),
             Some(serde_json::json!({
                 "original_prompt": norm.original,
                 "directives": norm.directives,
                 "target_model": norm.target_model,
             })),
         )?;
+        let attachments = rollback.into_attachments();
 
         let mut dispatched_worker_ids: Vec<SessionId> = Vec::new();
         let ofa_block = self.build_one_for_all_context_block(&session).await;
-        let adapter_prompt = match session.role {
+        let base_adapter_prompt = match session.role {
             SessionRole::Assistant => {
                 let shepherd_ctx = self.build_shepherd_context_block(&session)?;
                 match ofa_block {
@@ -2071,16 +2309,19 @@ impl DaemonState {
                     }
                 } else {
                     match ofa_block {
+                        Some(ofa) if effective_prompt.is_empty() => ofa,
                         Some(ofa) => format!("{ofa}\n\n{effective_prompt}"),
                         None => effective_prompt.clone(),
                     }
                 }
             }
             SessionRole::Standard | SessionRole::Worker => match ofa_block {
+                Some(ofa) if effective_prompt.is_empty() => ofa,
                 Some(ofa) => format!("{ofa}\n\n{effective_prompt}"),
                 None => effective_prompt.clone(),
             },
         };
+        let adapter_prompt = append_attachments_block(base_adapter_prompt, &attachments);
 
         let _ = self.ledger.clear_retry(session_id);
         self.pending_retries.lock().remove(&session_id);
@@ -2088,6 +2329,13 @@ impl DaemonState {
         self.last_prompts
             .lock()
             .insert(session_id, adapter_prompt.clone());
+        if attachments.is_empty() {
+            self.last_attachments.lock().remove(&session_id);
+        } else {
+            self.last_attachments
+                .lock()
+                .insert(session_id, attachments.clone());
+        }
 
         session.state = AgentState::Working {
             progress: None,
@@ -2100,7 +2348,7 @@ impl DaemonState {
             session: session.clone(),
         });
 
-        self.spawn_gui_turn(session, adapter_prompt, 0, 0, true);
+        self.spawn_gui_turn(session, adapter_prompt, attachments.clone(), 0, 0, true);
 
         Ok(serde_json::json!({
             "session_id": session_id,
@@ -2108,6 +2356,7 @@ impl DaemonState {
             "normalized_prompt": effective_prompt,
             "directives": norm.directives,
             "dispatched_worker_ids": dispatched_worker_ids,
+            "attachments": attachments,
         }))
     }
 
@@ -2115,6 +2364,7 @@ impl DaemonState {
         self: &Arc<Self>,
         session: SessionInfo,
         prompt: String,
+        attachments: Vec<ChatAttachment>,
         failover_depth: u32,
         force_continue_depth: u32,
         abort_previous: bool,
@@ -2128,7 +2378,13 @@ impl DaemonState {
         let state = self.clone();
         let join_handle = tokio::spawn(async move {
             state
-                .run_gui_turn(session, prompt, failover_depth, force_continue_depth)
+                .run_gui_turn(
+                    session,
+                    prompt,
+                    attachments,
+                    failover_depth,
+                    force_continue_depth,
+                )
                 .await;
             let mut guard = state.active_turns.lock();
             if guard.get(&session_id).is_some_and(|(id, _)| *id == turn_id) {
@@ -2144,6 +2400,7 @@ impl DaemonState {
         self: &Arc<Self>,
         mut session: SessionInfo,
         prompt: String,
+        attachments: Vec<ChatAttachment>,
         failover_depth: u32,
         force_continue_depth: u32,
     ) {
@@ -2168,6 +2425,7 @@ impl DaemonState {
                         .try_auto_failover_provider(
                             &mut session,
                             &prompt,
+                            &attachments,
                             &disabled_reason,
                             failover_depth,
                         )
@@ -2232,6 +2490,12 @@ impl DaemonState {
             .flatten()
             .map_or(session.party_mode, |s| s.party_mode);
         session.party_mode = party_mode;
+        let adapter_prompt =
+            if !attachments.is_empty() && !adapter_prompt.contains(ATTACHMENTS_PROMPT_MARKER) {
+                append_attachments_block(adapter_prompt, &attachments)
+            } else {
+                adapter_prompt
+            };
         let adapter_prompt = apply_party_mode(party_mode, adapter_prompt);
         let req = AdapterRunRequest {
             session_id,
@@ -2239,13 +2503,24 @@ impl DaemonState {
             prompt: adapter_prompt,
             model: session.model.clone(),
             resume_token,
+            attachments: attachments.clone(),
             extra_env: Vec::new(),
         };
+        #[cfg(test)]
+        self.last_adapter_requests.lock().push(req.clone());
 
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let adapter_handle = tokio::spawn(async move { adapter.run_turn(req, tx).await });
+        let broker = Arc::new(InteractionBroker::new(session_id, tx.clone()));
+        let broker_for_adapter = broker.clone();
+        let adapter_handle = tokio::spawn(async move {
+            adapter
+                .run_turn_interactive(req, tx, Some(broker_for_adapter))
+                .await
+        });
         let mut adapter_guard = AbortOnDrop::new(adapter_handle.abort_handle());
 
+        let turn_started = Instant::now();
+        let mut tool_starts: HashMap<String, VecDeque<Instant>> = HashMap::new();
         let mut thought_buf = String::new();
         let mut text_buf = String::new();
         let mut saw_any_assistant_text = false;
@@ -2282,6 +2557,10 @@ impl DaemonState {
                 AgentEvent::ToolCall { name, args } => {
                     self.flush_thought_buf(session_id, &mut thought_buf);
                     self.flush_text_buf(session_id, &mut text_buf, &mut saw_any_assistant_text);
+                    tool_starts
+                        .entry(name.clone())
+                        .or_default()
+                        .push_back(Instant::now());
                     let content = serde_json::to_string_pretty(&args).unwrap_or_default();
                     let _ = self.append_and_emit_message(
                         session_id,
@@ -2295,16 +2574,76 @@ impl DaemonState {
                     name,
                     output,
                     is_error,
+                    duration_ms,
                 } => {
                     self.flush_thought_buf(session_id, &mut thought_buf);
                     self.flush_text_buf(session_id, &mut text_buf, &mut saw_any_assistant_text);
+                    let measured_ms = tool_starts
+                        .get_mut(&name)
+                        .and_then(|q| q.pop_front())
+                        .map(|started| started.elapsed().as_millis() as u64);
+                    let resolved_ms = duration_ms.or(measured_ms);
+                    let capped_output = Self::cap_tool_output(&output, 32 * 1024);
+                    let mut meta = serde_json::Map::new();
+                    meta.insert("is_error".to_string(), serde_json::json!(is_error));
+                    if let Some(ms) = resolved_ms {
+                        meta.insert("duration_ms".to_string(), serde_json::json!(ms));
+                    }
                     let _ = self.append_and_emit_message(
                         session_id,
                         ChatRole::ToolResult,
-                        output,
+                        capped_output,
                         Some(name),
-                        Some(serde_json::json!({ "is_error": is_error })),
+                        Some(serde_json::Value::Object(meta)),
                     );
+                }
+                AgentEvent::PlanUpdated { steps } => {
+                    if session.plan != steps {
+                        self.merge_latest_user_fields(&mut session);
+                        session.plan = steps.clone();
+                        session.updated_at = Utc::now();
+                        let _ = self.ledger.upsert_session(&session);
+                        let _ = self
+                            .events_tx
+                            .send(DaemonEvent::PlanUpdated { session_id, steps });
+                        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                            session: session.clone(),
+                        });
+                    }
+                }
+                AgentEvent::InteractionRequested { interaction } => {
+                    self.flush_thought_buf(session_id, &mut thought_buf);
+                    self.flush_text_buf(session_id, &mut text_buf, &mut saw_any_assistant_text);
+                    self.pending_interactions
+                        .lock()
+                        .insert(session_id, (interaction.clone(), broker.clone()));
+                    let meta = serde_json::json!({
+                        "request_id": interaction.request_id,
+                        "detail": interaction.detail,
+                        "options": interaction.options,
+                        "allow_free_text": interaction.allow_free_text,
+                    });
+                    let _ = self.append_and_emit_message(
+                        session_id,
+                        ChatRole::ApprovalRequest,
+                        interaction.prompt.clone(),
+                        None,
+                        Some(meta),
+                    );
+                    self.merge_latest_user_fields(&mut session);
+                    session.state = AgentState::Blocked {
+                        kind: interaction.kind.clone(),
+                        message: Some(interaction.prompt.clone()),
+                        resume_at: None,
+                    };
+                    session.updated_at = Utc::now();
+                    let _ = self.ledger.upsert_session(&session);
+                    let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+                        session: session.clone(),
+                    });
+                    let _ = self
+                        .events_tx
+                        .send(DaemonEvent::InteractionRequested { interaction });
                 }
                 AgentEvent::SessionToken(tok) => {
                     let target_unchanged = self
@@ -2386,6 +2725,7 @@ impl DaemonState {
                     self.handle_rate_limit_or_failure(
                         &mut session,
                         &prompt,
+                        &attachments,
                         &message,
                         retry_after_secs,
                         failover_depth,
@@ -2401,13 +2741,20 @@ impl DaemonState {
                         self.handle_rate_limit_or_failure(
                             &mut session,
                             &prompt,
+                            &attachments,
                             &err_msg,
                             None,
                             failover_depth,
                         )
                         .await;
                     } else if self
-                        .try_auto_failover_provider(&mut session, &prompt, &err_msg, failover_depth)
+                        .try_auto_failover_provider(
+                            &mut session,
+                            &prompt,
+                            &attachments,
+                            &err_msg,
+                            failover_depth,
+                        )
                         .await
                     {
                         return;
@@ -2433,8 +2780,15 @@ impl DaemonState {
                     break;
                 }
                 AgentEvent::Completed { summary } => {
+                    let turn_duration_ms = turn_started.elapsed().as_millis() as u64;
+                    let turn_meta = serde_json::json!({ "turn_duration_ms": turn_duration_ms });
                     self.flush_thought_buf(session_id, &mut thought_buf);
-                    self.flush_text_buf(session_id, &mut text_buf, &mut saw_any_assistant_text);
+                    let flushed_text = self.flush_text_buf_with_meta(
+                        session_id,
+                        &mut text_buf,
+                        &mut saw_any_assistant_text,
+                        Some(turn_meta.clone()),
+                    );
                     if !saw_any_assistant_text
                         && let Some(ref sum) = summary
                         && !sum.trim().is_empty()
@@ -2444,7 +2798,18 @@ impl DaemonState {
                             ChatRole::Assistant,
                             sum.clone(),
                             None,
+                            Some(turn_meta.clone()),
+                        );
+                    } else if !flushed_text {
+                        let _ = self.append_and_emit_message(
+                            session_id,
+                            ChatRole::System,
+                            String::new(),
                             None,
+                            Some(serde_json::json!({
+                                "kind": "turn_duration",
+                                "turn_duration_ms": turn_duration_ms,
+                            })),
                         );
                     }
                     saw_terminal = true;
@@ -2491,6 +2856,7 @@ impl DaemonState {
                             self.spawn_gui_turn(
                                 session,
                                 next_prompt,
+                                attachments.clone(),
                                 failover_depth,
                                 force_continue_depth + 1,
                                 false,
@@ -2518,6 +2884,7 @@ impl DaemonState {
 
         self.flush_thought_buf(session_id, &mut thought_buf);
         self.flush_text_buf(session_id, &mut text_buf, &mut saw_any_assistant_text);
+        self.clear_pending_interaction_for_broker(session_id, &broker);
 
         adapter_guard.disarm();
         let adapter_res = adapter_handle.await;
@@ -2544,13 +2911,20 @@ impl DaemonState {
                         self.handle_rate_limit_or_failure(
                             &mut session,
                             &prompt,
+                            &attachments,
                             &err_msg,
                             None,
                             failover_depth,
                         )
                         .await;
                     } else if self
-                        .try_auto_failover_provider(&mut session, &prompt, &err_msg, failover_depth)
+                        .try_auto_failover_provider(
+                            &mut session,
+                            &prompt,
+                            &attachments,
+                            &err_msg,
+                            failover_depth,
+                        )
                         .await
                     {
                         return;
@@ -2608,6 +2982,7 @@ impl DaemonState {
         self: &Arc<Self>,
         session: &mut SessionInfo,
         prompt: &str,
+        attachments: &[ChatAttachment],
         message: &str,
         retry_after_secs: Option<f64>,
         failover_depth: u32,
@@ -2667,6 +3042,7 @@ impl DaemonState {
                     session_id,
                     PendingRetryState {
                         prompt: prompt.to_string(),
+                        attachments: attachments.to_vec(),
                         attempt,
                     },
                 );
@@ -2759,7 +3135,14 @@ impl DaemonState {
                 });
 
                 let next_prompt = format!("{prompt}\n\n{}", packet.render_markdown());
-                self.spawn_gui_turn(session.clone(), next_prompt, failover_depth + 1, 0, false);
+                self.spawn_gui_turn(
+                    session.clone(),
+                    next_prompt,
+                    attachments.to_vec(),
+                    failover_depth + 1,
+                    0,
+                    false,
+                );
             }
 
             RetryDecision::Deferred { resume_at, reason } => {
@@ -2767,6 +3150,7 @@ impl DaemonState {
                     session_id,
                     PendingRetryState {
                         prompt: prompt.to_string(),
+                        attachments: attachments.to_vec(),
                         attempt: prev_attempts,
                     },
                 );
@@ -2788,7 +3172,13 @@ impl DaemonState {
 
             RetryDecision::Stop { reason } => {
                 if self
-                    .try_auto_failover_provider(session, prompt, message, failover_depth)
+                    .try_auto_failover_provider(
+                        session,
+                        prompt,
+                        attachments,
+                        message,
+                        failover_depth,
+                    )
                     .await
                 {
                     return;
@@ -2870,6 +3260,7 @@ impl DaemonState {
         self: &Arc<Self>,
         session: &mut SessionInfo,
         prompt: &str,
+        attachments: &[ChatAttachment],
         err_msg: &str,
         failover_depth: u32,
     ) -> bool {
@@ -2947,6 +3338,7 @@ impl DaemonState {
             self.spawn_gui_turn(
                 session.clone(),
                 prompt.to_string(),
+                attachments.to_vec(),
                 failover_depth + 1,
                 0,
                 false,
@@ -3026,6 +3418,7 @@ impl DaemonState {
         self.spawn_gui_turn(
             session.clone(),
             prompt.to_string(),
+            attachments.to_vec(),
             failover_depth + 1,
             0,
             false,
@@ -3054,25 +3447,31 @@ impl DaemonState {
                 continue;
             };
 
+            let latest_user_msg = if pending.is_none() {
+                self.ledger
+                    .list_messages(rec.session_id)
+                    .ok()
+                    .and_then(|msgs| msgs.into_iter().rev().find(|m| m.role == ChatRole::User))
+            } else {
+                None
+            };
+
             let prompt = pending
                 .as_ref()
                 .map(|p| p.prompt.clone())
                 .or_else(|| self.last_prompts.lock().get(&rec.session_id).cloned())
-                .or_else(|| {
-                    self.ledger
-                        .list_messages(rec.session_id)
-                        .ok()
-                        .and_then(|msgs| {
-                            msgs.into_iter()
-                                .rev()
-                                .find(|m| m.role == ChatRole::User)
-                                .map(|m| m.content)
-                        })
-                });
+                .or_else(|| latest_user_msg.as_ref().map(|m| m.content.clone()));
 
             let Some(prompt) = prompt else {
                 continue;
             };
+
+            let attachments = pending
+                .as_ref()
+                .map(|p| p.attachments.clone())
+                .or_else(|| self.last_attachments.lock().get(&rec.session_id).cloned())
+                .or_else(|| latest_user_msg.map(|m| m.attachments))
+                .unwrap_or_default();
 
             let attempt = pending.map(|p| p.attempt).unwrap_or(rec.attempt);
             self.retry_attempts.lock().insert(rec.session_id, attempt);
@@ -3093,9 +3492,128 @@ impl DaemonState {
                 let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
                     session: session.clone(),
                 });
-                self.spawn_gui_turn(session, prompt, 0, 0, true);
+                self.spawn_gui_turn(session, prompt, attachments, 0, 0, true);
             }
         }
+    }
+
+    fn clear_pending_interaction_for_broker(
+        &self,
+        session_id: SessionId,
+        broker: &Arc<InteractionBroker>,
+    ) {
+        let removed_req_id = {
+            let mut guard = self.pending_interactions.lock();
+            if guard
+                .get(&session_id)
+                .is_some_and(|(_, b)| Arc::ptr_eq(b, broker))
+            {
+                guard.remove(&session_id).map(|(p, b)| {
+                    b.cancel_all();
+                    p.request_id
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(request_id) = removed_req_id {
+            let _ = self.events_tx.send(DaemonEvent::InteractionResolved {
+                session_id,
+                request_id,
+            });
+        }
+    }
+
+    async fn respond_interaction(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        request_id: String,
+        option_id: Option<String>,
+        approved: Option<bool>,
+        text: Option<String>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let mut session = self
+            .ledger
+            .get_session(session_id)?
+            .ok_or_else(|| RpcError::not_found(format!("session {session_id} not found")))?;
+
+        let entry = {
+            let mut guard = self.pending_interactions.lock();
+            match guard.get(&session_id) {
+                Some((pending, _)) if pending.request_id == request_id => guard.remove(&session_id),
+                _ => None,
+            }
+        };
+
+        let Some((pending, broker)) = entry else {
+            return Err(RpcError::invalid(format!(
+                "no pending interaction `{request_id}` for session {session_id}"
+            )));
+        };
+
+        let chosen_label = option_id
+            .as_deref()
+            .and_then(|oid| {
+                pending
+                    .options
+                    .iter()
+                    .find(|o| o.id == oid)
+                    .map(|o| o.label.clone())
+            })
+            .or_else(|| {
+                text.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| {
+                approved.map(|ok| {
+                    if ok {
+                        "Approved".to_string()
+                    } else {
+                        "Denied".to_string()
+                    }
+                })
+            })
+            .unwrap_or_else(|| "Cancelled".to_string());
+
+        let delivered = broker.respond(
+            &request_id,
+            InteractionReply {
+                option_id,
+                approved,
+                text,
+            },
+        );
+        let _ = self.events_tx.send(DaemonEvent::InteractionResolved {
+            session_id,
+            request_id,
+        });
+        let _ = self.append_and_emit_message(
+            session_id,
+            ChatRole::System,
+            format!("Selected: {chosen_label}"),
+            None,
+            None,
+        );
+
+        self.merge_latest_user_fields(&mut session);
+        if matches!(session.state, AgentState::Blocked { .. }) {
+            session.state = if delivered {
+                AgentState::Working {
+                    progress: None,
+                    message: Some(format!("Resuming after `{chosen_label}`…")),
+                }
+            } else {
+                AgentState::Idle
+            };
+        }
+        session.updated_at = Utc::now();
+        self.ledger.upsert_session(&session)?;
+        let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
+            session: session.clone(),
+        });
+        Ok(serde_json::to_value(session)?)
     }
 
     async fn approve_action(
@@ -3104,6 +3622,16 @@ impl DaemonState {
         approved: bool,
         note: Option<String>,
     ) -> Result<serde_json::Value, RpcError> {
+        let pending_req_id = self
+            .pending_interactions
+            .lock()
+            .get(&session_id)
+            .map(|(p, _)| p.request_id.clone());
+        if let Some(req_id) = pending_req_id {
+            return self
+                .respond_interaction(session_id, req_id, None, Some(approved), note)
+                .await;
+        }
         let mut session = self
             .ledger
             .get_session(session_id)?
@@ -3147,7 +3675,14 @@ impl DaemonState {
                 let _ = self.events_tx.send(DaemonEvent::SessionUpdated {
                     session: session.clone(),
                 });
-                self.spawn_gui_turn(session.clone(), pending.prompt, 0, 0, true);
+                self.spawn_gui_turn(
+                    session.clone(),
+                    pending.prompt,
+                    pending.attachments,
+                    0,
+                    0,
+                    true,
+                );
                 return Ok(serde_json::to_value(session)?);
             }
         }
@@ -3197,6 +3732,13 @@ impl DaemonState {
                 continue;
             };
 
+            if let Some((pending, broker)) = self.pending_interactions.lock().remove(&sid) {
+                broker.cancel_all();
+                let _ = self.events_tx.send(DaemonEvent::InteractionResolved {
+                    session_id: sid,
+                    request_id: pending.request_id,
+                });
+            }
             if let Some((_, handle)) = self.active_turns.lock().remove(&sid) {
                 handle.abort();
             }
@@ -3204,14 +3746,25 @@ impl DaemonState {
             self.pending_retries.lock().remove(&sid);
             self.retry_attempts.lock().remove(&sid);
             self.last_prompts.lock().remove(&sid);
+            self.last_attachments.lock().remove(&sid);
             self.resume_tokens.lock().remove(&sid);
             self.closed_sessions.lock().insert(sid);
 
             let pty = self.pty.clone();
-            let killed_pty = tokio::task::spawn_blocking(move || pty.kill(sid))
-                .await
-                .map_err(|err| RpcError::internal(err.to_string()))?
-                .map_err(|err| RpcError::internal(err.to_string()))?;
+            let att_dir = self.attachments_dir.clone();
+            let killed_pty = tokio::task::spawn_blocking(move || {
+                let killed = pty.kill(sid);
+                if let Err(err) = delete_session_attachments(&att_dir, sid) {
+                    tracing::warn!(
+                        session_id = %sid,
+                        "failed deleting session attachments on kill: {err}"
+                    );
+                }
+                killed
+            })
+            .await
+            .map_err(|err| RpcError::internal(err.to_string()))?
+            .map_err(|err| RpcError::internal(err.to_string()))?;
 
             // Clean up isolated swarm git worktree (if any) before removing the session so
             // closing an orchestrator/worker leaves zero orphaned worktrees.
@@ -3527,6 +4080,7 @@ impl DaemonState {
                 telemetry: UsageTelemetry::default(),
                 cwd: Some(worker_ws),
                 resume_command: None,
+                plan: Vec::new(),
                 created_at: now,
                 updated_at: now,
             };
@@ -3561,6 +4115,7 @@ impl DaemonState {
                 self.last_prompts
                     .lock()
                     .insert(sess_id, worker_prompt.clone());
+                self.last_attachments.lock().remove(&sess_id);
                 turns_to_spawn.push((sess, worker_prompt.clone()));
             }
 
@@ -3596,7 +4151,7 @@ impl DaemonState {
         });
 
         for (sess, worker_prompt) in turns_to_spawn {
-            self.spawn_gui_turn(sess, worker_prompt, 0, 0, false);
+            self.spawn_gui_turn(sess, worker_prompt, Vec::new(), 0, 0, false);
         }
 
         Ok(serde_json::to_value(swarm)?)
@@ -3830,6 +4385,7 @@ impl DaemonState {
                 telemetry: UsageTelemetry::default(),
                 cwd: Some(ws_str.clone()),
                 resume_command: None,
+                plan: Vec::new(),
                 created_at: now,
                 updated_at: now,
             };
@@ -3894,6 +4450,7 @@ impl DaemonState {
             telemetry: UsageTelemetry::default(),
             cwd: Some(ws_str.clone()),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -4028,6 +4585,7 @@ impl DaemonState {
                 prompt: planning_prompt.clone(),
                 model: model.clone(),
                 resume_token: None,
+                attachments: Vec::new(),
                 extra_env: Vec::new(),
             };
             let run_fut = tokio::spawn(async move { adapter.run_turn(req, tx).await });
@@ -4263,6 +4821,7 @@ impl DaemonState {
                 telemetry: UsageTelemetry::default(),
                 cwd: Some(worker_ws),
                 resume_command: None,
+                plan: Vec::new(),
                 created_at: now,
                 updated_at: now,
             };
@@ -4323,6 +4882,7 @@ impl DaemonState {
                 self.last_prompts
                     .lock()
                     .insert(sess_id, plan.prompt.clone());
+                self.last_attachments.lock().remove(&sess_id);
                 turns_to_spawn.push((sess.clone(), plan.prompt.clone()));
             }
 
@@ -4412,7 +4972,7 @@ impl DaemonState {
         });
 
         for (sess, worker_prompt) in turns_to_spawn {
-            self.spawn_gui_turn(sess, worker_prompt, 0, 0, false);
+            self.spawn_gui_turn(sess, worker_prompt, Vec::new(), 0, 0, false);
         }
 
         Ok((root, worker_sessions))
@@ -4475,6 +5035,7 @@ impl DaemonState {
             telemetry: UsageTelemetry::default(),
             cwd: orchestrator.cwd.clone(),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -4653,6 +5214,7 @@ impl DaemonState {
             self.last_prompts
                 .lock()
                 .insert(worker_id, directive.clone());
+            self.last_attachments.lock().remove(&worker_id);
 
             worker.state = AgentState::Working {
                 progress: None,
@@ -4665,7 +5227,7 @@ impl DaemonState {
                 session: worker.clone(),
             });
 
-            self.spawn_gui_turn(worker, directive, 0, 0, true);
+            self.spawn_gui_turn(worker, directive, Vec::new(), 0, 0, true);
         } else {
             let _ = self.append_and_emit_message(
                 worker_id,
@@ -4985,12 +5547,32 @@ impl DaemonState {
         tool_name: Option<String>,
         metadata: Option<serde_json::Value>,
     ) -> Result<(), RpcError> {
+        self.append_and_emit_message_with_attachments(
+            session_id,
+            role,
+            content,
+            tool_name,
+            Vec::new(),
+            metadata,
+        )
+    }
+
+    fn append_and_emit_message_with_attachments(
+        &self,
+        session_id: SessionId,
+        role: ChatRole,
+        content: String,
+        tool_name: Option<String>,
+        attachments: Vec<ChatAttachment>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<(), RpcError> {
         let msg = ChatMessage {
             id: new_id(),
             session_id,
             role,
             content,
             tool_name,
+            attachments,
             metadata,
             created_at: Utc::now(),
         };
@@ -5009,18 +5591,43 @@ impl DaemonState {
         let _ = self.append_and_emit_message(session_id, ChatRole::Thought, text, None, None);
     }
 
+    fn cap_tool_output(output: &str, max_chars: usize) -> String {
+        if output.chars().count() <= max_chars {
+            return output.to_string();
+        }
+        let mut end = output.len();
+        for (i, (byte_idx, _)) in output.char_indices().enumerate() {
+            if i == max_chars {
+                end = byte_idx;
+                break;
+            }
+        }
+        format!("{}\n… [output truncated]", &output[..end])
+    }
+
     fn flush_text_buf(
         &self,
         session_id: SessionId,
         text_buf: &mut String,
         saw_any_assistant_text: &mut bool,
     ) {
+        let _ = self.flush_text_buf_with_meta(session_id, text_buf, saw_any_assistant_text, None);
+    }
+
+    fn flush_text_buf_with_meta(
+        &self,
+        session_id: SessionId,
+        text_buf: &mut String,
+        saw_any_assistant_text: &mut bool,
+        metadata: Option<serde_json::Value>,
+    ) -> bool {
         if text_buf.is_empty() {
-            return;
+            return false;
         }
         let text = std::mem::take(text_buf);
         *saw_any_assistant_text = true;
-        let _ = self.append_and_emit_message(session_id, ChatRole::Assistant, text, None, None);
+        let _ = self.append_and_emit_message(session_id, ChatRole::Assistant, text, None, metadata);
+        true
     }
 
     // --- Projects, App Assistant (Shepherd), Broadcast, and One-for-All Knowledge ---
@@ -5288,6 +5895,7 @@ impl DaemonState {
             telemetry: UsageTelemetry::default(),
             cwd: Some(resolved_ws),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -5399,6 +6007,7 @@ impl DaemonState {
             self.pending_retries.lock().remove(&sid);
             self.retry_attempts.lock().remove(&sid);
             self.last_prompts.lock().insert(sid, adapter_prompt.clone());
+            self.last_attachments.lock().remove(&sid);
 
             session.state = AgentState::Working {
                 progress: None,
@@ -5414,7 +6023,7 @@ impl DaemonState {
                 session: session.clone(),
             });
 
-            self.spawn_gui_turn(session, adapter_prompt, 0, 0, true);
+            self.spawn_gui_turn(session, adapter_prompt, Vec::new(), 0, 0, true);
             dispatched_ids.push(sid);
         }
 
@@ -7064,6 +7673,7 @@ mod tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: sess.id,
                 prompt: "stream real-time tokens".into(),
+                attachments: Vec::new(),
             })
             .await;
         assert!(matches!(send_resp, DaemonResponse::Ok { .. }));
@@ -7225,6 +7835,7 @@ mod tests {
                 telemetry: UsageTelemetry::default(),
                 cwd: Some(tmp.path().display().to_string()),
                 resume_command: None,
+                plan: Vec::new(),
                 created_at: now,
                 updated_at: now,
             };
@@ -7679,6 +8290,7 @@ mod tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: workers[0].id,
                 prompt: "[SIMULATE_BLOCKED] need permission for migration".into(),
+                attachments: Vec::new(),
             })
             .await;
         assert!(matches!(blk_resp, DaemonResponse::Ok { .. }));
@@ -7708,6 +8320,7 @@ mod tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: orchestrator.id,
                 prompt: normal_prompt.into(),
+                attachments: Vec::new(),
             })
             .await;
         assert!(matches!(orch_resp, DaemonResponse::Ok { .. }));
@@ -7813,6 +8426,7 @@ mod tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: orchestrator.id,
                 prompt: "Call an emergency meeting about test flakiness".into(),
+                attachments: Vec::new(),
             })
             .await;
         let DaemonResponse::Ok { data: tdata } = trigger_resp else {
@@ -7841,6 +8455,7 @@ mod tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: meeting.id,
                 prompt: redirect_prompt.into(),
+                attachments: Vec::new(),
             })
             .await;
         let DaemonResponse::Ok { data: mt_data } = meeting_turn_resp else {
@@ -7984,6 +8599,7 @@ mod tests {
                     telemetry: UsageTelemetry::default(),
                     cwd: Some(ws),
                     resume_command: None,
+                    plan: Vec::new(),
                     created_at: now,
                     updated_at: now,
                 })
@@ -8274,6 +8890,7 @@ mod tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: shepherd1.id,
                 prompt: clean_prompt.into(),
+                attachments: Vec::new(),
             })
             .await;
         assert!(matches!(send_resp, DaemonResponse::Ok { .. }));
@@ -8541,6 +9158,7 @@ mod tests {
             telemetry: UsageTelemetry::default(),
             cwd: Some(ws.clone()),
             resume_command: None,
+            plan: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -8554,6 +9172,7 @@ mod tests {
                 content: "Hi, I'm **Muse** — your app-wide xQcode assistant. Ask Muse anything."
                     .to_string(),
                 tool_name: None,
+                attachments: Vec::new(),
                 metadata: Some(serde_json::json!({ "assistant_intro": true })),
                 created_at: now,
             })
@@ -8584,6 +9203,7 @@ mod tests {
                 content: "Hi, I'm **Towa** — your app-wide xQcode assistant. Ask Towa anything."
                     .to_string(),
                 tool_name: None,
+                attachments: Vec::new(),
                 metadata: Some(serde_json::json!({ "assistant_intro": true })),
                 created_at: now,
             })
@@ -8931,6 +9551,7 @@ mod tests {
                 .handle_request(DaemonRequest::SendPrompt {
                     session_id: ofa_sess.id,
                     prompt: clean_prompt.into(),
+                    attachments: Vec::new(),
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -8940,6 +9561,7 @@ mod tests {
                 .handle_request(DaemonRequest::SendPrompt {
                     session_id: own_sess.id,
                     prompt: clean_prompt.into(),
+                    attachments: Vec::new(),
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -9019,6 +9641,7 @@ mod tests {
                 .handle_request(DaemonRequest::SendPrompt {
                     session_id: ofa_sess.id,
                     prompt: "Master switch check".into(),
+                    attachments: Vec::new(),
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -9141,6 +9764,7 @@ mod tests {
                     .handle_request(DaemonRequest::SendPrompt {
                         session_id: sess.id,
                         prompt: "Verify non-blocking prompt dispatch".into(),
+                        attachments: Vec::new(),
                     })
                     .await
             },
@@ -9367,6 +9991,7 @@ mod phase3_tests {
                 DaemonRequest::SendPrompt {
                     session_id: sid,
                     prompt: prompt.into(),
+                    attachments: Vec::new(),
                 },
             )
             .await;
@@ -9577,7 +10202,7 @@ mod phase3_tests {
         .unwrap();
         let (status, body) =
             http_call(&base, "POST", "/api/v1/rpc", Some(&bearer), &shutdown).await;
-        assert_eq!(status, 200);
+        assert_eq!(status, 403);
         assert!(matches!(
             serde_json::from_value::<DaemonResponse>(body).unwrap(),
             DaemonResponse::Error { code: 403, .. }
@@ -10004,7 +10629,7 @@ mod phase3_tests {
 
         // Complete a Mock turn starting from the pre-mutation snapshot.
         state
-            .run_gui_turn(stale_snapshot, "finish up".into(), 0, 0)
+            .run_gui_turn(stale_snapshot, "finish up".into(), Vec::new(), 0, 0)
             .await;
 
         let after = state.ledger().get_session(sid).unwrap().unwrap();
@@ -10063,6 +10688,7 @@ mod phase3_tests {
                     telemetry: UsageTelemetry::default(),
                     cwd: Some(tmp.path().display().to_string()),
                     resume_command: None,
+                    plan: Vec::new(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -10074,6 +10700,7 @@ mod phase3_tests {
                         role: ChatRole::Assistant,
                         content: intro.to_string(),
                         tool_name: None,
+                        attachments: Vec::new(),
                         metadata: Some(serde_json::json!({ "assistant_intro": true })),
                         created_at: now,
                     })
@@ -10168,6 +10795,7 @@ mod phase3_tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: sid,
                 prompt: "Should be stopped by usage guard".to_string(),
+                attachments: Vec::new(),
             })
             .await;
         let DaemonResponse::Ok { data: blocked_data } = send_resp else {
@@ -10196,6 +10824,7 @@ mod phase3_tests {
             .handle_request(DaemonRequest::SendPrompt {
                 session_id: sid,
                 prompt: "Allowed above floor".to_string(),
+                attachments: Vec::new(),
             })
             .await;
         let DaemonResponse::Ok { data: allow_data } = allow_resp else {
@@ -10486,6 +11115,600 @@ Here is the plan:
                 .is_agent_healthy_for_dispatch(AgentKind::Codex, None)
                 .await
         );
+
+        state.shutdown();
+    }
+
+    const TEST_PNG_BYTES: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+
+    async fn test_state_with_db(dir: &Path, db_path: PathBuf) -> Arc<DaemonState> {
+        let config = DaemonConfig {
+            socket_path: dir.join("xqcd.sock"),
+            db_path,
+            workspace_path: dir.to_path_buf(),
+            ..DaemonConfig::default()
+        };
+        DaemonState::new(config).await.expect("start DaemonState")
+    }
+
+    async fn wait_for_session_done(state: &Arc<DaemonState>, sid: SessionId) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(s)) = state.ledger().get_session(sid)
+                && matches!(s.state, AgentState::Done { .. })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out waiting for session {sid} to reach Done");
+    }
+
+    #[tokio::test]
+    async fn send_prompt_local_path_text_and_attachment_only_and_kill_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("ledger.db");
+        let state = test_state_with_db(tmp.path(), db_path).await;
+
+        let src_png = tmp.path().join("screenshot.png");
+        std::fs::write(&src_png, TEST_PNG_BYTES).unwrap();
+
+        let created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("att-chat".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = created else {
+            panic!("CreateSession failed: {created:?}");
+        };
+        let sess: SessionInfo = serde_json::from_value(data).unwrap();
+
+        // 1) LocalPath PNG + text prompt
+        let resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: sess.id,
+                prompt: "Inspect this screenshot".into(),
+                attachments: vec![AttachmentInput::LocalPath {
+                    path: src_png.display().to_string(),
+                    name: Some("ui-shot.png".into()),
+                    mime_type: None,
+                }],
+            })
+            .await;
+        assert!(matches!(resp, DaemonResponse::Ok { .. }), "got {resp:?}");
+        wait_for_session_done(&state, sess.id).await;
+
+        let msgs = state.ledger().list_messages(sess.id).unwrap();
+        let user_msg = msgs
+            .iter()
+            .find(|m| m.role == ChatRole::User)
+            .expect("user message");
+        assert_eq!(user_msg.content, "Inspect this screenshot");
+        assert_eq!(user_msg.attachments.len(), 1);
+        let att1 = &user_msg.attachments[0];
+        assert_eq!(att1.name, "ui-shot.png");
+        assert_eq!(att1.mime_type, "image/png");
+        assert_eq!(att1.size_bytes, TEST_PNG_BYTES.len() as u64);
+        assert!(att1.is_raster_image());
+        let stored_path1 = PathBuf::from(att1.local_path.as_deref().unwrap());
+        assert!(stored_path1.starts_with(state.attachments_dir()));
+        assert_eq!(std::fs::read(&stored_path1).unwrap(), TEST_PNG_BYTES);
+
+        {
+            let reqs = state.last_adapter_requests.lock();
+            let req = reqs.iter().find(|r| r.session_id == sess.id).unwrap();
+            assert_eq!(req.attachments.len(), 1);
+            assert_eq!(req.attachments[0].id, att1.id);
+            assert!(req.prompt.contains(ATTACHMENTS_PROMPT_MARKER));
+            assert!(req.prompt.contains("ui-shot.png"));
+        }
+
+        // 2) Attachment-only (empty prompt)
+        state.last_adapter_requests.lock().clear();
+        let resp2 = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: sess.id,
+                prompt: String::new(),
+                attachments: vec![AttachmentInput::LocalPath {
+                    path: src_png.display().to_string(),
+                    name: None,
+                    mime_type: None,
+                }],
+            })
+            .await;
+        assert!(matches!(resp2, DaemonResponse::Ok { .. }), "got {resp2:?}");
+        wait_for_session_done(&state, sess.id).await;
+
+        let msgs2 = state.ledger().list_messages(sess.id).unwrap();
+        let user_msgs: Vec<_> = msgs2.iter().filter(|m| m.role == ChatRole::User).collect();
+        assert_eq!(user_msgs.len(), 2);
+        assert_eq!(user_msgs[1].content, "");
+        assert_eq!(user_msgs[1].attachments.len(), 1);
+        assert_eq!(user_msgs[1].attachments[0].name, "screenshot.png");
+        {
+            let reqs = state.last_adapter_requests.lock();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].attachments.len(), 1);
+            assert!(reqs[0].prompt.contains(ATTACHMENTS_PROMPT_MARKER));
+            assert!(reqs[0].prompt.contains("screenshot.png"));
+            assert!(
+                !reqs[0].prompt.contains("\n\n\n"),
+                "attachment-only prompt must not leave blank separator gaps: {:?}",
+                reqs[0].prompt
+            );
+        }
+
+        // 3) Killing the session removes its attachment directory
+        let session_att_dir = state.attachments_dir().join(sess.id.to_string());
+        assert!(session_att_dir.exists());
+        let kill_resp = state
+            .handle_request(DaemonRequest::KillSession {
+                session_id: sess.id,
+            })
+            .await;
+        assert!(matches!(kill_resp, DaemonResponse::Ok { .. }));
+        assert!(!session_att_dir.exists());
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn send_prompt_inline_base64_and_remote_rejects_local_path_and_terminal_rejects_attachments()
+     {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state_with_db(tmp.path(), tmp.path().join("ledger.db")).await;
+
+        let src_png = tmp.path().join("secret.png");
+        std::fs::write(&src_png, TEST_PNG_BYTES).unwrap();
+
+        let gui_created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("inline-chat".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: gui_data } = gui_created else {
+            panic!("CreateSession failed: {gui_created:?}");
+        };
+        let gui_sess: SessionInfo = serde_json::from_value(gui_data).unwrap();
+
+        // Remote origin rejects LocalPath with 403 without reading disk or copying anything.
+        let remote_err = state
+            .handle_request_with_origin(
+                DaemonRequest::SendPrompt {
+                    session_id: gui_sess.id,
+                    prompt: "steal file".into(),
+                    attachments: vec![AttachmentInput::LocalPath {
+                        path: src_png.display().to_string(),
+                        name: None,
+                        mime_type: None,
+                    }],
+                },
+                true,
+            )
+            .await;
+        match remote_err {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, 403);
+                assert!(message.contains("Local filesystem attachment paths"));
+            }
+            other => panic!("expected 403 error, got {other:?}"),
+        }
+        assert!(
+            !state
+                .attachments_dir()
+                .join(gui_sess.id.to_string())
+                .exists()
+        );
+
+        // InlineBase64 works end-to-end even with remote origin.
+        let inline_resp = state
+            .handle_request_with_origin(
+                DaemonRequest::SendPrompt {
+                    session_id: gui_sess.id,
+                    prompt: "Analyze inline image".into(),
+                    attachments: vec![AttachmentInput::InlineBase64 {
+                        name: "paste.png".into(),
+                        data_b64: STANDARD.encode(TEST_PNG_BYTES),
+                        mime_type: Some("image/png".into()),
+                    }],
+                },
+                true,
+            )
+            .await;
+        assert!(
+            matches!(inline_resp, DaemonResponse::Ok { .. }),
+            "got {inline_resp:?}"
+        );
+        wait_for_session_done(&state, gui_sess.id).await;
+
+        let msgs = state.ledger().list_messages(gui_sess.id).unwrap();
+        let user_msg = msgs.iter().find(|m| m.role == ChatRole::User).unwrap();
+        assert_eq!(user_msg.attachments.len(), 1);
+        assert_eq!(user_msg.attachments[0].name, "paste.png");
+        assert_eq!(user_msg.attachments[0].mime_type, "image/png");
+        assert_eq!(
+            state.last_adapter_requests.lock()[0].attachments[0].id,
+            user_msg.attachments[0].id
+        );
+
+        // Terminal session rejects non-empty attachments with explicit error.
+        let term_created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("term".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Terminal,
+                agent: AgentKind::Shell,
+                model: None,
+                command: Some(vec!["/bin/cat".into()]),
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await;
+        let DaemonResponse::Ok { data: term_data } = term_created else {
+            panic!("CreateSession terminal failed: {term_created:?}");
+        };
+        let term_sess: SessionInfo = serde_json::from_value(term_data).unwrap();
+        let term_err = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: term_sess.id,
+                prompt: "echo hi".into(),
+                attachments: vec![AttachmentInput::InlineBase64 {
+                    name: "paste.png".into(),
+                    data_b64: STANDARD.encode(TEST_PNG_BYTES),
+                    mime_type: None,
+                }],
+            })
+            .await;
+        match term_err {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, 400);
+                assert!(message.contains("only supported in Chat mode"));
+            }
+            other => panic!("expected terminal attachment rejection, got {other:?}"),
+        }
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn send_prompt_rolls_back_first_attachment_when_second_fails() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state_with_db(tmp.path(), tmp.path().join("ledger.db")).await;
+
+        let valid_png = tmp.path().join("valid.png");
+        std::fs::write(&valid_png, TEST_PNG_BYTES).unwrap();
+        let missing = tmp.path().join("does-not-exist.png");
+
+        let created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("rollback-chat".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = created else {
+            panic!("CreateSession failed: {created:?}");
+        };
+        let sess: SessionInfo = serde_json::from_value(data).unwrap();
+
+        let resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: sess.id,
+                prompt: "should rollback".into(),
+                attachments: vec![
+                    AttachmentInput::LocalPath {
+                        path: valid_png.display().to_string(),
+                        name: None,
+                        mime_type: None,
+                    },
+                    AttachmentInput::LocalPath {
+                        path: missing.display().to_string(),
+                        name: None,
+                        mime_type: None,
+                    },
+                ],
+            })
+            .await;
+        assert!(matches!(resp, DaemonResponse::Error { code: 400, .. }));
+
+        let session_att_dir = state.attachments_dir().join(sess.id.to_string());
+        if session_att_dir.exists() {
+            let remaining: Vec<_> = std::fs::read_dir(&session_att_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                remaining.is_empty(),
+                "expected rollback to remove first copied file, found {remaining:?}"
+            );
+        }
+        assert!(state.ledger().list_messages(sess.id).unwrap().is_empty());
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn quota_retry_preserves_attachments_in_memory_and_after_restart_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("ledger.db");
+        let state = test_state_with_db(tmp.path(), db_path.clone()).await;
+
+        let created = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("retry-att".into()),
+                workspace_path: tmp.path().display().to_string(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data } = created else {
+            panic!("CreateSession failed: {created:?}");
+        };
+        let sess: SessionInfo = serde_json::from_value(data).unwrap();
+
+        let send_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: sess.id,
+                prompt: "[SIMULATE_429:0.2] retry with attachment".into(),
+                attachments: vec![AttachmentInput::InlineBase64 {
+                    name: "diagram.png".into(),
+                    data_b64: STANDARD.encode(TEST_PNG_BYTES),
+                    mime_type: None,
+                }],
+            })
+            .await;
+        assert!(matches!(send_resp, DaemonResponse::Ok { .. }));
+
+        // Wait for quota retry attempt 2 to complete Done.
+        wait_for_session_done(&state, sess.id).await;
+        let att_id = state.ledger().list_messages(sess.id).unwrap()[0].attachments[0].id;
+        {
+            let reqs = state.last_adapter_requests.lock();
+            assert_eq!(reqs.len(), 2, "expected initial attempt + retry attempt");
+            assert_eq!(reqs[0].attachments.len(), 1);
+            assert_eq!(reqs[1].attachments.len(), 1);
+            assert_eq!(reqs[1].attachments[0].id, att_id);
+            assert!(reqs[1].prompt.contains(ATTACHMENTS_PROMPT_MARKER));
+        }
+
+        // Simulate daemon restart fallback: clear in-memory caches and schedule a due retry in ledger.
+        state.pending_retries.lock().clear();
+        state.last_prompts.lock().clear();
+        state.last_attachments.lock().clear();
+        state.last_adapter_requests.lock().clear();
+        state
+            .ledger()
+            .schedule_retry(
+                sess.id,
+                1,
+                Utc::now() - chrono::Duration::seconds(1),
+                "simulated restart retry",
+            )
+            .unwrap();
+        state.process_due_quota_retries().await;
+        wait_for_session_done(&state, sess.id).await;
+        {
+            let reqs = state.last_adapter_requests.lock();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].attachments.len(), 1);
+            assert_eq!(reqs[0].attachments[0].id, att_id);
+            assert!(reqs[0].prompt.contains(ATTACHMENTS_PROMPT_MARKER));
+        }
+
+        state.shutdown();
+
+        // Startup orphan pruning removes unrelated session directories while keeping live ones.
+        let orphan_id = new_id();
+        let orphan_dir = tmp
+            .path()
+            .join(xqcode_core::ATTACHMENTS_SUBDIR)
+            .join(orphan_id.to_string());
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("orphan.txt"), b"stale").unwrap();
+        let live_dir = tmp
+            .path()
+            .join(xqcode_core::ATTACHMENTS_SUBDIR)
+            .join(sess.id.to_string());
+        assert!(live_dir.exists());
+
+        let restarted = test_state_with_db(tmp.path(), db_path).await;
+        assert!(!orphan_dir.exists(), "orphan dir should be pruned on start");
+        assert!(live_dir.exists(), "live session dir must be preserved");
+        restarted.shutdown();
+    }
+
+    #[tokio::test]
+    async fn orchestrator_emergency_meeting_persists_attachments() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state_with_db(tmp.path(), tmp.path().join("ledger.db")).await;
+
+        let swarm_resp = state
+            .handle_request(DaemonRequest::StartOrchestratedSwarm {
+                mission: "Check attachments in meeting trigger".into(),
+                workspace_path: tmp.path().display().to_string(),
+                root_agent: AgentKind::Mock,
+                root_model: None,
+                worker_agents: vec![AgentKind::Mock],
+                pattern: SwarmPattern::ParallelFanOut,
+            })
+            .await;
+        let DaemonResponse::Ok { data: swarm_data } = swarm_resp else {
+            panic!("StartOrchestratedSwarm failed: {swarm_resp:?}");
+        };
+        let orchestrator: SessionInfo =
+            serde_json::from_value(swarm_data["orchestrator"].clone()).unwrap();
+
+        let resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: orchestrator.id,
+                prompt: "Call an emergency meeting about this crash".into(),
+                attachments: vec![AttachmentInput::InlineBase64 {
+                    name: "crash.png".into(),
+                    data_b64: STANDARD.encode(TEST_PNG_BYTES),
+                    mime_type: None,
+                }],
+            })
+            .await;
+        let DaemonResponse::Ok { data } = resp else {
+            panic!("expected Ok, got {resp:?}");
+        };
+        assert_eq!(data["meeting_created"].as_bool(), Some(true));
+
+        let msgs = state.ledger().list_messages(orchestrator.id).unwrap();
+        let user_msg = msgs
+            .iter()
+            .find(|m| m.role == ChatRole::User && m.content.contains("emergency meeting"))
+            .unwrap();
+        assert_eq!(user_msg.attachments.len(), 1);
+        assert_eq!(user_msg.attachments[0].name, "crash.png");
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
+    async fn respond_interaction_resumes_paused_turn_updates_plan_and_records_durations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::start(crate::DaemonConfig {
+            socket_path: tmp.path().join("xqcd.sock"),
+            db_path: PathBuf::from(":memory:"),
+            workspace_path: tmp.path().to_path_buf(),
+            ..crate::DaemonConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut rx = state.subscribe();
+
+        let session = create_mock_session(&state, tmp.path(), "Interactive Options").await;
+        let send_resp = state
+            .handle_request(DaemonRequest::SendPrompt {
+                session_id: session.id,
+                prompt: "Run [SIMULATE_OPTIONS] test".into(),
+                attachments: vec![],
+            })
+            .await;
+        assert!(
+            matches!(send_resp, DaemonResponse::Ok { .. }),
+            "{send_resp:?}"
+        );
+
+        let interaction = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    DaemonEvent::InteractionRequested { interaction }
+                        if interaction.session_id == session.id =>
+                    {
+                        break interaction;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("expected InteractionRequested event");
+
+        assert_eq!(interaction.options.len(), 3);
+        assert!(interaction.allow_free_text);
+
+        let reply_resp = state
+            .handle_request(DaemonRequest::RespondInteraction {
+                session_id: session.id,
+                request_id: interaction.request_id.clone(),
+                option_id: Some("allow_once".into()),
+                approved: Some(true),
+                text: None,
+            })
+            .await;
+        assert!(
+            matches!(reply_resp, DaemonResponse::Ok { .. }),
+            "{reply_resp:?}"
+        );
+
+        let mut saw_resolved = false;
+        let mut saw_plan = false;
+        let mut saw_done = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(saw_resolved && saw_plan && saw_done) {
+                match rx.recv().await.unwrap() {
+                    DaemonEvent::InteractionResolved {
+                        session_id,
+                        request_id,
+                    } if session_id == session.id && request_id == interaction.request_id => {
+                        saw_resolved = true;
+                    }
+                    DaemonEvent::PlanUpdated { session_id, steps }
+                        if session_id == session.id && steps.len() == 2 =>
+                    {
+                        saw_plan = true;
+                    }
+                    DaemonEvent::SessionUpdated { session: updated }
+                        if updated.id == session.id
+                            && matches!(updated.state, AgentState::Done { .. }) =>
+                    {
+                        saw_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("expected resolved + plan + done events");
+
+        let persisted = state.ledger().get_session(session.id).unwrap().unwrap();
+        assert_eq!(persisted.plan.len(), 2);
+        assert!(persisted.plan[1].title.contains("allow_once"));
+
+        let msgs = state.ledger().list_messages(session.id).unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.role == ChatRole::Assistant
+                && m.content.contains("allow_once")
+                && m.metadata
+                    .as_ref()
+                    .and_then(|v| v.get("turn_duration_ms"))
+                    .and_then(|v| v.as_u64())
+                    .is_some()
+        }));
 
         state.shutdown();
     }

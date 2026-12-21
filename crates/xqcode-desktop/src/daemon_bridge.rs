@@ -13,12 +13,12 @@ use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 use xqcode_core::{HubSyncReport, SkillEntry};
 use xqcode_proto::{
-    AgentKind, ArtifactRef, ChatMessage, DaemonEvent, DaemonRequest, DaemonResponse,
-    DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket, KnowledgeMode, MemoryEntry,
-    ModelPolicyConfig, OneForAllConfig, PairedDevice, PairingTicket, ProjectRecord, ProviderStatus,
-    ProviderUsageLimitsConfig, ProviderUsageSnapshot, QuotaPolicy, RemoteHostConfig,
-    RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo, SessionMode,
-    SwarmId, SwarmPattern, SwarmRun, VoiceCaptureStatus, WireMessage,
+    AgentKind, ArtifactRef, AttachmentInput, ChatMessage, DaemonEvent, DaemonRequest,
+    DaemonResponse, DaemonStatusInfo, GitDiffResult, GitStatusSnapshot, HandoffPacket,
+    KnowledgeMode, MemoryEntry, ModelPolicyConfig, OneForAllConfig, PairedDevice, PairingTicket,
+    ProjectRecord, ProviderStatus, ProviderUsageLimitsConfig, ProviderUsageSnapshot, QuotaPolicy,
+    RemoteHostConfig, RemoteTransport, RpcEnvelope, RpcResponseEnvelope, SessionId, SessionInfo,
+    SessionMode, SwarmId, SwarmPattern, SwarmRun, VoiceCaptureStatus, WireMessage,
 };
 
 /// Prevents background `DaemonBridge` threads from auto-restarting `xqcd` while
@@ -94,6 +94,7 @@ enum PendingRpcKind {
     CaptureScreen(SessionId),
     SendPrompt,
     ApproveAction,
+    RespondInteraction,
     KillSession,
     HandoffSession(SessionId),
     StartSwarm,
@@ -159,6 +160,7 @@ impl PendingRpcKind {
             DaemonRequest::CaptureScreen { session_id, .. } => Self::CaptureScreen(*session_id),
             DaemonRequest::SendPrompt { .. } => Self::SendPrompt,
             DaemonRequest::ApproveAction { .. } => Self::ApproveAction,
+            DaemonRequest::RespondInteraction { .. } => Self::RespondInteraction,
             DaemonRequest::KillSession { .. } => Self::KillSession,
             DaemonRequest::HandoffSession { session_id, .. } => Self::HandoffSession(*session_id),
             DaemonRequest::StartSwarm { .. } => Self::StartSwarm,
@@ -287,12 +289,26 @@ pub fn shutdown_daemon_sync(socket_path: &Path, clear_sessions: bool) -> bool {
     }
 }
 
+struct BridgeCommand {
+    request: DaemonRequest,
+    staged_cleanup_paths: Vec<PathBuf>,
+}
+
+impl BridgeCommand {
+    fn simple(request: DaemonRequest) -> Self {
+        Self {
+            request,
+            staged_cleanup_paths: Vec::new(),
+        }
+    }
+}
+
 pub struct DaemonBridge {
     socket_path: PathBuf,
     connected: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
-    cmd_tx: mpsc::UnboundedSender<DaemonRequest>,
+    cmd_tx: mpsc::UnboundedSender<BridgeCommand>,
     inbound: Arc<Mutex<VecDeque<BridgeNotification>>>,
     next_id: Arc<AtomicU64>,
     mock_outbound: Option<Arc<Mutex<Vec<DaemonRequest>>>>,
@@ -418,10 +434,17 @@ impl DaemonBridge {
     }
 
     fn send_request(&self, req: DaemonRequest) {
+        self.send_request_with_cleanup(req, Vec::new());
+    }
+
+    fn send_request_with_cleanup(&self, req: DaemonRequest, staged_cleanup_paths: Vec<PathBuf>) {
         if let Some(log) = &self.mock_outbound {
             log.lock().push(req.clone());
         }
-        let _ = self.cmd_tx.send(req);
+        let _ = self.cmd_tx.send(BridgeCommand {
+            request: req,
+            staged_cleanup_paths,
+        });
     }
 
     pub fn next_request_id(&self) -> u64 {
@@ -489,7 +512,24 @@ impl DaemonBridge {
     }
 
     pub fn send_prompt(&self, session_id: SessionId, prompt: String) {
-        self.send_request(DaemonRequest::SendPrompt { session_id, prompt });
+        self.send_prompt_with_attachments(session_id, prompt, Vec::new(), Vec::new());
+    }
+
+    pub fn send_prompt_with_attachments(
+        &self,
+        session_id: SessionId,
+        prompt: String,
+        attachments: Vec<AttachmentInput>,
+        staged_cleanup_paths: Vec<PathBuf>,
+    ) {
+        self.send_request_with_cleanup(
+            DaemonRequest::SendPrompt {
+                session_id,
+                prompt,
+                attachments,
+            },
+            staged_cleanup_paths,
+        );
     }
 
     pub fn send_pty_input(&self, session_id: SessionId, bytes: &[u8]) {
@@ -522,6 +562,23 @@ impl DaemonBridge {
             session_id,
             approved,
             note,
+        });
+    }
+
+    pub fn respond_interaction(
+        &self,
+        session_id: SessionId,
+        request_id: String,
+        option_id: Option<String>,
+        approved: Option<bool>,
+        text: Option<String>,
+    ) {
+        self.send_request(DaemonRequest::RespondInteraction {
+            session_id,
+            request_id,
+            option_id,
+            approved,
+            text,
         });
     }
 
@@ -824,11 +881,17 @@ fn push_note(inbound: &Arc<Mutex<VecDeque<BridgeNotification>>>, note: BridgeNot
     inbound.lock().push_back(note);
 }
 
-fn buffer_offline_request(queue: &mut VecDeque<DaemonRequest>, req: DaemonRequest) {
+fn buffer_offline_request<T>(queue: &mut VecDeque<T>, req: T) {
     if queue.len() >= MAX_QUEUED_OFFLINE_REQUESTS {
         queue.pop_front();
     }
     queue.push_back(req);
+}
+
+fn cleanup_staged_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn spawn_xqcd_detached(socket_path: &Path) -> std::io::Result<()> {
@@ -860,8 +923,8 @@ async fn wait_and_buffer(
     duration: Duration,
     shutdown: &AtomicBool,
     shutdown_notify: &Notify,
-    cmd_rx: &mut mpsc::UnboundedReceiver<DaemonRequest>,
-    queued_requests: &mut VecDeque<DaemonRequest>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<BridgeCommand>,
+    queued_requests: &mut VecDeque<BridgeCommand>,
 ) {
     let sleep = tokio::time::sleep(duration);
     tokio::pin!(sleep);
@@ -887,14 +950,14 @@ async fn run_bridge_loop(
     socket_path: PathBuf,
     workspace_path: String,
     auto_start: bool,
-    mut cmd_rx: mpsc::UnboundedReceiver<DaemonRequest>,
+    mut cmd_rx: mpsc::UnboundedReceiver<BridgeCommand>,
     connected: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     inbound: Arc<Mutex<VecDeque<BridgeNotification>>>,
     next_id: Arc<AtomicU64>,
 ) {
-    let mut queued_requests: VecDeque<DaemonRequest> = VecDeque::new();
+    let mut queued_requests: VecDeque<BridgeCommand> = VecDeque::new();
     let mut last_autostart: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) && !QUITTING_DAEMON.load(Ordering::Acquire) {
@@ -957,6 +1020,7 @@ async fn run_bridge_loop(
                 let (read_half, mut write_half) = stream.into_split();
                 let mut lines = BufReader::new(read_half).lines();
                 let mut pending: HashMap<u64, PendingRpcKind> = HashMap::new();
+                let mut pending_cleanup: HashMap<u64, Vec<PathBuf>> = HashMap::new();
 
                 let initial_requests = vec![
                     DaemonRequest::Subscribe { session_id: None },
@@ -985,9 +1049,15 @@ async fn run_bridge_loop(
 
                 let mut write_failed = false;
                 for req in initial_requests {
-                    if send_rpc_frame(&mut write_half, &next_id, &mut pending, req)
-                        .await
-                        .is_err()
+                    if send_rpc_frame(
+                        &mut write_half,
+                        &next_id,
+                        &mut pending,
+                        &mut pending_cleanup,
+                        BridgeCommand::simple(req),
+                    )
+                    .await
+                    .is_err()
                     {
                         write_failed = true;
                         break;
@@ -996,14 +1066,24 @@ async fn run_bridge_loop(
 
                 // Flush any requests buffered while connecting or waiting for auto-start.
                 while !write_failed {
-                    let Some(req) = queued_requests.pop_front() else {
+                    let Some(cmd) = queued_requests.pop_front() else {
                         break;
                     };
-                    if send_rpc_frame(&mut write_half, &next_id, &mut pending, req.clone())
-                        .await
-                        .is_err()
+                    let retry_cmd = BridgeCommand {
+                        request: cmd.request.clone(),
+                        staged_cleanup_paths: cmd.staged_cleanup_paths.clone(),
+                    };
+                    if send_rpc_frame(
+                        &mut write_half,
+                        &next_id,
+                        &mut pending,
+                        &mut pending_cleanup,
+                        cmd,
+                    )
+                    .await
+                    .is_err()
                     {
-                        queued_requests.push_front(req);
+                        queued_requests.push_front(retry_cmd);
                         write_failed = true;
                         break;
                     }
@@ -1019,7 +1099,12 @@ async fn run_bridge_loop(
                                 Ok(Some(line)) => {
                                     let trimmed = line.trim();
                                     if !trimmed.is_empty() {
-                                        handle_wire_line(trimmed, &mut pending, &inbound);
+                                        handle_wire_line(
+                                            trimmed,
+                                            &mut pending,
+                                            &mut pending_cleanup,
+                                            &inbound,
+                                        );
                                     }
                                 }
                                 Ok(None) | Err(_) => {
@@ -1029,9 +1114,22 @@ async fn run_bridge_loop(
                         }
                         maybe_req = cmd_rx.recv() => {
                             match maybe_req {
-                                Some(req) => {
-                                    if send_rpc_frame(&mut write_half, &next_id, &mut pending, req.clone()).await.is_err() {
-                                        buffer_offline_request(&mut queued_requests, req);
+                                Some(cmd) => {
+                                    let retry_cmd = BridgeCommand {
+                                        request: cmd.request.clone(),
+                                        staged_cleanup_paths: cmd.staged_cleanup_paths.clone(),
+                                    };
+                                    if send_rpc_frame(
+                                        &mut write_half,
+                                        &next_id,
+                                        &mut pending,
+                                        &mut pending_cleanup,
+                                        cmd,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        buffer_offline_request(&mut queued_requests, retry_cmd);
                                         break;
                                     }
                                 }
@@ -1075,17 +1173,25 @@ async fn send_rpc_frame(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     next_id: &AtomicU64,
     pending: &mut HashMap<u64, PendingRpcKind>,
-    request: DaemonRequest,
+    pending_cleanup: &mut HashMap<u64, Vec<PathBuf>>,
+    cmd: BridgeCommand,
 ) -> std::io::Result<()> {
     let id = next_id.fetch_add(1, Ordering::Relaxed);
-    let kind = PendingRpcKind::from_request(&request);
-    let envelope = RpcEnvelope { id, request };
+    let kind = PendingRpcKind::from_request(&cmd.request);
+    let envelope = RpcEnvelope {
+        id,
+        request: cmd.request,
+    };
     let mut line = serde_json::to_string(&envelope)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     line.push('\n');
     pending.insert(id, kind);
+    if !cmd.staged_cleanup_paths.is_empty() {
+        pending_cleanup.insert(id, cmd.staged_cleanup_paths);
+    }
     if let Err(err) = writer.write_all(line.as_bytes()).await {
         pending.remove(&id);
+        pending_cleanup.remove(&id);
         return Err(err);
     }
     writer.flush().await
@@ -1094,18 +1200,21 @@ async fn send_rpc_frame(
 fn handle_wire_line(
     line: &str,
     pending: &mut HashMap<u64, PendingRpcKind>,
+    pending_cleanup: &mut HashMap<u64, Vec<PathBuf>>,
     inbound: &Arc<Mutex<VecDeque<BridgeNotification>>>,
 ) {
     if let Ok(msg) = serde_json::from_str::<WireMessage>(line) {
         match msg {
             WireMessage::Event(ev) => push_note(inbound, BridgeNotification::Event(ev)),
-            WireMessage::Response(resp) => handle_rpc_response(resp, pending, inbound),
+            WireMessage::Response(resp) => {
+                handle_rpc_response_with_cleanup(resp, pending, pending_cleanup, inbound);
+            }
         }
         return;
     }
 
     if let Ok(resp) = serde_json::from_str::<RpcResponseEnvelope>(line) {
-        handle_rpc_response(resp, pending, inbound);
+        handle_rpc_response_with_cleanup(resp, pending, pending_cleanup, inbound);
         return;
     }
 
@@ -1114,14 +1223,28 @@ fn handle_wire_line(
     }
 }
 
+#[cfg(test)]
 fn handle_rpc_response(
     resp: RpcResponseEnvelope,
     pending: &mut HashMap<u64, PendingRpcKind>,
     inbound: &Arc<Mutex<VecDeque<BridgeNotification>>>,
 ) {
+    let mut pending_cleanup = HashMap::new();
+    handle_rpc_response_with_cleanup(resp, pending, &mut pending_cleanup, inbound);
+}
+
+fn handle_rpc_response_with_cleanup(
+    resp: RpcResponseEnvelope,
+    pending: &mut HashMap<u64, PendingRpcKind>,
+    pending_cleanup: &mut HashMap<u64, Vec<PathBuf>>,
+    inbound: &Arc<Mutex<VecDeque<BridgeNotification>>>,
+) {
     let kind = pending.remove(&resp.id).unwrap_or(PendingRpcKind::Other);
+    let cleanup = pending_cleanup.remove(&resp.id).unwrap_or_default();
     match resp.result {
         DaemonResponse::Error { message, .. } => {
+            // Keep staged clipboard files on Error so the user can retry.
+            let _ = cleanup;
             let note = if kind.is_voice() {
                 BridgeNotification::VoiceCaptureFailed(message)
             } else {
@@ -1130,6 +1253,7 @@ fn handle_rpc_response(
             push_note(inbound, note);
         }
         DaemonResponse::Ok { data } => {
+            cleanup_staged_files(&cleanup);
             dispatch_ok_payload(kind, data, inbound);
         }
     }
@@ -1443,6 +1567,7 @@ fn dispatch_ok_payload(
         | PendingRpcKind::SendPrompt
         | PendingRpcKind::BroadcastPrompt
         | PendingRpcKind::ApproveAction
+        | PendingRpcKind::RespondInteraction
         | PendingRpcKind::KillSession
         | PendingRpcKind::Shutdown
         | PendingRpcKind::Other => {}
@@ -1639,6 +1764,7 @@ mod tests {
             telemetry: UsageTelemetry::default(),
             cwd: Some("/tmp/ws".into()),
             resume_command: None,
+            plan: Vec::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -2078,6 +2204,7 @@ mod tests {
             die_with_parent: false,
             worktree_branch: None,
             resume_command: None,
+            plan: Vec::new(),
             quota_policy: QuotaPolicy::default(),
             knowledge_mode: KnowledgeMode::OneForAll,
             party_mode: false,
@@ -2121,5 +2248,79 @@ mod tests {
             BridgeNotification::Event(DaemonEvent::SessionUpdated { session })
                 if session.id == sid && session.label == "Refactor Auth"
         ));
+    }
+
+    #[test]
+    fn send_prompt_with_attachments_cleans_staged_files_only_on_ok() {
+        let dir = std::env::temp_dir().join(format!("xqcode-bridge-att-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp_ok = dir.join("staged-ok.png");
+        let temp_err = dir.join("staged-err.png");
+        std::fs::write(&temp_ok, b"ok").unwrap();
+        std::fs::write(&temp_err, b"err").unwrap();
+
+        let bridge = DaemonBridge::disconnected_mock();
+        let sid = new_id();
+        let att = AttachmentInput::LocalPath {
+            path: temp_ok.to_string_lossy().into_owned(),
+            name: Some("staged-ok.png".into()),
+            mime_type: Some("image/png".into()),
+        };
+        bridge.send_prompt_with_attachments(
+            sid,
+            "".into(),
+            vec![att.clone()],
+            vec![temp_ok.clone()],
+        );
+        let reqs = bridge.take_recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(
+            &reqs[0],
+            DaemonRequest::SendPrompt {
+                session_id,
+                prompt,
+                attachments,
+            } if *session_id == sid && prompt.is_empty() && attachments == std::slice::from_ref(&att)
+        ));
+
+        let inbound = Arc::new(Mutex::new(VecDeque::new()));
+        let mut pending = HashMap::new();
+        let mut pending_cleanup = HashMap::new();
+
+        pending.insert(1, PendingRpcKind::SendPrompt);
+        pending_cleanup.insert(1, vec![temp_err.clone()]);
+        handle_rpc_response_with_cleanup(
+            RpcResponseEnvelope {
+                id: 1,
+                result: DaemonResponse::Error {
+                    code: -32000,
+                    message: "daemon error".into(),
+                },
+            },
+            &mut pending,
+            &mut pending_cleanup,
+            &inbound,
+        );
+        assert!(
+            temp_err.exists(),
+            "staged file must survive Error for retry"
+        );
+
+        pending.insert(2, PendingRpcKind::SendPrompt);
+        pending_cleanup.insert(2, vec![temp_ok.clone()]);
+        handle_rpc_response_with_cleanup(
+            RpcResponseEnvelope {
+                id: 2,
+                result: DaemonResponse::Ok {
+                    data: serde_json::json!({ "ok": true }),
+                },
+            },
+            &mut pending,
+            &mut pending_cleanup,
+            &inbound,
+        );
+        assert!(!temp_ok.exists(), "staged file must be deleted on Ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
