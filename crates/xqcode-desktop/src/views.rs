@@ -4,7 +4,7 @@ use crate::icons;
 use crate::markdown;
 use crate::state::{
     CenterView, ContextMenuTarget, EffortLevel, ModelOption, PaneId, ProjectEntry, RightTab,
-    SettingsTab, SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState,
+    SettingsTab, SidebarContextMenu, SplitAxis, SplitNode, WorkspaceState, canonical_project_root,
     model_provider_group_label, quota_countdown_secs,
 };
 use crate::theme::{self, CursorStyle, ModelGroupBy, ProjectGroup};
@@ -654,6 +654,7 @@ fn render_sidebar_project_section(
     let badge_bg = theme::project_avatar_color(&proj.name);
 
     let mut section = div()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap_0p5()
@@ -889,7 +890,7 @@ fn render_sidebar_thread_groups_section(
     cx: &mut Context<XqcodeApp>,
 ) -> AnyElement {
     let state = &app.state;
-    let mut container = div().flex().flex_col().gap_1p5().child(
+    let mut container = div().flex_shrink_0().flex().flex_col().gap_1p5().child(
         div()
             .px_1p5()
             .text_size(px(10.5))
@@ -1105,6 +1106,7 @@ fn render_sidebar_project_group_card(
     let mut card = div()
         .id(("project-group-card", pg_idx))
         .w_full()
+        .flex_shrink_0()
         .p_1()
         .rounded(px(8.))
         .bg(rgb(theme::BG_SURFACE))
@@ -1501,6 +1503,7 @@ fn render_sidebar_split_group_card(
     div()
         .id("sidebar-split-group")
         .w_full()
+        .flex_shrink_0()
         .p_1p5()
         .rounded(px(8.))
         .bg(rgb(theme::BG_SURFACE))
@@ -1802,6 +1805,8 @@ fn render_orphan_sessions_section(
 ) -> AnyElement {
     let known_paths: std::collections::HashSet<&str> =
         app.state.projects.iter().map(|p| p.path.as_str()).collect();
+    let existing_ids: std::collections::HashSet<Uuid> =
+        app.state.sessions.iter().map(|s| s.id).collect();
     let split_grouped_ids = app.state.split_grouped_session_ids();
     let custom_grouped_ids = app.state.grouped_session_ids();
     let orphans: Vec<&SessionInfo> = app
@@ -1809,6 +1814,7 @@ fn render_orphan_sessions_section(
         .sessions
         .iter()
         .filter(|s| s.role != SessionRole::Assistant)
+        .filter(|s| s.parent_id.is_none_or(|pid| !existing_ids.contains(&pid)))
         .filter(|s| !split_grouped_ids.contains(&s.id))
         .filter(|s| !custom_grouped_ids.contains(&s.id))
         .filter(|s| !known_paths.contains(s.workspace_path.as_str()))
@@ -1819,6 +1825,7 @@ fn render_orphan_sessions_section(
     }
 
     div()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap_0p5()
@@ -2492,6 +2499,41 @@ fn render_sidebar_context_menu(
                 ));
             }
 
+            let current_thread_group = app
+                .state
+                .thread_group_id_for_session(sid)
+                .map(str::to_string);
+            let target_thread_groups: Vec<(String, String)> = app
+                .state
+                .thread_groups
+                .iter()
+                .filter(|g| current_thread_group.as_deref() != Some(g.id.as_str()))
+                .map(|g| (g.id.clone(), g.name.clone()))
+                .collect();
+            if current_thread_group.is_some() || !target_thread_groups.is_empty() {
+                list.push(context_menu_divider());
+                if current_thread_group.is_some() {
+                    list.push(context_menu_item(
+                        "ctx-thread-leave-group",
+                        "Leave Group",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.leave_thread_group(vec![sid], cx);
+                        }),
+                    ));
+                }
+                for (g_idx, (gid, gname)) in target_thread_groups.into_iter().enumerate() {
+                    list.push(context_menu_item(
+                        ("ctx-thread-move-group", g_idx),
+                        format!("Move to Group “{gname}”"),
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.move_sessions_to_group(vec![sid], gid.clone(), cx);
+                        }),
+                    ));
+                }
+            }
+
             list.push(context_menu_divider());
             list.push(context_menu_item(
                 "ctx-thread-copy-id",
@@ -2528,7 +2570,10 @@ fn render_sidebar_context_menu(
             let sids = sids.clone();
             let count = sids.len();
             let split_count = count.min(4);
-            vec![
+            let any_in_group = sids
+                .iter()
+                .any(|sid| app.state.thread_group_id_for_session(*sid).is_some());
+            let mut list = vec![
                 context_menu_item(
                     "ctx-multi-threads-group",
                     format!("Group {count} Threads"),
@@ -2551,6 +2596,32 @@ fn render_sidebar_context_menu(
                         })
                     },
                 ),
+            ];
+            if any_in_group {
+                let ids = sids.clone();
+                list.push(context_menu_item(
+                    "ctx-multi-threads-leave-group",
+                    "Leave Group",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.leave_thread_group(ids.clone(), cx);
+                    }),
+                ));
+            }
+            for (g_idx, g) in app.state.thread_groups.iter().enumerate() {
+                let gid = g.id.clone();
+                let gname = g.name.clone();
+                let ids = sids.clone();
+                list.push(context_menu_item(
+                    ("ctx-multi-threads-move-group", g_idx),
+                    format!("Move {count} to “{gname}”"),
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.move_sessions_to_group(ids.clone(), gid.clone(), cx);
+                    }),
+                ));
+            }
+            list.extend([
                 context_menu_divider(),
                 context_menu_item(
                     "ctx-multi-threads-party-on",
@@ -2625,7 +2696,8 @@ fn render_sidebar_context_menu(
                         })
                     },
                 ),
-            ]
+            ]);
+            list
         }
         ContextMenuTarget::ThreadGroup(group_id) => {
             let gid = group_id.clone();
@@ -2666,7 +2738,18 @@ fn render_sidebar_context_menu(
         ContextMenuTarget::Project(path) => {
             let path = path.clone();
             let is_selected_multi = app.state.multi_selected_projects.contains(&path);
-            vec![
+            let current_proj_group = app
+                .state
+                .project_group_id_for_path(&path)
+                .map(str::to_string);
+            let target_proj_groups: Vec<(String, String)> = app
+                .state
+                .project_groups
+                .iter()
+                .filter(|g| current_proj_group.as_deref() != Some(g.id.as_str()))
+                .map(|g| (g.id.clone(), g.name.clone()))
+                .collect();
+            let mut list = vec![
                 context_menu_item("ctx-proj-new-agent", "New Agent in Project", false, {
                     let p = path.clone();
                     cx.listener(move |this, _, _, cx| {
@@ -2711,6 +2794,33 @@ fn render_sidebar_context_menu(
                         );
                     })
                 }),
+            ];
+            if current_proj_group.is_some() || !target_proj_groups.is_empty() {
+                list.push(context_menu_divider());
+                if current_proj_group.is_some() {
+                    let p = path.clone();
+                    list.push(context_menu_item(
+                        "ctx-proj-leave-group",
+                        "Leave Group",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.leave_project_group(vec![p.clone()], cx);
+                        }),
+                    ));
+                }
+                for (g_idx, (gid, gname)) in target_proj_groups.into_iter().enumerate() {
+                    let p = path.clone();
+                    list.push(context_menu_item(
+                        ("ctx-proj-move-group", g_idx),
+                        format!("Move to Group “{gname}”"),
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.move_projects_to_group(vec![p.clone()], gid.clone(), cx);
+                        }),
+                    ));
+                }
+            }
+            list.extend([
                 context_menu_divider(),
                 context_menu_item("ctx-proj-refresh-git", "Refresh Git Changes", false, {
                     let p = path.clone();
@@ -2739,23 +2849,51 @@ fn render_sidebar_context_menu(
                         this.remove_project_from_sidebar(p.clone(), cx);
                     })
                 }),
-            ]
+            ]);
+            list
         }
         ContextMenuTarget::MultiProjects(paths) => {
             let paths = paths.clone();
             let count = paths.len();
-            vec![
-                context_menu_item(
-                    "ctx-multi-proj-group",
-                    format!("Group {count} Projects"),
+            let any_in_group = paths
+                .iter()
+                .any(|p| app.state.project_group_id_for_path(p).is_some());
+            let mut list = vec![context_menu_item(
+                "ctx-multi-proj-group",
+                format!("Group {count} Projects"),
+                false,
+                {
+                    let ps = paths.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.group_projects(ps.clone(), cx);
+                    })
+                },
+            )];
+            if any_in_group {
+                let ps = paths.clone();
+                list.push(context_menu_item(
+                    "ctx-multi-proj-leave-group",
+                    "Leave Group",
                     false,
-                    {
-                        let ps = paths.clone();
-                        cx.listener(move |this, _, _, cx| {
-                            this.group_projects(ps.clone(), cx);
-                        })
-                    },
-                ),
+                    cx.listener(move |this, _, _, cx| {
+                        this.leave_project_group(ps.clone(), cx);
+                    }),
+                ));
+            }
+            for (g_idx, g) in app.state.project_groups.iter().enumerate() {
+                let gid = g.id.clone();
+                let gname = g.name.clone();
+                let ps = paths.clone();
+                list.push(context_menu_item(
+                    ("ctx-multi-proj-move-group", g_idx),
+                    format!("Move {count} to “{gname}”"),
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.move_projects_to_group(ps.clone(), gid.clone(), cx);
+                    }),
+                ));
+            }
+            list.extend([
                 context_menu_item(
                     "ctx-multi-proj-collapse",
                     format!("Collapse {count} Projects"),
@@ -2811,7 +2949,8 @@ fn render_sidebar_context_menu(
                         })
                     },
                 ),
-            ]
+            ]);
+            list
         }
         ContextMenuTarget::ProjectGroup(group_id) => {
             let gid = group_id.clone();
@@ -3082,19 +3221,20 @@ fn render_sidebar_context_menu(
 }
 
 fn context_menu_item(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     destructive: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let label = label.into();
     div()
-        .id(id)
+        .id(id.into())
         .h(px(28.))
         .px_2p5()
         .rounded(px(6.))
         .flex()
         .items_center()
+        .overflow_hidden()
         .text_size(px(12.))
         .text_color(if destructive {
             rgb(theme::STATUS_ERROR)
@@ -3110,7 +3250,7 @@ fn context_menu_item(
         })
         .cursor_pointer()
         .on_click(on_click)
-        .child(label)
+        .child(div().min_w(px(0.)).truncate().child(label))
         .into_any_element()
 }
 
@@ -3253,7 +3393,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
     let proj_name = if selected.is_none() && state.new_agent_project.is_none() {
         "No project".to_string()
     } else {
-        project_basename(&ws)
+        project_basename(&canonical_project_root(&ws))
     };
     let branch = state.git_status.branch.clone();
     let total_add = state.git_status.total_additions;
@@ -3306,6 +3446,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
             div()
                 .h(px(46.))
                 .flex_shrink_0()
+                .overflow_hidden()
                 .pl(if state.sidebar_open { px(16.) } else { px(82.) })
                 .pr_3()
                 .border_b_1()
@@ -3319,6 +3460,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                     div()
                         .flex_1()
                         .min_w(px(0.))
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -3329,6 +3471,7 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                                     .id("btn-sidebar-expand")
                                     .w(px(26.))
                                     .h(px(26.))
+                                    .flex_shrink_0()
                                     .rounded(px(6.))
                                     .flex()
                                     .items_center()
@@ -3356,7 +3499,9 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                             )
                             .child(
                                 div()
+                                    .min_w(px(0.))
                                     .truncate()
+                                    .whitespace_nowrap()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
@@ -3368,6 +3513,8 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -3381,6 +3528,8 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -3393,19 +3542,26 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                         .when(!is_assistant, |el| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .max_w(px(110.))
+                                    .truncate()
+                                    .whitespace_nowrap()
                                     .text_size(px(13.))
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .child(proj_name),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(13.))
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .child("/"),
                             )
                             .child(
                                 div()
+                                    .min_w(px(0.))
                                     .truncate()
+                                    .whitespace_nowrap()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
@@ -3419,6 +3575,8 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                         .when(selected_orchestrator_id.is_some(), |el| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -3436,6 +3594,8 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                         .when(is_meeting, |el| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -3451,6 +3611,11 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                             el.child(
                                 div()
                                     .id("btn-header-parent-link")
+                                    .min_w(px(0.))
+                                    .max_w(px(160.))
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .whitespace_nowrap()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -3472,6 +3637,11 @@ fn render_center_pane(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                             el.when_some(branch, |el, b| {
                                 el.child(
                                     div()
+                                        .min_w(px(0.))
+                                        .max_w(px(120.))
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .whitespace_nowrap()
                                         .px_2()
                                         .py_0p5()
                                         .rounded(px(6.))
@@ -4963,6 +5133,7 @@ fn render_settings_page(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl In
                         .child(
                             div()
                                 .w_full()
+                                .flex_shrink_0()
                                 .px_6()
                                 .pt_6()
                                 .pb_12()
@@ -8112,10 +8283,21 @@ fn render_gui_session_pane(
             let secs = resume_at
                 .map(|t| quota_countdown_secs(t, Utc::now()))
                 .unwrap_or(0);
+            let quota_heading = if secs > 0 {
+                format!("Rate limit — retrying in {}s", secs)
+            } else {
+                "Rate limit reached — ready to retry".to_string()
+            };
+            let has_alt_provider = app.state.providers.iter().any(|p| {
+                p.installed
+                    && p.agent != session.agent
+                    && !app.state.is_provider_completely_disabled(p.agent)
+            });
             container = container.child(
                 div()
                     .mx_4()
                     .mt_3()
+                    .flex_shrink_0()
                     .min_w(px(0.))
                     .overflow_hidden()
                     .px_3p5()
@@ -8141,7 +8323,7 @@ fn render_gui_session_pane(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::STATUS_QUOTA))
-                                    .child(format!("Rate limit — retrying in {}s", secs)),
+                                    .child(quota_heading),
                             )
                             .when_some(message.clone(), |el, m| {
                                 el.child(
@@ -8154,22 +8336,56 @@ fn render_gui_session_pane(
                     )
                     .child(
                         div()
-                            .id(("btn-quota-retry-now", pk))
                             .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(rgb(theme::BG_ELEVATED))
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .hover(|s| s.bg(rgb(theme::BORDER_SUBTLE)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.focus_pane(pane_id, cx);
-                                this.approve_selected_session(true, cx);
-                            }))
-                            .child("Retry now"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .when(has_alt_provider, |el| {
+                                el.child(
+                                    div()
+                                        .id(("btn-quota-switch-provider", pk))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .hover(|s| {
+                                            s.bg(rgb(theme::BORDER_SUBTLE))
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.focus_pane(pane_id, cx);
+                                            this.handoff_selected_session(cx);
+                                        }))
+                                        .child("Switch provider"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("btn-quota-retry-now", pk))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::BG_ELEVATED))
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .hover(|s| s.bg(rgb(theme::BORDER_SUBTLE)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focus_pane(pane_id, cx);
+                                        this.approve_selected_session(true, cx);
+                                    }))
+                                    .child("Retry now"),
+                            ),
                     ),
             );
         } else {
@@ -10282,14 +10498,20 @@ fn render_changes_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
             div()
                 .px_3()
                 .py_2()
+                .flex_shrink_0()
+                .overflow_hidden()
                 .border_b_1()
                 .border_color(rgb(theme::BORDER_HAIRLINE))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -10297,18 +10519,24 @@ fn render_changes_tab(app: &XqcodeApp, cx: &mut Context<XqcodeApp>) -> impl Into
                         .text_xs()
                         .child(
                             div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .whitespace_nowrap()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                 .child(branch.to_string()),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .child(format!("· {file_count} changed")),
                         ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -10532,6 +10760,8 @@ fn render_unified_diff_viewer(app: &XqcodeApp) -> impl IntoElement {
                     .into_any_element()
             } else {
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .children(res.diff.lines().take(600).map(|line| {

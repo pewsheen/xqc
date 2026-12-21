@@ -916,7 +916,22 @@ impl DaemonState {
             }
 
             DaemonRequest::ListProjects => {
-                let projects = self.ledger.list_projects()?;
+                let mut projects = self.ledger.list_projects()?;
+                let mut pruned = false;
+                projects.retain(|p| {
+                    if is_ephemeral_worktree_path(&p.path) {
+                        let _ = self.ledger.delete_project(&p.path);
+                        pruned = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if pruned {
+                    let _ = self.events_tx.send(DaemonEvent::ProjectsUpdated {
+                        projects: projects.clone(),
+                    });
+                }
                 Ok(serde_json::to_value(projects)?)
             }
 
@@ -5015,7 +5030,8 @@ impl DaemonState {
         path: String,
         name: Option<String>,
     ) -> Result<serde_json::Value, RpcError> {
-        let normalized = normalize_project_path(&path)?;
+        let normalized_raw = normalize_project_path(&path)?;
+        let normalized = canonical_project_root(&normalized_raw);
         let resolved_name = name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -6693,6 +6709,26 @@ fn match_redirected_workers(prompt: &str, children: &[SessionInfo]) -> Vec<Sessi
         }
     }
     matched
+}
+
+fn is_ephemeral_worktree_path(path: &str) -> bool {
+    path.contains("/.xqcode/worktrees/") || path.contains("\\.xqcode\\worktrees\\")
+}
+
+fn canonical_project_root(path: &str) -> String {
+    if let Some((prefix, _)) = path.split_once("/.xqcode/worktrees/") {
+        let trimmed = prefix.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some((prefix, _)) = path.split_once("\\.xqcode\\worktrees\\") {
+        let trimmed = prefix.trim_end_matches('\\');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    path.to_string()
 }
 
 fn normalize_project_path(raw: &str) -> Result<String, RpcError> {

@@ -1685,6 +1685,85 @@ impl WorkspaceState {
             .collect()
     }
 
+    pub fn thread_group_id_for_session(&self, sid: SessionId) -> Option<&str> {
+        let needle = sid.to_string();
+        self.thread_groups
+            .iter()
+            .find(|g| g.session_ids.iter().any(|id| id == &needle))
+            .map(|g| g.id.as_str())
+    }
+
+    /// Removes the given sessions from whatever `ThreadGroup`s they belong to, pruning any
+    /// groups that become empty. Returns the number of sessions removed from a group.
+    pub fn remove_sessions_from_groups(&mut self, sids: &[SessionId]) -> usize {
+        if sids.is_empty() {
+            return 0;
+        }
+        let target_strs: HashSet<String> = sids.iter().map(Uuid::to_string).collect();
+        let mut removed = 0usize;
+        for group in &mut self.thread_groups {
+            let before = group.session_ids.len();
+            group.session_ids.retain(|id| !target_strs.contains(id));
+            removed += before.saturating_sub(group.session_ids.len());
+        }
+        if removed > 0 {
+            self.thread_groups.retain(|g| !g.session_ids.is_empty());
+            if let Some(ref renaming) = self.renaming_group_id
+                && !self.thread_groups.iter().any(|g| &g.id == renaming)
+                && !self.project_groups.iter().any(|g| &g.id == renaming)
+            {
+                self.cancel_rename_session();
+            }
+            self.multi_selected_sessions.clear();
+            self.save_preferences();
+        }
+        removed
+    }
+
+    /// Moves the given sessions into an existing `ThreadGroup` (removing them from any previous
+    /// group and pruning empty old groups). Returns the number of sessions placed in the target.
+    pub fn move_sessions_to_group(&mut self, sids: &[SessionId], target_group_id: &str) -> usize {
+        if !self.thread_groups.iter().any(|g| g.id == target_group_id) {
+            return 0;
+        }
+        let mut clean_ids: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for &sid in sids {
+            if self
+                .session_by_id(sid)
+                .is_some_and(|s| s.role != SessionRole::Assistant)
+                && seen.insert(sid)
+            {
+                clean_ids.push(sid.to_string());
+            }
+        }
+        if clean_ids.is_empty() {
+            return 0;
+        }
+        let id_set: HashSet<String> = clean_ids.iter().cloned().collect();
+        for group in &mut self.thread_groups {
+            if group.id != target_group_id {
+                group.session_ids.retain(|id| !id_set.contains(id));
+            }
+        }
+        if let Some(target) = self
+            .thread_groups
+            .iter_mut()
+            .find(|g| g.id == target_group_id)
+        {
+            for id in &clean_ids {
+                if !target.session_ids.contains(id) {
+                    target.session_ids.push(id.clone());
+                }
+            }
+            target.collapsed = false;
+        }
+        self.thread_groups.retain(|g| !g.session_ids.is_empty());
+        self.multi_selected_sessions.clear();
+        self.save_preferences();
+        clean_ids.len()
+    }
+
     pub fn create_project_group(
         &mut self,
         name: Option<String>,
@@ -1769,6 +1848,102 @@ impl WorkspaceState {
                     .map(|pr| pr.path.clone())
             })
             .collect()
+    }
+
+    pub fn project_group_id_for_path(&self, path: &str) -> Option<&str> {
+        let norm = normalize_project_path(path);
+        self.project_groups
+            .iter()
+            .find(|g| {
+                g.project_paths
+                    .iter()
+                    .any(|p| normalize_project_path(p) == norm)
+            })
+            .map(|g| g.id.as_str())
+    }
+
+    /// Removes the given projects from whatever `ProjectGroup`s they belong to, pruning empty groups.
+    pub fn remove_projects_from_groups(&mut self, paths: &[String]) -> usize {
+        if paths.is_empty() {
+            return 0;
+        }
+        let target_norms: HashSet<String> =
+            paths.iter().map(|p| normalize_project_path(p)).collect();
+        let mut removed = 0usize;
+        for group in &mut self.project_groups {
+            let before = group.project_paths.len();
+            group
+                .project_paths
+                .retain(|p| !target_norms.contains(&normalize_project_path(p)));
+            removed += before.saturating_sub(group.project_paths.len());
+        }
+        if removed > 0 {
+            self.project_groups.retain(|g| !g.project_paths.is_empty());
+            if let Some(ref renaming) = self.renaming_group_id
+                && !self.thread_groups.iter().any(|g| &g.id == renaming)
+                && !self.project_groups.iter().any(|g| &g.id == renaming)
+            {
+                self.cancel_rename_session();
+            }
+            self.multi_selected_projects.clear();
+            self.save_preferences();
+        }
+        removed
+    }
+
+    /// Moves the given projects into an existing `ProjectGroup`, removing them from any prior group.
+    pub fn move_projects_to_group(&mut self, paths: &[String], target_group_id: &str) -> usize {
+        if !self.project_groups.iter().any(|g| g.id == target_group_id) {
+            return 0;
+        }
+        let mut clean_paths: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for p in paths {
+            let norm = normalize_project_path(p);
+            if let Some(proj) = self
+                .projects
+                .iter()
+                .find(|pr| normalize_project_path(&pr.path) == norm)
+                && seen.insert(norm)
+            {
+                clean_paths.push(proj.path.clone());
+            }
+        }
+        if clean_paths.is_empty() {
+            return 0;
+        }
+        let norm_set: HashSet<String> = clean_paths
+            .iter()
+            .map(|p| normalize_project_path(p))
+            .collect();
+        for group in &mut self.project_groups {
+            if group.id != target_group_id {
+                group
+                    .project_paths
+                    .retain(|p| !norm_set.contains(&normalize_project_path(p)));
+            }
+        }
+        if let Some(target) = self
+            .project_groups
+            .iter_mut()
+            .find(|g| g.id == target_group_id)
+        {
+            for p in &clean_paths {
+                let norm = normalize_project_path(p);
+                if !target
+                    .project_paths
+                    .iter()
+                    .any(|existing| normalize_project_path(existing) == norm)
+                {
+                    target.project_paths.push(p.clone());
+                }
+            }
+            target.collapsed = false;
+        }
+        self.project_groups.retain(|g| !g.project_paths.is_empty());
+        self.multi_selected_projects.clear();
+        self.save_preferences();
+        clean_paths.len()
     }
 
     /// Opens up to 4 selected sessions together in a balanced Split View layout.
@@ -1860,7 +2035,8 @@ impl WorkspaceState {
     }
 
     fn ensure_project_registered(&mut self, path: &str) {
-        let normalized = normalize_project_path(path);
+        let canonical = canonical_project_root(path);
+        let normalized = normalize_project_path(&canonical);
         if !is_usable_workspace_path(&normalized) {
             return;
         }
@@ -4268,9 +4444,32 @@ fn normalize_project_path(raw: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
+pub fn is_ephemeral_worktree_path(path: &str) -> bool {
+    path.contains("/.xqcode/worktrees/") || path.contains("\\.xqcode\\worktrees\\")
+}
+
+/// Maps an ephemeral swarm worktree path (`<repo>/.xqcode/worktrees/<swarm>/<worker>`) back to
+/// its parent repository root (`<repo>`), leaving normal project paths unchanged.
+pub fn canonical_project_root(path: &str) -> String {
+    let trimmed = path.trim();
+    if let Some((prefix, _)) = trimmed.split_once("/.xqcode/worktrees/") {
+        let clean = prefix.trim_end_matches('/');
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    if let Some((prefix, _)) = trimmed.split_once("\\.xqcode\\worktrees\\") {
+        let clean = prefix.trim_end_matches('\\');
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    normalize_project_path(trimmed)
+}
+
 fn is_usable_workspace_path(path: &str) -> bool {
     let trimmed = path.trim();
-    !trimmed.is_empty() && trimmed != "/"
+    !trimmed.is_empty() && trimmed != "/" && !is_ephemeral_worktree_path(trimmed)
 }
 
 fn default_home_workspace() -> String {
@@ -4289,17 +4488,37 @@ fn default_home_workspace() -> String {
     ".".to_string()
 }
 
+fn is_home_dir_path(path: &str) -> bool {
+    dirs::home_dir().is_some_and(|h| {
+        normalize_project_path(&h.to_string_lossy()) == normalize_project_path(path)
+    })
+}
+
 fn resolve_initial_workspace(initial: &str, recent_projects: &[ProjectEntry]) -> String {
     let normalized = normalize_project_path(initial);
-    if is_usable_workspace_path(&normalized) {
+    if is_usable_workspace_path(&normalized) && !is_home_dir_path(&normalized) {
         return normalized;
+    }
+    if let Some(git_proj) = recent_projects
+        .iter()
+        .map(|p| normalize_project_path(&p.path))
+        .find(|p| {
+            is_usable_workspace_path(p)
+                && !is_home_dir_path(p)
+                && Path::new(p).join(".git").exists()
+        })
+    {
+        return git_proj;
     }
     if let Some(first) = recent_projects
         .iter()
         .map(|p| normalize_project_path(&p.path))
-        .find(|p| is_usable_workspace_path(p))
+        .find(|p| is_usable_workspace_path(p) && !is_home_dir_path(p))
     {
         return first;
+    }
+    if is_usable_workspace_path(&normalized) {
+        return normalized;
     }
     default_home_workspace()
 }
@@ -6040,5 +6259,108 @@ mod tests {
 
         assert!(state.ungroup_projects(&pg.id));
         assert!(state.project_groups.is_empty());
+    }
+
+    #[test]
+    fn ephemeral_worktrees_never_pollute_projects_and_leave_move_group_actions_work() {
+        let wt = "/Users/jason/Documents/projects/xqc/.xqcode/worktrees/01a2943b/core-1";
+        assert!(is_ephemeral_worktree_path(wt));
+        assert_eq!(
+            canonical_project_root(wt),
+            "/Users/jason/Documents/projects/xqc"
+        );
+        assert!(!is_usable_workspace_path(wt));
+
+        let mut state = WorkspaceState::new_with_projects(
+            "/Users/jason/Documents/projects/xqc",
+            vec![
+                ProjectEntry::from_path("/Users/jason/Documents/projects/xqc"),
+                ProjectEntry::from_path("/tmp/proj-b"),
+                ProjectEntry::from_path("/tmp/proj-c"),
+            ],
+            false,
+        );
+
+        // A worker session inside `.xqcode/worktrees/` must map to its parent repo, NEVER add a fake project!
+        let worker = make_session("Core · agy", wt, SessionMode::Gui, AgentState::Idle);
+        let worker_id = worker.id;
+        let s2 = make_session(
+            "Tests · claude",
+            "/Users/jason/Documents/projects/xqc",
+            SessionMode::Gui,
+            AgentState::Idle,
+        );
+        let s2_id = s2.id;
+        state.apply_bridge_notification(BridgeNotification::SessionsLoaded(vec![worker, s2]));
+        assert!(
+            state
+                .projects
+                .iter()
+                .all(|p| !is_ephemeral_worktree_path(&p.path)),
+            "worktree path must never be registered as a project"
+        );
+
+        // Thread leave_group & move_to_group
+        let tg1 = state
+            .create_thread_group(Some("Alpha".into()), vec![worker_id])
+            .unwrap();
+        let tg2 = state
+            .create_thread_group(Some("Beta".into()), vec![s2_id])
+            .unwrap();
+        assert_eq!(
+            state.thread_group_id_for_session(worker_id),
+            Some(tg1.id.as_str())
+        );
+        assert_eq!(state.move_sessions_to_group(&[worker_id], &tg2.id), 1);
+        assert_eq!(
+            state.thread_group_id_for_session(worker_id),
+            Some(tg2.id.as_str())
+        );
+        // tg1 became empty and was automatically pruned!
+        assert_eq!(state.thread_groups.len(), 1);
+        assert_eq!(state.remove_sessions_from_groups(&[worker_id]), 1);
+        assert_eq!(state.thread_group_id_for_session(worker_id), None);
+        assert_eq!(state.thread_group_session_ids(&tg2.id), vec![s2_id]);
+
+        // Project leave_group & move_to_group
+        let pg1 = state
+            .create_project_group(
+                Some("Core".into()),
+                vec!["/Users/jason/Documents/projects/xqc".into()],
+            )
+            .unwrap();
+        let pg2 = state
+            .create_project_group(Some("Apps".into()), vec!["/tmp/proj-b".into()])
+            .unwrap();
+        assert_eq!(
+            state.move_projects_to_group(&["/Users/jason/Documents/projects/xqc".into()], &pg2.id),
+            1
+        );
+        assert_eq!(
+            state.project_group_id_for_path("/Users/jason/Documents/projects/xqc"),
+            Some(pg2.id.as_str())
+        );
+        assert_eq!(state.project_groups.len(), 1);
+        assert_eq!(
+            state.remove_projects_from_groups(&["/tmp/proj-b".into()]),
+            1
+        );
+        assert_eq!(state.project_group_id_for_path("/tmp/proj-b"), None);
+        assert_eq!(
+            state.project_group_paths(&pg2.id),
+            vec!["/Users/jason/Documents/projects/xqc".to_string()]
+        );
+        let _ = pg1;
+
+        // Finder/Dock launch (cwd == "/" or $HOME) prefers real recent projects over $HOME.
+        let home = default_home_workspace();
+        let resolved = resolve_initial_workspace(
+            &home,
+            &[
+                ProjectEntry::from_path(&home),
+                ProjectEntry::from_path("/tmp/my-app"),
+            ],
+        );
+        assert_eq!(resolved, "/tmp/my-app");
     }
 }

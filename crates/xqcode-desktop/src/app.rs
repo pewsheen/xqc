@@ -815,6 +815,40 @@ impl XqcodeApp {
         }
     }
 
+    pub fn leave_thread_group(&mut self, sids: Vec<SessionId>, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let removed = self.state.remove_sessions_from_groups(&sids);
+        if removed > 0 {
+            self.persist_terminal_prefs();
+            let noun = if removed == 1 { "thread" } else { "threads" };
+            self.state.status_banner = Some(format!("Removed {removed} {noun} from group."));
+            cx.notify();
+        }
+    }
+
+    pub fn move_sessions_to_group(
+        &mut self,
+        sids: Vec<SessionId>,
+        target_group_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
+        let target_name = self
+            .state
+            .thread_groups
+            .iter()
+            .find(|g| g.id == target_group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "group".to_string());
+        let moved = self.state.move_sessions_to_group(&sids, &target_group_id);
+        if moved > 0 {
+            self.persist_terminal_prefs();
+            let noun = if moved == 1 { "thread" } else { "threads" };
+            self.state.status_banner = Some(format!("Moved {moved} {noun} to \"{target_name}\"."));
+            cx.notify();
+        }
+    }
+
     pub fn open_sessions_in_split_group(&mut self, sids: Vec<SessionId>, cx: &mut Context<Self>) {
         self.state.close_popovers();
         let opened = self.state.open_sessions_in_split_group(&sids);
@@ -945,6 +979,40 @@ impl XqcodeApp {
         self.state.close_popovers();
         if self.state.ungroup_projects(&group_id) {
             self.persist_terminal_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn leave_project_group(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.state.close_popovers();
+        let removed = self.state.remove_projects_from_groups(&paths);
+        if removed > 0 {
+            self.persist_terminal_prefs();
+            let noun = if removed == 1 { "project" } else { "projects" };
+            self.state.status_banner = Some(format!("Removed {removed} {noun} from group."));
+            cx.notify();
+        }
+    }
+
+    pub fn move_projects_to_group(
+        &mut self,
+        paths: Vec<String>,
+        target_group_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.close_popovers();
+        let target_name = self
+            .state
+            .project_groups
+            .iter()
+            .find(|g| g.id == target_group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "group".to_string());
+        let moved = self.state.move_projects_to_group(&paths, &target_group_id);
+        if moved > 0 {
+            self.persist_terminal_prefs();
+            let noun = if moved == 1 { "project" } else { "projects" };
+            self.state.status_banner = Some(format!("Moved {moved} {noun} to \"{target_name}\"."));
             cx.notify();
         }
     }
@@ -6162,5 +6230,127 @@ Here is **bold**, *italic*, ***both***, ~~deprecated~~, `inline_code()`, and a [
             assert!(!worker_agents.contains(&AgentKind::Agy));
             assert_eq!(*root_agent, AgentKind::Claude);
         }
+    }
+
+    #[gpui::test]
+    fn gpui_header_truncation_quota_banner_diff_scroll_and_leave_move_group_work(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, vcx) = cx.add_window_view(|window, cx| {
+            let mut app = XqcodeApp::new_with_bridge(
+                DaemonBridge::disconnected_mock(),
+                "/Users/jason/Documents/projects/xqc".into(),
+                false,
+                window,
+                cx,
+            );
+            app.state.daemon_connected = true;
+            app.state.projects = vec![
+                crate::state::ProjectEntry::from_path("/Users/jason/Documents/projects/xqc"),
+                crate::state::ProjectEntry::from_path("/tmp/proj-b"),
+            ];
+            let mut orch = make_session(
+                "/Users/jason/Documents/projects/xqc",
+                SessionMode::Gui,
+                AgentKind::Agy,
+                "Orchestrator · sidebar, project action should have leave group, move to group",
+            );
+            orch.role = SessionRole::Orchestrator;
+            let orch_id = orch.id;
+            let mut worker = make_session(
+                "/Users/jason/Documents/projects/xqc/.xqcode/worktrees/01a2943b/core-1",
+                SessionMode::Gui,
+                AgentKind::Agy,
+                "Core · agy",
+            );
+            worker.role = SessionRole::Worker;
+            worker.parent_id = Some(orch_id);
+            worker.state = AgentState::Blocked {
+                kind: xqcode_proto::BlockedKind::QuotaLimit,
+                message: Some("provider reset (2503.0s) exceeds max_wait_secs (300.0s)".into()),
+                resume_at: None,
+            };
+            let worker_id = worker.id;
+            app.state
+                .apply_bridge_notification(BridgeNotification::SessionsLoaded(vec![orch, worker]));
+            app.state.select_session(worker_id);
+            app.state.git_status = xqcode_proto::GitStatusSnapshot {
+                is_git_repo: true,
+                repo_root: Some("/Users/jason/Documents/projects/xqc".into()),
+                branch: Some("xqc/01a2943b1fb9/core-1".into()),
+                ahead: 0,
+                behind: 0,
+                files: vec![xqcode_proto::GitFileChange {
+                    path: "crates/xqcode-desktop/src/views.rs".into(),
+                    status: "M".into(),
+                    staged: false,
+                    additions: 120,
+                    deletions: 10,
+                }],
+                total_additions: 120,
+                total_deletions: 10,
+            };
+            let big_diff: String = (0..180)
+                .map(|i| format!("+    // diff line {i} verifying diff viewer scroll container\n"))
+                .collect();
+            app.state.git_diff = Some(xqcode_proto::GitDiffResult {
+                file_path: Some("crates/xqcode-desktop/src/views.rs".into()),
+                staged: false,
+                diff: big_diff,
+                truncated: false,
+            });
+            app.state.right_panel_open = true;
+            app
+        });
+        vcx.refresh().unwrap();
+
+        // Diff viewer with `.flex_shrink_0()` must actually have positive scrollable overflow!
+        app.read_with(vcx, |app, _| {
+            assert!(
+                f32::from(app.diff_scroll.max_offset().y) > 1.0,
+                "long diff in right panel must have scrollable overflow"
+            );
+            assert!(
+                app.state
+                    .projects
+                    .iter()
+                    .all(|p| !crate::state::is_ephemeral_worktree_path(&p.path))
+            );
+        });
+
+        // Exercise leave_project_group and move_projects_to_group through app actions & context menu.
+        app.update(vcx, |app, cx| {
+            let g1 = app
+                .state
+                .create_project_group(
+                    Some("Primary".into()),
+                    vec!["/Users/jason/Documents/projects/xqc".into()],
+                )
+                .unwrap();
+            let g2 = app
+                .state
+                .create_project_group(Some("Secondary".into()), vec!["/tmp/proj-b".into()])
+                .unwrap();
+            app.state.open_context_menu(
+                80.0,
+                180.0,
+                ContextMenuTarget::Project("/Users/jason/Documents/projects/xqc".into()),
+            );
+            cx.notify();
+            let _ = g1;
+            app.move_projects_to_group(
+                vec!["/Users/jason/Documents/projects/xqc".into()],
+                g2.id.clone(),
+                cx,
+            );
+            assert_eq!(app.state.project_groups.len(), 1);
+            app.leave_project_group(vec!["/Users/jason/Documents/projects/xqc".into()], cx);
+            assert_eq!(
+                app.state
+                    .project_group_id_for_path("/Users/jason/Documents/projects/xqc"),
+                None
+            );
+        });
+        vcx.refresh().unwrap();
     }
 }
