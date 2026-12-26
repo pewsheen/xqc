@@ -678,12 +678,34 @@ pub(crate) fn spawn_adapter_process(
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
 
-    cmd.spawn().map_err(|err| {
-        anyhow::anyhow!(
-            "failed to spawn `{binary}` (resolved: `{}`): {err}",
-            resolved_binary.display()
-        )
-    })
+    // On Linux, concurrent `fork()` + `execve()` in multi-threaded processes can transiently
+    // fail with `ETXTBSY` (errno 26, `ExecutableFileBusy`) when another thread briefly
+    // inherited a writable FD to a newly written script/binary before its child called `execve()`.
+    // Retrying with a tiny bounded backoff resolves this race cleanly.
+    const ETXTBSY_RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80, 120];
+    let mut attempt = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if is_text_file_busy(&err) && attempt < ETXTBSY_RETRY_DELAYS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    ETXTBSY_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "failed to spawn `{binary}` (resolved: `{}`): {err}",
+                    resolved_binary.display()
+                ));
+            }
+        }
+    }
+}
+
+fn is_text_file_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy
+        || (cfg!(unix) && err.raw_os_error() == Some(26))
 }
 
 /// Maximum bytes read for a single line from an adapter child process (4 MiB).
@@ -1003,5 +1025,43 @@ mod tests {
             rendered
         );
         assert_eq!(prompt_with_attachment_refs("plain", &[]), "plain");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spawn_adapter_process_handles_concurrent_script_writes_without_etxtbsy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let mut tasks = Vec::new();
+
+        for idx in 0..16usize {
+            let dir_path = dir_path.clone();
+            tasks.push(tokio::spawn(async move {
+                let script = dir_path.join(format!("fake-worker-{idx}.sh"));
+                std::fs::write(&script, format!("#!/bin/sh\necho ok-{idx}\n")).unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+                let req = AdapterRunRequest {
+                    session_id: xqcode_proto::new_id(),
+                    workspace_path: dir_path.display().to_string(),
+                    prompt: String::new(),
+                    model: None,
+                    resume_token: None,
+                    attachments: Vec::new(),
+                    extra_env: Vec::new(),
+                };
+                let child = spawn_adapter_process(&script.display().to_string(), &[], &req, false)
+                    .expect("spawn_adapter_process must survive concurrent ETXTBSY races");
+                let out = child.wait_with_output().await.unwrap();
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("ok-{idx}"));
+            }));
+        }
+
+        for t in tasks {
+            t.await.unwrap();
+        }
     }
 }
