@@ -156,6 +156,8 @@ struct DoctorArgs {
 enum DaemonCommand {
     /// Start xqcd detached in the background and wait for ping
     Start(DaemonStartArgs),
+    /// Gracefully stop the running xqcd daemon
+    Stop(ShutdownArgs),
 }
 
 #[derive(Debug, Args)]
@@ -474,6 +476,11 @@ enum ProjectCommand {
     /// Remove a registered workspace project
     #[command(alias = "rm")]
     Remove(ProjectRemoveArgs),
+    /// Pivot or update a project's direction and optionally redirect active workers
+    #[command(alias = "pivot")]
+    Steer(ProjectSteerArgs),
+    /// Run an empirical verification check against a project workspace
+    Verify(ProjectVerifyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -484,12 +491,56 @@ struct ProjectAddArgs {
     /// Optional display name for the project
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
+
+    /// Create the directory on disk if it does not exist
+    #[arg(long)]
+    create_dir: bool,
+
+    /// Initialize a git repository if `.git` is missing
+    #[arg(long)]
+    git_init: bool,
+
+    /// Optional initial mission/goal for the project
+    #[arg(long, value_name = "GOAL")]
+    goal: Option<String>,
 }
 
 #[derive(Debug, Args)]
 struct ProjectRemoveArgs {
     /// Workspace directory path to remove
     path: String,
+}
+
+#[derive(Debug, Args)]
+struct ProjectSteerArgs {
+    /// Workspace directory path of the project
+    path: String,
+
+    /// New project direction or objective
+    #[arg(required = true, num_args = 1..)]
+    direction: Vec<String>,
+
+    /// Cancel and roll back active swarms running in this project
+    #[arg(long)]
+    abort_swarms: bool,
+
+    /// Do not broadcast the updated direction to active project threads
+    #[arg(long)]
+    no_redirect: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProjectVerifyArgs {
+    /// Workspace directory path of the project
+    path: String,
+
+    /// Optional shell verification command (auto-detected if omitted)
+    #[arg(long = "cmd", value_name = "CMD")]
+    cmd: Option<String>,
+
+    /// Maximum seconds to allow verification to run (default: 120)
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -1267,7 +1318,27 @@ async fn main() -> Result<()> {
     let mut client = connect_client(&cli).await?;
 
     match cli.command {
-        Command::Daemon { .. } | Command::Mcp | Command::Doctor(_) => unreachable!("handled above"),
+        Command::Daemon {
+            action: DaemonCommand::Start(_),
+        }
+        | Command::Mcp
+        | Command::Doctor(_) => unreachable!("handled above"),
+        Command::Daemon {
+            action: DaemonCommand::Stop(args),
+        } => {
+            let data = client
+                .call(DaemonRequest::Shutdown {
+                    clear_sessions: args.clear,
+                })
+                .await?;
+            if cli.json {
+                print_json(&data)?;
+            } else if args.clear {
+                println!("Shutting down xqcd daemon (clearing sessions).");
+            } else {
+                println!("Shutting down xqcd daemon.");
+            }
+        }
         Command::Ping => {
             let data = client.call(DaemonRequest::Ping).await?;
             if cli.json {
@@ -1936,12 +2007,14 @@ async fn main() -> Result<()> {
                             .map(|p| {
                                 vec![
                                     p.name.clone(),
+                                    p.verification_status.badge_label().to_string(),
+                                    p.goal.clone().unwrap_or_else(|| "-".to_string()),
                                     p.path.clone(),
                                     p.updated_at.format("%Y-%m-%d %H:%M:%S").to_string(),
                                 ]
                             })
                             .collect();
-                        print_table(&["NAME", "PATH", "UPDATED"], &rows);
+                        print_table(&["NAME", "VERIFY", "GOAL", "PATH", "UPDATED"], &rows);
                     }
                 }
             }
@@ -1950,6 +2023,9 @@ async fn main() -> Result<()> {
                     .call(DaemonRequest::AddProject {
                         path: args.path.clone(),
                         name: args.name,
+                        create_dir: args.create_dir,
+                        git_init: args.git_init,
+                        goal: args.goal,
                     })
                     .await?;
                 if cli.json {
@@ -1970,6 +2046,63 @@ async fn main() -> Result<()> {
                     print_json(&data)?;
                 } else {
                     println!("Removed project {}", args.path);
+                }
+            }
+            ProjectCommand::Steer(args) => {
+                let direction = args.direction.join(" ");
+                let data = client
+                    .call(DaemonRequest::SteerProject {
+                        path: args.path.clone(),
+                        direction: direction.clone(),
+                        abort_active_swarms: args.abort_swarms,
+                        redirect_workers: !args.no_redirect,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let redirected = data["redirected_sessions"]
+                        .as_array()
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let aborted = data["aborted_swarms"]
+                        .as_array()
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    println!(
+                        "Steered project {} -> {:?} (redirected {} worker(s), aborted {} swarm(s)).",
+                        args.path, direction, redirected, aborted
+                    );
+                }
+            }
+            ProjectCommand::Verify(args) => {
+                let data = client
+                    .call(DaemonRequest::VerifyProject {
+                        path: args.path.clone(),
+                        command: args.cmd,
+                        timeout_secs: args.timeout,
+                    })
+                    .await?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    let passed = data["check"]["passed"].as_bool().unwrap_or(false);
+                    let exit_code = data["check"]["exit_code"]
+                        .as_i64()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".to_string());
+                    let duration_ms = data["check"]["duration_ms"].as_u64().unwrap_or(0);
+                    let cmd = data["check"]["command"].as_str().unwrap_or("");
+                    let verdict = if passed { "PROVEN ✓" } else { "FAILED ✗" };
+                    println!(
+                        "[{verdict}] `{cmd}` (exit {exit_code}, {duration_ms}ms) in {}",
+                        args.path
+                    );
+                    if let Some(summary) = data["check"]["summary"].as_str()
+                        && !summary.trim().is_empty()
+                    {
+                        println!("{summary}");
+                    }
                 }
             }
         },

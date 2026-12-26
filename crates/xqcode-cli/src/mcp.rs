@@ -649,7 +649,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "xqcode_create_project",
-            "description": "Register and open a workspace project directory in xQcode.",
+            "description": "Register and open a workspace project directory in xQcode (optionally creating the directory on disk, running git init, and setting an initial goal).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -660,6 +660,18 @@ pub fn tool_definitions() -> Vec<Value> {
                     "name": {
                         "type": "string",
                         "description": "Optional display name for the project."
+                    },
+                    "create_dir": {
+                        "type": "boolean",
+                        "description": "If true, create the directory on disk if it does not yet exist."
+                    },
+                    "git_init": {
+                        "type": "boolean",
+                        "description": "If true, initialize a git repository if `.git` is missing."
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Optional initial mission or direction for this project."
                     }
                 },
                 "required": ["path"],
@@ -675,6 +687,57 @@ pub fn tool_definitions() -> Vec<Value> {
                     "path": {
                         "type": "string",
                         "description": "Filesystem path of the project to remove."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_steer_project",
+            "description": "Pivot or update a project's direction in one step: updates its goal, invalidates stale verification proofs, optionally rolls back active swarms, and broadcasts the new direction to active project workers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Filesystem path of the project to steer."
+                    },
+                    "direction": {
+                        "type": "string",
+                        "description": "New project objective or direction pivot."
+                    },
+                    "abort_active_swarms": {
+                        "type": "boolean",
+                        "description": "If true, cancel and roll back any active swarms running in this project."
+                    },
+                    "redirect_workers": {
+                        "type": "boolean",
+                        "description": "If true (default), notify all active GUI threads in this project of the new direction."
+                    }
+                },
+                "required": ["path", "direction"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "xqcode_verify_project",
+            "description": "Empirically verify a project by executing a real test/check command (or auto-detected project test runner) in its workspace, recording exit code, duration, and output proof on the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Filesystem path of the project workspace to verify."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Optional shell command to run (auto-detects cargo test / npm test / pytest / go test / make test if omitted)."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum seconds to allow the verification command to run (default: 120)."
                     }
                 },
                 "required": ["path"],
@@ -1621,14 +1684,50 @@ impl<B: DaemonBackend> McpServer<B> {
             "xqcode_create_project" => {
                 let path = required_non_empty_str(args, "path")?;
                 let name = optional_str(args, "name")?;
+                let create_dir = optional_bool(args, "create_dir")?.unwrap_or(false);
+                let git_init = optional_bool(args, "git_init")?.unwrap_or(false);
+                let goal = optional_str(args, "goal")?;
                 self.backend
-                    .call(DaemonRequest::AddProject { path, name })
+                    .call(DaemonRequest::AddProject {
+                        path,
+                        name,
+                        create_dir,
+                        git_init,
+                        goal,
+                    })
                     .await
             }
             "xqcode_remove_project" => {
                 let path = required_non_empty_str(args, "path")?;
                 self.backend
                     .call(DaemonRequest::RemoveProject { path })
+                    .await
+            }
+            "xqcode_steer_project" => {
+                let path = required_non_empty_str(args, "path")?;
+                let direction = required_non_empty_str(args, "direction")?;
+                let abort_active_swarms =
+                    optional_bool(args, "abort_active_swarms")?.unwrap_or(false);
+                let redirect_workers = optional_bool(args, "redirect_workers")?.unwrap_or(true);
+                self.backend
+                    .call(DaemonRequest::SteerProject {
+                        path,
+                        direction,
+                        abort_active_swarms,
+                        redirect_workers,
+                    })
+                    .await
+            }
+            "xqcode_verify_project" => {
+                let path = required_non_empty_str(args, "path")?;
+                let command = optional_str(args, "command")?;
+                let timeout_secs = optional_positive_u64(args, "timeout_secs")?;
+                self.backend
+                    .call(DaemonRequest::VerifyProject {
+                        path,
+                        command,
+                        timeout_secs,
+                    })
                     .await
             }
             "xqcode_list_threads" => self.backend.call(DaemonRequest::ListSessions).await,
@@ -2431,7 +2530,7 @@ mod tests {
         let tools = resp["result"]["tools"]
             .as_array()
             .expect("tools must be an array");
-        assert_eq!(tools.len(), 41, "expected exactly 41 MCP tools");
+        assert_eq!(tools.len(), 43, "expected exactly 43 MCP tools");
 
         let expected: HashSet<&str> = [
             "xqcode_status",
@@ -2439,6 +2538,8 @@ mod tests {
             "xqcode_list_projects",
             "xqcode_create_project",
             "xqcode_remove_project",
+            "xqcode_steer_project",
+            "xqcode_verify_project",
             "xqcode_list_threads",
             "xqcode_create_thread",
             "xqcode_kill_thread",
@@ -2838,6 +2939,9 @@ mod tests {
                 DaemonRequest::AddProject {
                     path: "/tmp/repo".to_string(),
                     name: Some("repo".to_string()),
+                    create_dir: false,
+                    git_init: false,
+                    goal: None,
                 },
                 DaemonRequest::PtyInput {
                     session_id: sid,

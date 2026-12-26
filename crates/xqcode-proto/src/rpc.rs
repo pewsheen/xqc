@@ -10,6 +10,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn default_true_rpc() -> bool {
+    true
+}
+
 /// Envelope sent from client (`xqc`, `xqcode-desktop`, mobile) to `xqcd` over NDJSON transport.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcEnvelope {
@@ -163,9 +167,30 @@ pub enum DaemonRequest {
         path: String,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        create_dir: bool,
+        #[serde(default)]
+        git_init: bool,
+        #[serde(default)]
+        goal: Option<String>,
     },
     RemoveProject {
         path: String,
+    },
+    SteerProject {
+        path: String,
+        direction: String,
+        #[serde(default)]
+        abort_active_swarms: bool,
+        #[serde(default = "default_true_rpc")]
+        redirect_workers: bool,
+    },
+    VerifyProject {
+        path: String,
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
     },
     GetOrCreateAssistant {
         #[serde(default)]

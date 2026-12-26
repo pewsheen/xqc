@@ -54,6 +54,36 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Stop a running xqcd daemon cleanly (with PID fallback if the socket is unresponsive)
+    Stop {
+        /// Unix domain socket path (defaults to ~/.xqcode/xqcd.sock or $XQCODE_SOCKET)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Also clear persisted sessions before stopping
+        #[arg(long, default_value_t = false)]
+        clear_sessions: bool,
+    },
+}
+
+fn pid_file_path(socket_path: &std::path::Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".pid");
+    PathBuf::from(os)
+}
+
+fn write_pid_file(socket_path: &std::path::Path) {
+    let pid_path = pid_file_path(socket_path);
+    if let Some(parent) = pid_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
+}
+
+fn cleanup_runtime_files(socket_path: &std::path::Path) {
+    let _ = std::fs::remove_file(socket_path);
+    let _ = std::fs::remove_file(pid_file_path(socket_path));
 }
 
 #[tokio::main]
@@ -95,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
             };
 
             let state = DaemonState::start(config).await?;
+            write_pid_file(&socket_path);
             let server_state = state.clone();
             let server_socket_path = socket_path.clone();
             let mut server_task =
@@ -103,24 +134,32 @@ async fn main() -> anyhow::Result<()> {
                 );
             let shutdown_notify = state.shutdown_notify();
 
+            let mut explicit_shutdown = false;
             tokio::select! {
                 res = &mut server_task => {
                     state.shutdown();
-                    let _ = tokio::fs::remove_file(&socket_path).await;
+                    cleanup_runtime_files(&socket_path);
                     res.context("xqcd unix server task panicked")??;
                 }
                 _ = shutdown_signal() => {
                     tracing::info!("received shutdown signal, stopping xqcd");
+                    explicit_shutdown = true;
                     state.shutdown();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
-                    let _ = tokio::fs::remove_file(&socket_path).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), server_task).await;
+                    cleanup_runtime_files(&socket_path);
                 }
                 _ = shutdown_notify.notified() => {
                     tracing::info!("received RPC shutdown notification, stopping xqcd");
+                    explicit_shutdown = true;
                     state.shutdown();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
-                    let _ = tokio::fs::remove_file(&socket_path).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), server_task).await;
+                    cleanup_runtime_files(&socket_path);
                 }
+            }
+            if explicit_shutdown {
+                // Guarantee immediate process termination so any stuck spawn_blocking probe
+                // (CLI discovery, git, PTY wait) can never leave xqcd lingering as a zombie.
+                std::process::exit(0);
             }
         }
 
@@ -140,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
             let mut stdio_task = tokio::spawn(async move { run_stdio_server(stdio_state).await });
             let shutdown_notify = state.shutdown_notify();
 
+            let mut explicit_shutdown = false;
             tokio::select! {
                 res = &mut stdio_task => {
                     state.shutdown();
@@ -147,14 +187,19 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ = shutdown_signal() => {
                     tracing::info!("received shutdown signal, stopping xqcd serve-stdio");
+                    explicit_shutdown = true;
                     state.shutdown();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdio_task).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), stdio_task).await;
                 }
                 _ = shutdown_notify.notified() => {
                     tracing::info!("received RPC shutdown notification, stopping xqcd serve-stdio");
+                    explicit_shutdown = true;
                     state.shutdown();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stdio_task).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), stdio_task).await;
                 }
+            }
+            if explicit_shutdown {
+                std::process::exit(0);
             }
         }
 
@@ -192,6 +237,71 @@ async fn main() -> anyhow::Result<()> {
                     anyhow::bail!("unexpected event frame instead of status response: {ev:?}");
                 }
             }
+        }
+
+        Commands::Stop {
+            socket,
+            clear_sessions,
+        } => {
+            let socket_path = socket.unwrap_or_else(default_socket_path);
+            let mut stopped = false;
+            if let Ok(stream) = UnixStream::connect(&socket_path).await {
+                let (reader, mut writer) = stream.into_split();
+                let req = RpcEnvelope {
+                    id: 1,
+                    request: DaemonRequest::Shutdown { clear_sessions },
+                };
+                if let Ok(mut line) = serde_json::to_string(&req) {
+                    line.push('\n');
+                    let _ = writer.write_all(line.as_bytes()).await;
+                    let _ = writer.flush().await;
+                    let mut lines = BufReader::new(reader).lines();
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+                            .await;
+                }
+                for _ in 0..30 {
+                    if !socket_path.exists() || UnixStream::connect(&socket_path).await.is_err() {
+                        stopped = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+
+            #[cfg(unix)]
+            if !stopped {
+                let pid_path = pid_file_path(&socket_path);
+                if let Ok(raw) = std::fs::read_to_string(&pid_path)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                    && pid > 1
+                {
+                    let pid_str = pid.to_string();
+                    let _ = std::process::Command::new("/bin/kill")
+                        .args(["-TERM", &pid_str])
+                        .status();
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if std::process::Command::new("/bin/kill")
+                        .args(["-0", &pid_str])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    {
+                        let _ = std::process::Command::new("/bin/kill")
+                            .args(["-KILL", &pid_str])
+                            .status();
+                    }
+                    stopped = true;
+                }
+            }
+
+            cleanup_runtime_files(&socket_path);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "stopped": stopped,
+                    "socket": socket_path,
+                })
+            );
         }
     }
 

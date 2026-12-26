@@ -887,6 +887,36 @@ fn render_sidebar_project_section(
                                     );
                                 }))
                                 .child(proj.name.clone()),
+                        )
+                        .when(
+                            proj.verification_status
+                                != xqcode_proto::VerificationStatus::Unverified,
+                            |el| {
+                                let (glyph, fg) = match proj.verification_status {
+                                    xqcode_proto::VerificationStatus::Proven => {
+                                        ("✓", theme::STATUS_DONE)
+                                    }
+                                    xqcode_proto::VerificationStatus::Verifying => {
+                                        ("◌", theme::STATUS_BLOCKED)
+                                    }
+                                    xqcode_proto::VerificationStatus::Failed => {
+                                        ("✗", theme::STATUS_ERROR)
+                                    }
+                                    xqcode_proto::VerificationStatus::Unverified => {
+                                        ("○", theme::TEXT_MUTED)
+                                    }
+                                };
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(fg))
+                                        .child(glyph),
+                                )
+                            },
                         ),
                 )
                 .child(
@@ -9078,6 +9108,10 @@ fn render_gui_session_pane(
                 .flex_col()
                 .gap_4()
                 .when(
+                    session.role == SessionRole::Assistant && !app.state.projects.is_empty(),
+                    |el| el.child(render_shepherd_projects_mission_strip(app, pk, cx)),
+                )
+                .when(
                     blocks.is_empty()
                         && streaming_reply.is_empty()
                         && streaming_thought.is_empty()
@@ -13835,6 +13869,303 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 #[allow(dead_code)]
 fn _unused_font_style_ref(_: FontStyle) {}
+
+fn render_shepherd_projects_mission_strip(
+    app: &XqcodeApp,
+    pk: u64,
+    cx: &mut Context<XqcodeApp>,
+) -> AnyElement {
+    let state = &app.state;
+    let total_projects = state.projects.len();
+    let proven_count = state
+        .projects
+        .iter()
+        .filter(|p| p.verification_status == xqcode_proto::VerificationStatus::Proven)
+        .count();
+
+    let mut cards: Vec<AnyElement> = Vec::with_capacity(total_projects);
+    for (idx, proj) in state.projects.iter().enumerate() {
+        let proj_sessions = state.sessions_for_project(&proj.path);
+        let working = proj_sessions
+            .iter()
+            .filter(|s| matches!(s.state, AgentState::Working { .. }))
+            .count();
+        let blocked = proj_sessions
+            .iter()
+            .filter(|s| matches!(s.state, AgentState::Blocked { .. }))
+            .count();
+        let done = proj_sessions
+            .iter()
+            .filter(|s| matches!(s.state, AgentState::Done { .. }))
+            .count();
+        let total = proj_sessions.len();
+
+        let (badge_text, badge_fg, badge_bg) = match proj.verification_status {
+            xqcode_proto::VerificationStatus::Proven => {
+                ("✓ PROVEN", theme::STATUS_DONE, 0x162b1c)
+            }
+            xqcode_proto::VerificationStatus::Verifying => {
+                ("◌ VERIFYING", theme::STATUS_BLOCKED, theme::BG_BLOCKED_TINT)
+            }
+            xqcode_proto::VerificationStatus::Failed => {
+                ("✗ FAILED", theme::STATUS_ERROR, theme::BG_REC_TINT)
+            }
+            xqcode_proto::VerificationStatus::Unverified => {
+                ("○ UNVERIFIED", theme::TEXT_MUTED, theme::BG_ELEVATED)
+            }
+        };
+
+        let progress_summary = if total == 0 {
+            "No active threads".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if working > 0 {
+                parts.push(format!("{working} working"));
+            }
+            if blocked > 0 {
+                parts.push(format!("{blocked} blocked"));
+            }
+            if done > 0 {
+                parts.push(format!("{done} done"));
+            }
+            if parts.is_empty() {
+                format!("{total} idle")
+            } else {
+                format!("{} · {total} threads", parts.join(" · "))
+            }
+        };
+
+        let proof_caption = proj.verification_checks.last().map(|c| {
+            let exit = c
+                .exit_code
+                .map(|code| format!("exit {code}"))
+                .unwrap_or_else(|| "timeout".to_string());
+            let cmd_preview: String = c.command.chars().take(42).collect();
+            format!("Proof: `{cmd_preview}` ({exit}, {}ms)", c.duration_ms)
+        });
+
+        let verify_path = proj.path.clone();
+        let pivot_name = proj.name.clone();
+        let pivot_path = proj.path.clone();
+        let open_path = proj.path.clone();
+        let first_session_id = proj_sessions.first().map(|s| s.id);
+        let initial = proj
+            .name
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "P".to_string());
+        let avatar_bg = theme::project_avatar_color(&proj.name);
+        let card_key = pk.wrapping_mul(1009).wrapping_add(idx as u64);
+
+        cards.push(
+            div()
+                .id(("shepherd-proj-card", card_key))
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(avatar_bg))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(initial),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(proj.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(badge_bg))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(badge_fg))
+                                        .child(badge_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("shepherd-proj-verify", card_key))
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(theme::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .hover(|s| {
+                                            s.border_color(rgb(theme::STATUS_DONE))
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.verify_project(verify_path.clone(), None, cx);
+                                        }))
+                                        .child("Verify"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("shepherd-proj-pivot", card_key))
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(theme::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .hover(|s| {
+                                            s.border_color(rgb(theme::ACCENT_ASSISTANT))
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.prefill_shepherd_pivot(
+                                                pivot_name.clone(),
+                                                pivot_path.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Pivot"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("shepherd-proj-open", card_key))
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(theme::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .hover(|s| {
+                                            s.border_color(rgb(theme::ACCENT_BLUE))
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(sid) = first_session_id {
+                                                this.select_session(sid, cx);
+                                            } else {
+                                                this.select_project(open_path.clone(), cx);
+                                            }
+                                        }))
+                                        .child("Open"),
+                                ),
+                        ),
+                )
+                .when_some(proj.goal.clone(), |el, goal| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .truncate()
+                            .child(format!("Goal: {goal}")),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(div().truncate().child(progress_summary))
+                        .when_some(proof_caption, |el, caption| {
+                            el.child(div().truncate().child(caption))
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .id(("shepherd-projects-strip", pk))
+        .w_full()
+        .p_3()
+        .rounded(px(10.))
+        .bg(rgb(theme::BG_CHROME))
+        .border_1()
+        .border_color(rgb(theme::BORDER_ASSISTANT))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ACCENT_ASSISTANT))
+                        .child(format!(
+                            "SHEPHERD MISSION BOARD · {total_projects} PROJECTS · {proven_count} PROVEN"
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Delegated workers stay in project threads"),
+                ),
+        )
+        .children(cards)
+        .into_any_element()
+}
 
 #[cfg(test)]
 mod tests {

@@ -31,7 +31,7 @@ use xqcode_proto::{
     OverlayContext, OverlayHookPoint, OverlayVerdict, PendingInteraction, ProjectRecord,
     ProviderUsageLimitsConfig, ProviderUsageSnapshot, ProviderUsageWindow, RemoteHostConfig,
     SessionId, SessionInfo, SessionMode, SessionRole, SwarmPattern, SwarmRun, UsageTelemetry,
-    WorkerSpec, WorkerState, new_id,
+    VerificationCheck, VerificationStatus, WorkerSpec, WorkerState, new_id,
 };
 
 use crate::mobile_http::MobileHttpServer;
@@ -1029,7 +1029,16 @@ impl DaemonState {
             } => self.create_meeting(orchestrator_id, topic).await,
 
             DaemonRequest::Shutdown { clear_sessions } => {
-                // Abort all active turns and kill all PTYs synchronously before responding.
+                // Cancel all pending interaction brokers, abort active turns, and kill all PTYs synchronously.
+                let brokers: Vec<Arc<InteractionBroker>> = self
+                    .pending_interactions
+                    .lock()
+                    .drain()
+                    .map(|(_, (_, b))| b)
+                    .collect();
+                for broker in brokers {
+                    broker.cancel_all();
+                }
                 let handles: Vec<AbortHandle> = self
                     .active_turns
                     .lock()
@@ -1042,6 +1051,7 @@ impl DaemonState {
                 let pty = self.pty.clone();
                 let _ = tokio::task::spawn_blocking(move || pty.kill_all()).await;
                 self.artifact_server.shutdown();
+                self.mobile_http.shutdown();
 
                 if clear_sessions {
                     self.ledger.clear_all_sessions()?;
@@ -1087,9 +1097,31 @@ impl DaemonState {
                 Ok(serde_json::to_value(projects)?)
             }
 
-            DaemonRequest::AddProject { path, name } => self.add_project(path, name),
+            DaemonRequest::AddProject {
+                path,
+                name,
+                create_dir,
+                git_init,
+                goal,
+            } => self.add_project(path, name, create_dir, git_init, goal),
 
             DaemonRequest::RemoveProject { path } => self.remove_project(path),
+
+            DaemonRequest::SteerProject {
+                path,
+                direction,
+                abort_active_swarms,
+                redirect_workers,
+            } => {
+                self.steer_project(path, direction, abort_active_swarms, redirect_workers)
+                    .await
+            }
+
+            DaemonRequest::VerifyProject {
+                path,
+                command,
+                timeout_secs,
+            } => self.verify_project(path, command, timeout_secs).await,
 
             DaemonRequest::GetOrCreateAssistant {
                 workspace_path,
@@ -5697,14 +5729,32 @@ impl DaemonState {
         &self,
         path: String,
         name: Option<String>,
+        create_dir: bool,
+        git_init: bool,
+        goal: Option<String>,
     ) -> Result<serde_json::Value, RpcError> {
         let normalized_raw = normalize_project_path(&path)?;
         let normalized = canonical_project_root(&normalized_raw);
+        let dir_path = Path::new(&normalized);
+        if create_dir && !dir_path.exists() {
+            std::fs::create_dir_all(dir_path).map_err(|err| {
+                RpcError::internal(format!(
+                    "failed creating project directory '{}': {err}",
+                    dir_path.display()
+                ))
+            })?;
+        }
+        if git_init && dir_path.is_dir() && !dir_path.join(".git").exists() {
+            let _ = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir_path)
+                .status();
+        }
         let resolved_name = name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                Path::new(&normalized)
+                dir_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(ToString::to_string)
@@ -5713,19 +5763,31 @@ impl DaemonState {
             });
 
         let now = Utc::now();
-        let created_at = self
+        let existing = self
             .ledger
             .list_projects()?
             .into_iter()
-            .find(|p| p.path == normalized)
-            .map(|p| p.created_at)
-            .unwrap_or(now);
+            .find(|p| p.path == normalized);
+
+        let cleaned_goal = goal
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
 
         let record = ProjectRecord {
             path: normalized,
             name: resolved_name,
-            created_at,
+            created_at: existing.as_ref().map(|p| p.created_at).unwrap_or(now),
             updated_at: now,
+            goal: cleaned_goal.or_else(|| existing.as_ref().and_then(|p| p.goal.clone())),
+            verification_status: existing
+                .as_ref()
+                .map(|p| p.verification_status)
+                .unwrap_or_default(),
+            verification_checks: existing
+                .as_ref()
+                .map(|p| p.verification_checks.clone())
+                .unwrap_or_default(),
+            last_verified_at: existing.as_ref().and_then(|p| p.last_verified_at),
         };
         self.ledger.upsert_project(&record)?;
         let projects = self.ledger.list_projects()?;
@@ -5747,6 +5809,267 @@ impl DaemonState {
         });
         Ok(serde_json::json!({
             "removed": removed,
+            "projects": projects,
+        }))
+    }
+
+    async fn steer_project(
+        self: &Arc<Self>,
+        path: String,
+        direction: String,
+        abort_active_swarms: bool,
+        redirect_workers: bool,
+    ) -> Result<serde_json::Value, RpcError> {
+        let normalized_raw = normalize_project_path(&path)?;
+        let normalized = canonical_project_root(&normalized_raw);
+        let cleaned_direction = direction.trim().to_string();
+        if cleaned_direction.is_empty() {
+            return Err(RpcError::invalid(
+                "steer direction cannot be empty".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let existing = self
+            .ledger
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.path == normalized);
+
+        let mut record = match existing {
+            Some(mut proj) => {
+                proj.goal = Some(cleaned_direction.clone());
+                proj.updated_at = now;
+                // A direction pivot invalidates prior empirical "Proven" status until re-verified.
+                if proj.verification_status == VerificationStatus::Proven {
+                    proj.verification_status = VerificationStatus::Unverified;
+                }
+                proj
+            }
+            None => {
+                let name = Path::new(&normalized)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| normalized.clone());
+                ProjectRecord {
+                    path: normalized.clone(),
+                    name,
+                    created_at: now,
+                    updated_at: now,
+                    goal: Some(cleaned_direction.clone()),
+                    verification_status: VerificationStatus::Unverified,
+                    verification_checks: Vec::new(),
+                    last_verified_at: None,
+                }
+            }
+        };
+
+        self.ledger.upsert_project(&record)?;
+        let projects = self.ledger.list_projects()?;
+        let _ = self.events_tx.send(DaemonEvent::ProjectsUpdated {
+            projects: projects.clone(),
+        });
+
+        let mut aborted_swarms: Vec<xqcode_proto::SwarmId> = Vec::new();
+        if abort_active_swarms {
+            let swarms = self.ledger.list_swarms()?;
+            for sw in swarms {
+                let sw_root = canonical_project_root(sw.workspace_path.trim_end_matches(['/', '\\']));
+                let is_active = sw
+                    .workers
+                    .iter()
+                    .any(|w| matches!(w.state, WorkerState::Queued | WorkerState::Running));
+                if sw_root == normalized && is_active && self.overcooked_rollback(sw.id).await.is_ok()
+                {
+                    aborted_swarms.push(sw.id);
+                }
+            }
+        }
+
+        let mut redirected_sessions: Vec<SessionId> = Vec::new();
+        if redirect_workers {
+            let pivot_prompt = format!(
+                "[DIRECTION PIVOT · PROJECT: {}]\nUpdated project objective:\n{}\n\n\
+                 Re-align your current work to this direction and summarize the adjusted plan concisely.",
+                record.name, cleaned_direction
+            );
+            if let Ok(broadcast_val) = self
+                .broadcast_prompt(pivot_prompt, Some(normalized.clone()), None)
+                .await
+                && let Some(arr) = broadcast_val
+                    .get("dispatched_session_ids")
+                    .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && let Ok(sid) = uuid::Uuid::parse_str(s)
+                    {
+                        redirected_sessions.push(sid);
+                    }
+                }
+            }
+        }
+
+        record.updated_at = Utc::now();
+        self.ledger.upsert_project(&record)?;
+        let projects = self.ledger.list_projects()?;
+        let _ = self.events_tx.send(DaemonEvent::ProjectsUpdated {
+            projects: projects.clone(),
+        });
+
+        Ok(serde_json::json!({
+            "project": record,
+            "aborted_swarms": aborted_swarms,
+            "redirected_sessions": redirected_sessions,
+            "projects": projects,
+        }))
+    }
+
+    async fn verify_project(
+        self: &Arc<Self>,
+        path: String,
+        command: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<serde_json::Value, RpcError> {
+        let normalized_raw = normalize_project_path(&path)?;
+        let normalized = canonical_project_root(&normalized_raw);
+        let workspace = PathBuf::from(&normalized);
+        if !workspace.is_dir() {
+            return Err(RpcError::invalid(format!(
+                "project directory '{}' does not exist",
+                workspace.display()
+            )));
+        }
+
+        let cmd = command
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .or_else(|| detect_verification_command(&workspace))
+            .ok_or_else(|| {
+                RpcError::invalid(format!(
+                    "no verification command supplied and none could be auto-detected in '{}'",
+                    workspace.display()
+                ))
+            })?;
+
+        let now = Utc::now();
+        let existing = self
+            .ledger
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.path == normalized);
+
+        let mut record = match existing {
+            Some(mut proj) => {
+                proj.verification_status = VerificationStatus::Verifying;
+                proj.updated_at = now;
+                proj
+            }
+            None => {
+                let name = workspace
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| normalized.clone());
+                ProjectRecord {
+                    path: normalized.clone(),
+                    name,
+                    created_at: now,
+                    updated_at: now,
+                    goal: None,
+                    verification_status: VerificationStatus::Verifying,
+                    verification_checks: Vec::new(),
+                    last_verified_at: None,
+                }
+            }
+        };
+
+        self.ledger.upsert_project(&record)?;
+        let verifying_projects = self.ledger.list_projects()?;
+        let _ = self.events_tx.send(DaemonEvent::ProjectsUpdated {
+            projects: verifying_projects,
+        });
+
+        let timeout = Duration::from_secs(timeout_secs.unwrap_or(120).clamp(1, 600));
+        let started = std::time::Instant::now();
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .current_dir(&workspace)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| {
+                RpcError::internal(format!("failed spawning verification command '{cmd}': {err}"))
+            })?;
+
+        let (passed, exit_code, raw_summary) =
+            match tokio::time::timeout(timeout, child.wait_with_output()).await {
+                Ok(Ok(output)) => {
+                    let code = output.status.code();
+                    let ok = output.status.success();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+                        (false, true) => stdout.trim().to_string(),
+                        (true, false) => stderr.trim().to_string(),
+                        (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+                        (true, true) => {
+                            if ok {
+                                "passed (no output)".to_string()
+                            } else {
+                                "failed (no output)".to_string()
+                            }
+                        }
+                    };
+                    (ok, code, combined)
+                }
+                Ok(Err(err)) => (false, None, format!("verification execution error: {err}")),
+                Err(_) => (
+                    false,
+                    None,
+                    format!("verification timed out after {}s", timeout.as_secs()),
+                ),
+            };
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let summary = tail_summary(&raw_summary, 1600);
+        let checked_at = Utc::now();
+        let check = VerificationCheck {
+            command: cmd,
+            passed,
+            exit_code,
+            duration_ms,
+            summary,
+            checked_at,
+        };
+
+        record.verification_status = if passed {
+            VerificationStatus::Proven
+        } else {
+            VerificationStatus::Failed
+        };
+        record.last_verified_at = Some(checked_at);
+        record.updated_at = checked_at;
+        record.verification_checks.push(check.clone());
+        if record.verification_checks.len() > 10 {
+            let excess = record.verification_checks.len() - 10;
+            record.verification_checks.drain(0..excess);
+        }
+
+        self.ledger.upsert_project(&record)?;
+        let projects = self.ledger.list_projects()?;
+        let _ = self.events_tx.send(DaemonEvent::ProjectsUpdated {
+            projects: projects.clone(),
+        });
+
+        Ok(serde_json::json!({
+            "project": record,
+            "check": check,
             "projects": projects,
         }))
     }
@@ -7410,6 +7733,36 @@ fn canonical_project_root(path: &str) -> String {
     path.to_string()
 }
 
+fn detect_verification_command(workspace: &Path) -> Option<String> {
+    if workspace.join("Cargo.toml").is_file() {
+        return Some("cargo test".to_string());
+    }
+    if workspace.join("package.json").is_file() {
+        return Some("npm test".to_string());
+    }
+    if workspace.join("pyproject.toml").is_file() || workspace.join("pytest.ini").is_file() {
+        return Some("pytest".to_string());
+    }
+    if workspace.join("go.mod").is_file() {
+        return Some("go test ./...".to_string());
+    }
+    if workspace.join("Makefile").is_file() {
+        return Some("make test".to_string());
+    }
+    None
+}
+
+fn tail_summary(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let skip = count.saturating_sub(max_chars);
+    let tail: String = trimmed.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
 fn normalize_project_path(raw: &str) -> Result<String, RpcError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -8703,6 +9056,9 @@ mod tests {
                 .handle_request(DaemonRequest::AddProject {
                     path: bad.into(),
                     name: None,
+                    create_dir: false,
+                    git_init: false,
+                    goal: None,
                 })
                 .await;
             assert!(
@@ -8716,6 +9072,9 @@ mod tests {
             .handle_request(DaemonRequest::AddProject {
                 path: "/tmp/workspace/alpha///".into(),
                 name: None,
+                create_dir: false,
+                git_init: false,
+                goal: None,
             })
             .await;
         let DaemonResponse::Ok { data: d1 } = add1 else {
@@ -8738,6 +9097,9 @@ mod tests {
             .handle_request(DaemonRequest::AddProject {
                 path: "/tmp/workspace/beta".into(),
                 name: Some("Beta Service".into()),
+                create_dir: false,
+                git_init: false,
+                goal: None,
             })
             .await;
         let DaemonResponse::Ok { data: d2 } = add2 else {
@@ -8800,6 +9162,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_create_dir_steer_pivot_and_empirical_verification_gate() {
+        let tmp = TempDir::new().unwrap();
+        let new_proj = tmp.path().join("trading_bot");
+        let ws = new_proj.display().to_string();
+
+        let state = test_state(tmp.path(), PathBuf::from(":memory:")).await;
+
+        // 1) AddProject with create_dir + git_init + initial goal creates the workspace on disk.
+        let add_resp = state
+            .handle_request(DaemonRequest::AddProject {
+                path: ws.clone(),
+                name: Some("Trading Bot".into()),
+                create_dir: true,
+                git_init: true,
+                goal: Some("Build v1 orderbook".into()),
+            })
+            .await;
+        let DaemonResponse::Ok { data: add_data } = add_resp else {
+            panic!("AddProject failed: {add_resp:?}");
+        };
+        let p: ProjectRecord = serde_json::from_value(add_data["project"].clone()).unwrap();
+        assert!(new_proj.is_dir(), "create_dir should create workspace");
+        assert!(new_proj.join(".git").exists(), "git_init should initialize git repo");
+        assert_eq!(p.goal.as_deref(), Some("Build v1 orderbook"));
+        assert_eq!(p.verification_status, VerificationStatus::Unverified);
+
+        // 2) VerifyProject with a passing command marks the project PROVEN with real proof.
+        let pass_resp = state
+            .handle_request(DaemonRequest::VerifyProject {
+                path: ws.clone(),
+                command: Some("echo ALL_INVARIANTS_PROVEN".into()),
+                timeout_secs: Some(15),
+            })
+            .await;
+        let DaemonResponse::Ok { data: pass_data } = pass_resp else {
+            panic!("VerifyProject pass failed: {pass_resp:?}");
+        };
+        let p_proven: ProjectRecord = serde_json::from_value(pass_data["project"].clone()).unwrap();
+        assert_eq!(p_proven.verification_status, VerificationStatus::Proven);
+        assert_eq!(p_proven.verification_checks.len(), 1);
+        assert!(p_proven.verification_checks[0].passed);
+        assert_eq!(p_proven.verification_checks[0].exit_code, Some(0));
+        assert!(p_proven.verification_checks[0].summary.contains("ALL_INVARIANTS_PROVEN"));
+
+        // 3) Spawn a worker thread in the project, then SteerProject pivots direction,
+        //    invalidates stale Proven -> Unverified, and redirects the worker!
+        let worker_resp = state
+            .handle_request(DaemonRequest::CreateSession {
+                label: Some("worker-1".into()),
+                workspace_path: ws.clone(),
+                mode: SessionMode::Gui,
+                agent: AgentKind::Mock,
+                model: None,
+                command: None,
+                parent_id: None,
+                die_with_parent: false,
+                quota_policy: QuotaPolicy::WaitAndRetry,
+                cols: None,
+                rows: None,
+            })
+            .await;
+        let DaemonResponse::Ok { data: w_data } = worker_resp else {
+            panic!("create worker failed: {worker_resp:?}");
+        };
+        let worker: SessionInfo = serde_json::from_value(w_data).unwrap();
+
+        let steer_resp = state
+            .handle_request(DaemonRequest::SteerProject {
+                path: ws.clone(),
+                direction: "Pivot to zero-copy lock-free matching engine".into(),
+                abort_active_swarms: false,
+                redirect_workers: true,
+            })
+            .await;
+        let DaemonResponse::Ok { data: steer_data } = steer_resp else {
+            panic!("SteerProject failed: {steer_resp:?}");
+        };
+        let p_steered: ProjectRecord = serde_json::from_value(steer_data["project"].clone()).unwrap();
+        assert_eq!(
+            p_steered.goal.as_deref(),
+            Some("Pivot to zero-copy lock-free matching engine")
+        );
+        assert_eq!(
+            p_steered.verification_status,
+            VerificationStatus::Unverified,
+            "direction pivot must invalidate prior Proven status"
+        );
+        let redirected = steer_data["redirected_sessions"].as_array().unwrap();
+        assert_eq!(redirected.len(), 1);
+        assert_eq!(redirected[0].as_str(), Some(worker.id.to_string().as_str()));
+
+        // 4) VerifyProject with a failing command marks the project FAILED with exit code.
+        let fail_resp = state
+            .handle_request(DaemonRequest::VerifyProject {
+                path: ws.clone(),
+                command: Some("echo BROKEN_INVARIANT && exit 2".into()),
+                timeout_secs: Some(15),
+            })
+            .await;
+        let DaemonResponse::Ok { data: fail_data } = fail_resp else {
+            panic!("VerifyProject fail call errored: {fail_resp:?}");
+        };
+        let p_failed: ProjectRecord = serde_json::from_value(fail_data["project"].clone()).unwrap();
+        assert_eq!(p_failed.verification_status, VerificationStatus::Failed);
+        assert_eq!(p_failed.verification_checks.len(), 2);
+        assert!(!p_failed.verification_checks[1].passed);
+        assert_eq!(p_failed.verification_checks[1].exit_code, Some(2));
+        assert!(p_failed.verification_checks[1].summary.contains("BROKEN_INVARIANT"));
+
+        state.shutdown();
+    }
+
+    #[tokio::test]
     async fn assistant_shepherd_singleton_and_cross_project_context() {
         let tmp = TempDir::new().unwrap();
         let proj_a = tmp.path().join("proj-a");
@@ -8817,6 +9292,9 @@ mod tests {
                 .handle_request(DaemonRequest::AddProject {
                     path: ws_a.clone(),
                     name: Some("Project Alpha".into()),
+                    create_dir: false,
+                    git_init: false,
+                    goal: None,
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -8826,6 +9304,9 @@ mod tests {
                 .handle_request(DaemonRequest::AddProject {
                     path: ws_b.clone(),
                     name: Some("Project Beta".into()),
+                    create_dir: false,
+                    git_init: false,
+                    goal: None,
                 })
                 .await,
             DaemonResponse::Ok { .. }

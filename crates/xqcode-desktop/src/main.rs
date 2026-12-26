@@ -4,16 +4,20 @@ use gpui::{
     WindowHandle, WindowOptions, actions, point, prelude::*, px, size,
 };
 use gpui_platform::application;
+use std::sync::atomic::{AtomicBool, Ordering};
 use xqcode_desktop::{
     XqcodeApp,
     state::{SettingsTab, SplitAxis},
     tray::{self, TrayCommand, TrayHandle},
 };
 
+static QUIT_INITIATED: AtomicBool = AtomicBool::new(false);
+
 actions!(
     xqcode,
     [
         OpenSettings,
+        OpenShepherd,
         CloseWindow,
         Quit,
         QuitCompletely,
@@ -29,7 +33,7 @@ actions!(
     ]
 );
 
-struct GlobalTray(#[allow(dead_code)] TrayHandle);
+struct GlobalTray(Option<TrayHandle>);
 impl Global for GlobalTray {}
 
 struct GlobalMainWindow(Option<WindowHandle<XqcodeApp>>);
@@ -117,7 +121,7 @@ fn open_or_focus_main_window(cx: &mut App, open_settings_after: bool) {
                         }
                     }
                     if should_quit {
-                        cx.update(|cx| cx.quit());
+                        cx.update(|cx| perform_strict_quit(cx, false));
                         break;
                     }
                 }
@@ -156,11 +160,65 @@ fn stop_local_daemon() {
         let _ = std::process::Command::new("/usr/bin/pkill")
             .args(["-TERM", "-x", "xqcd"])
             .status();
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        std::thread::sleep(std::time::Duration::from_millis(180));
         if sock.exists() {
+            let _ = std::process::Command::new("/usr/bin/pkill")
+                .args(["-KILL", "-x", "xqcd"])
+                .status();
             let _ = std::fs::remove_file(&sock);
+            let _ = std::fs::remove_file(xqcode_desktop::daemon_bridge::pid_file_for_socket(&sock));
         }
     }
+}
+
+/// Strictly terminates the desktop application (and optionally the local `xqcd` daemon).
+/// Removes the macOS menu bar tray item immediately, stops background daemon-bridge loops,
+/// closes all windows, calls `cx.quit()`, and arms a detached watchdog so the process can
+/// never linger as an unclosable background app.
+fn perform_strict_quit(cx: &mut App, stop_daemon: bool) {
+    if QUIT_INITIATED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    xqcode_desktop::daemon_bridge::mark_app_quitting();
+
+    if cx.has_global::<GlobalTray>()
+        && let Some(mut handle) = cx.global_mut::<GlobalTray>().0.take()
+    {
+        handle.teardown();
+    }
+
+    if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+        let _ = handle.update(cx, |app, _, _| {
+            app.shutdown_bridge_now();
+        });
+    }
+
+    if stop_daemon {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            stop_local_daemon();
+            let _ = done_tx.send(());
+        });
+        let _ = done_rx.recv_timeout(std::time::Duration::from_millis(2200));
+    }
+
+    // Close all open GPUI windows before requesting platform quit.
+    let windows: Vec<_> = cx.windows().into_iter().collect();
+    for window in windows {
+        let _ = window.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+
+    // Hard-exit watchdog guarantees the process strictly terminates even if a platform
+    // runloop or background thread resists shutdown.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::process::exit(0);
+    });
+
+    cx.quit();
 }
 
 fn main() {
@@ -173,7 +231,9 @@ fn main() {
 
     let app = application().with_assets(xqcode_desktop::icons::EmbeddedAssets);
     app.on_reopen(|cx: &mut App| {
-        open_or_focus_main_window(cx, false);
+        if !QUIT_INITIATED.load(Ordering::Acquire) {
+            open_or_focus_main_window(cx, false);
+        }
     });
 
     app.run(|cx: &mut App| {
@@ -182,21 +242,22 @@ fn main() {
 
         // Install macOS top-right menu bar icon (left-click: open, right-click: quit menu).
         if let Some((handle, mut tray_rx)) = tray::install_tray() {
-            cx.set_global(GlobalTray(handle));
+            cx.set_global(GlobalTray(Some(handle)));
             cx.spawn(async move |cx| {
                 while let Some(cmd) = tray_rx.next().await {
                     cx.update(|cx| match cmd {
                         TrayCommand::ShowWindow => {
-                            open_or_focus_main_window(cx, false);
+                            if !QUIT_INITIATED.load(Ordering::Acquire) {
+                                open_or_focus_main_window(cx, false);
+                            }
                         }
                         TrayCommand::OpenSettings => {
-                            open_settings_in_main_window(cx);
+                            if !QUIT_INITIATED.load(Ordering::Acquire) {
+                                open_settings_in_main_window(cx);
+                            }
                         }
-                        TrayCommand::QuitApp => cx.quit(),
-                        TrayCommand::QuitCompletely => {
-                            stop_local_daemon();
-                            cx.quit();
-                        }
+                        TrayCommand::QuitApp => perform_strict_quit(cx, false),
+                        TrayCommand::QuitCompletely => perform_strict_quit(cx, true),
                     });
                 }
             })
@@ -206,16 +267,21 @@ fn main() {
         cx.on_action(|_: &OpenSettings, cx: &mut App| {
             open_settings_in_main_window(cx);
         });
+        cx.on_action(|_: &OpenShepherd, cx: &mut App| {
+            open_or_focus_main_window(cx, false);
+            if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.open_assistant(cx);
+                });
+            }
+        });
         cx.on_action(|_: &CloseWindow, cx: &mut App| {
             if let Some(window) = cx.active_window() {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
             }
         });
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
-        cx.on_action(|_: &QuitCompletely, cx: &mut App| {
-            stop_local_daemon();
-            cx.quit();
-        });
+        cx.on_action(|_: &Quit, cx: &mut App| perform_strict_quit(cx, false));
+        cx.on_action(|_: &QuitCompletely, cx: &mut App| perform_strict_quit(cx, true));
         cx.on_action(|_: &SplitPaneRight, cx: &mut App| {
             if let Some(handle) = cx.try_global::<GlobalMainWindow>().and_then(|g| g.0) {
                 let _ = handle.update(cx, |app, _, cx| {
@@ -282,8 +348,13 @@ fn main() {
 
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-0", OpenShepherd, None),
+            KeyBinding::new("ctrl-0", OpenShepherd, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("cmd-alt-q", QuitCompletely, None),
+            KeyBinding::new("ctrl-alt-q", QuitCompletely, None),
             KeyBinding::new("cmd-d", SplitPaneRight, None),
             KeyBinding::new("cmd-shift-d", SplitPaneDown, None),
             KeyBinding::new("cmd-shift-w", CloseFocusedPane, None),
@@ -295,17 +366,30 @@ fn main() {
             KeyBinding::new("cmd-shift-v", ToggleVoiceCapture, None),
         ]);
 
-        // Closing the window only hides the foreground UI; xQcode stays alive in the menu bar.
+        // On macOS, closing the window keeps xQcode reachable in the menu bar unless Quit was
+        // requested; on non-macOS platforms (no menu bar tray), closing the last window strictly quits.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.set_global(GlobalMainWindow(None));
-                tray::set_foreground_mode(false);
+                if QUIT_INITIATED.load(Ordering::Acquire) {
+                    cx.quit();
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    tray::set_foreground_mode(false);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    perform_strict_quit(cx, false);
+                }
             }
         })
         .detach();
 
         cx.set_menus([
             Menu::new("xQcode").items([
+                MenuItem::action("Open Shepherd", OpenShepherd),
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -335,4 +419,7 @@ fn main() {
 
         open_or_focus_main_window(cx, false);
     });
+
+    // Ensure zero lingering background threads can keep the process alive after app.run() exits.
+    std::process::exit(0);
 }

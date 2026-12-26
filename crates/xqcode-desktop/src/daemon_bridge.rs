@@ -24,6 +24,22 @@ use xqcode_proto::{
 /// Prevents background `DaemonBridge` threads from auto-restarting `xqcd` while
 /// the user is explicitly executing `Quit Completely (App + Daemon)`.
 static QUITTING_DAEMON: AtomicBool = AtomicBool::new(false);
+/// Prevents any `DaemonBridge` reconnect or daemon auto-start once desktop quit starts.
+static QUITTING_APP: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_app_quitting() {
+    QUITTING_APP.store(true, Ordering::Release);
+}
+
+pub fn is_app_quitting() -> bool {
+    QUITTING_APP.load(Ordering::Acquire) || QUITTING_DAEMON.load(Ordering::Acquire)
+}
+
+pub fn pid_file_for_socket(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".pid");
+    PathBuf::from(os)
+}
 
 const MAX_QUEUED_OFFLINE_REQUESTS: usize = 64;
 const AUTOSTART_COOLDOWN: Duration = Duration::from_secs(10);
@@ -112,6 +128,8 @@ enum PendingRpcKind {
     ListProjects,
     AddProject,
     RemoveProject,
+    SteerProject,
+    VerifyProject,
     GetOrCreateAssistant,
     BroadcastPrompt,
     SetSessionKnowledgeMode,
@@ -180,6 +198,8 @@ impl PendingRpcKind {
             DaemonRequest::ListProjects => Self::ListProjects,
             DaemonRequest::AddProject { .. } => Self::AddProject,
             DaemonRequest::RemoveProject { .. } => Self::RemoveProject,
+            DaemonRequest::SteerProject { .. } => Self::SteerProject,
+            DaemonRequest::VerifyProject { .. } => Self::VerifyProject,
             DaemonRequest::GetOrCreateAssistant { .. } => Self::GetOrCreateAssistant,
             DaemonRequest::BroadcastPrompt { .. } => Self::BroadcastPrompt,
             DaemonRequest::SetSessionKnowledgeMode { .. } => Self::SetSessionKnowledgeMode,
@@ -238,49 +258,85 @@ pub fn resolve_xqcd_binary() -> PathBuf {
 
 /// Synchronously sends `DaemonRequest::Shutdown { clear_sessions }` to a running local
 /// `xqcd` daemon over its Unix domain socket and waits briefly for the daemon to exit.
-/// Returns `true` if `xqcd` acknowledged shutdown and closed cleanly.
+/// Falls back to signaling the recorded `<socket>.pid` (`SIGTERM`, then `SIGKILL` if stuck)
+/// so a wedged daemon can never survive `Quit Completely (App + Daemon)`.
+/// Returns `true` if `xqcd` is stopped.
 pub fn shutdown_daemon_sync(socket_path: &Path, clear_sessions: bool) -> bool {
     QUITTING_DAEMON.store(true, Ordering::Release);
+    QUITTING_APP.store(true, Ordering::Release);
     #[cfg(unix)]
     {
         use std::io::{BufRead, Write};
         use std::os::unix::net::UnixStream as StdUnixStream;
 
-        let Ok(mut stream) = StdUnixStream::connect(socket_path) else {
-            return false;
-        };
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+        let pid_path = pid_file_for_socket(socket_path);
+        let recorded_pid = std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .filter(|&pid| pid > 1);
 
-        let env = RpcEnvelope {
-            id: 1,
-            request: DaemonRequest::Shutdown { clear_sessions },
-        };
-        let Ok(mut payload) = serde_json::to_string(&env) else {
-            return false;
-        };
-        payload.push('\n');
-        if stream.write_all(payload.as_bytes()).is_err() {
-            return false;
-        }
-        let _ = stream.flush();
+        let mut stopped = false;
+        if let Ok(mut stream) = StdUnixStream::connect(socket_path) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
 
-        // Wait for the daemon's acknowledgement response so we know all sessions
-        // were killed and cleared from SQLite before we exit.
-        let mut reader = std::io::BufReader::new(stream);
-        let mut line = String::new();
-        let _ = reader.read_line(&mut line);
-        drop(reader);
-
-        // Wait briefly for `xqcd` to finish tearing down its socket and exit.
-        let deadline = Instant::now() + Duration::from_millis(1000);
-        while Instant::now() < deadline {
-            if !socket_path.exists() || StdUnixStream::connect(socket_path).is_err() {
-                return true;
+            let env = RpcEnvelope {
+                id: 1,
+                request: DaemonRequest::Shutdown { clear_sessions },
+            };
+            if let Ok(mut payload) = serde_json::to_string(&env) {
+                payload.push('\n');
+                if stream.write_all(payload.as_bytes()).is_ok() {
+                    let _ = stream.flush();
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                }
             }
-            std::thread::sleep(Duration::from_millis(35));
+
+            // Wait briefly for `xqcd` to finish tearing down its socket and exit.
+            let deadline = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < deadline {
+                if !socket_path.exists() || StdUnixStream::connect(socket_path).is_err() {
+                    stopped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
         }
-        !socket_path.exists() || StdUnixStream::connect(socket_path).is_err()
+
+        if !stopped && let Some(pid) = recorded_pid {
+            let pid_str = pid.to_string();
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid_str])
+                .status();
+            let deadline = Instant::now() + Duration::from_millis(450);
+            while Instant::now() < deadline {
+                let alive = Command::new("/bin/kill")
+                    .args(["-0", &pid_str])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !alive {
+                    stopped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            if !stopped {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", &pid_str])
+                    .status();
+                std::thread::sleep(Duration::from_millis(80));
+                stopped = true;
+            }
+        }
+
+        if stopped || !socket_path.exists() || StdUnixStream::connect(socket_path).is_err() {
+            let _ = std::fs::remove_file(socket_path);
+            let _ = std::fs::remove_file(&pid_path);
+            return true;
+        }
+        false
     }
     #[cfg(not(unix))]
     {
@@ -411,6 +467,12 @@ impl DaemonBridge {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Immediately stops the background reconnect/RPC loop so desktop shutdown never stalls.
+    pub fn shutdown_now(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -728,11 +790,45 @@ impl DaemonBridge {
     }
 
     pub fn add_project(&self, path: String, name: Option<String>) {
-        self.send_request(DaemonRequest::AddProject { path, name });
+        self.send_request(DaemonRequest::AddProject {
+            path,
+            name,
+            create_dir: false,
+            git_init: false,
+            goal: None,
+        });
     }
 
     pub fn remove_project(&self, path: String) {
         self.send_request(DaemonRequest::RemoveProject { path });
+    }
+
+    pub fn steer_project(
+        &self,
+        path: String,
+        direction: String,
+        abort_active_swarms: bool,
+        redirect_workers: bool,
+    ) {
+        self.send_request(DaemonRequest::SteerProject {
+            path,
+            direction,
+            abort_active_swarms,
+            redirect_workers,
+        });
+    }
+
+    pub fn verify_project(
+        &self,
+        path: String,
+        command: Option<String>,
+        timeout_secs: Option<u64>,
+    ) {
+        self.send_request(DaemonRequest::VerifyProject {
+            path,
+            command,
+            timeout_secs,
+        });
     }
 
     pub fn get_or_create_assistant(
@@ -960,12 +1056,12 @@ async fn run_bridge_loop(
     let mut queued_requests: VecDeque<BridgeCommand> = VecDeque::new();
     let mut last_autostart: Option<Instant> = None;
 
-    while !shutdown.load(Ordering::Acquire) && !QUITTING_DAEMON.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire) && !is_app_quitting() {
         let mut connect_res = UnixStream::connect(&socket_path).await;
 
         if connect_res.is_err()
             && auto_start
-            && !QUITTING_DAEMON.load(Ordering::Acquire)
+            && !is_app_quitting()
             && last_autostart.is_none_or(|t| t.elapsed() >= AUTOSTART_COOLDOWN)
         {
             last_autostart = Some(Instant::now());
@@ -976,7 +1072,7 @@ async fn run_bridge_loop(
                         "auto-started detached xqcd daemon"
                     );
                     for &delay_ms in AUTOSTART_RETRY_DELAYS_MS {
-                        if shutdown.load(Ordering::Acquire) {
+                        if shutdown.load(Ordering::Acquire) || is_app_quitting() {
                             break;
                         }
                         wait_and_buffer(
@@ -987,7 +1083,7 @@ async fn run_bridge_loop(
                             &mut queued_requests,
                         )
                         .await;
-                        if shutdown.load(Ordering::Acquire) {
+                        if shutdown.load(Ordering::Acquire) || is_app_quitting() {
                             break;
                         }
                         connect_res = UnixStream::connect(&socket_path).await;
@@ -1438,7 +1534,9 @@ fn dispatch_ok_payload(
         }
         PendingRpcKind::ListProjects
         | PendingRpcKind::AddProject
-        | PendingRpcKind::RemoveProject => {
+        | PendingRpcKind::RemoveProject
+        | PendingRpcKind::SteerProject
+        | PendingRpcKind::VerifyProject => {
             if let Some(projects) = decode_direct_or_field::<Vec<ProjectRecord>>(&data, "projects")
             {
                 push_note(inbound, BridgeNotification::ProjectsLoaded(projects));
@@ -2091,6 +2189,10 @@ mod tests {
                             name: "p1".into(),
                             created_at: Utc::now(),
                             updated_at: Utc::now(),
+                            goal: None,
+                            verification_status: xqcode_proto::VerificationStatus::Unverified,
+                            verification_checks: Vec::new(),
+                            last_verified_at: None,
                         }]
                     }),
                 },

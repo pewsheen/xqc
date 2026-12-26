@@ -66,6 +66,14 @@ pub struct ProjectEntry {
     pub name: String,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub verification_status: xqcode_proto::VerificationStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_checks: Vec<xqcode_proto::VerificationCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl ProjectEntry {
@@ -81,6 +89,10 @@ impl ProjectEntry {
             path: normalized,
             name,
             collapsed: false,
+            goal: None,
+            verification_status: xqcode_proto::VerificationStatus::Unverified,
+            verification_checks: Vec::new(),
+            last_verified_at: None,
         }
     }
 }
@@ -1295,11 +1307,31 @@ impl WorkspaceState {
                     existing.name = name;
                     changed = true;
                 }
+                if existing.goal != rec.goal {
+                    existing.goal = rec.goal;
+                    changed = true;
+                }
+                if existing.verification_status != rec.verification_status {
+                    existing.verification_status = rec.verification_status;
+                    changed = true;
+                }
+                if existing.verification_checks != rec.verification_checks {
+                    existing.verification_checks = rec.verification_checks;
+                    changed = true;
+                }
+                if existing.last_verified_at != rec.last_verified_at {
+                    existing.last_verified_at = rec.last_verified_at;
+                    changed = true;
+                }
             } else {
                 self.projects.push(ProjectEntry {
                     path: normalized,
                     name,
                     collapsed: false,
+                    goal: rec.goal,
+                    verification_status: rec.verification_status,
+                    verification_checks: rec.verification_checks,
+                    last_verified_at: rec.last_verified_at,
                 });
                 changed = true;
             }

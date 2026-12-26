@@ -94,12 +94,29 @@ mod macos {
 
             #[unsafe(method(onQuitApp:))]
             fn on_quit_app(&self, _sender: Option<&AnyObject>) {
+                self.detach_status_item();
                 let _ = self.ivars().tx.unbounded_send(TrayCommand::QuitApp);
+                // Safety fallback: if GPUI is idle in Accessory mode (0 windows open) or inside
+                // a nested menu tracking loop and does not process the channel promptly, force
+                // strict exit so the app can never stay stuck in the background.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                    std::process::exit(0);
+                });
             }
 
             #[unsafe(method(onQuitCompletely:))]
             fn on_quit_completely(&self, _sender: Option<&AnyObject>) {
+                self.detach_status_item();
                 let _ = self.ivars().tx.unbounded_send(TrayCommand::QuitCompletely);
+                // Safety fallback: ensure both local xqcd and the desktop app terminate even if
+                // GPUI's async task loop is asleep in Accessory mode.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    let sock = crate::daemon_bridge::default_socket_path();
+                    let _ = crate::daemon_bridge::shutdown_daemon_sync(&sock, true);
+                    std::process::exit(0);
+                });
             }
         }
     );
@@ -113,6 +130,40 @@ mod macos {
             });
             unsafe { msg_send![super(this), init] }
         }
+
+        fn detach_status_item(&self) {
+            let item = self
+                .ivars()
+                .status_item
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            let menu = self
+                .ivars()
+                .menu
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(mtm) = MainThreadMarker::new() {
+                if let Some(ref item) = item {
+                    if let Some(button) = item.button(mtm) {
+                        unsafe {
+                            button.setTarget(None);
+                            button.setAction(None);
+                        }
+                    }
+                    NSStatusBar::systemStatusBar().removeStatusItem(item);
+                }
+                if let Some(ref menu) = menu {
+                    for m_item in menu.itemArray() {
+                        unsafe {
+                            m_item.setTarget(None);
+                            m_item.setAction(None);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub struct TrayHandle {
@@ -121,8 +172,9 @@ mod macos {
         _menu: Retained<NSMenu>,
     }
 
-    impl Drop for TrayHandle {
-        fn drop(&mut self) {
+    impl TrayHandle {
+        pub fn teardown(&mut self) {
+            self._target.detach_status_item();
             if let Some(mtm) = MainThreadMarker::new() {
                 if let Some(button) = self._status_item.button(mtm) {
                     unsafe {
@@ -138,12 +190,12 @@ mod macos {
                 }
                 NSStatusBar::systemStatusBar().removeStatusItem(&self._status_item);
             }
-            if let Ok(mut status_slot) = self._target.ivars().status_item.try_borrow_mut() {
-                *status_slot = None;
-            }
-            if let Ok(mut menu_slot) = self._target.ivars().menu.try_borrow_mut() {
-                *menu_slot = None;
-            }
+        }
+    }
+
+    impl Drop for TrayHandle {
+        fn drop(&mut self) {
+            self.teardown();
         }
     }
 
@@ -274,6 +326,11 @@ pub use macos::{TrayHandle, install_tray, set_foreground_mode};
 
 #[cfg(not(target_os = "macos"))]
 pub struct TrayHandle;
+
+#[cfg(not(target_os = "macos"))]
+impl TrayHandle {
+    pub fn teardown(&mut self) {}
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn install_tray() -> Option<(TrayHandle, UnboundedReceiver<TrayCommand>)> {

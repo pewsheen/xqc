@@ -185,7 +185,14 @@ impl XqcodeApp {
         );
 
         let quit_sub = cx.on_app_quit(|this, _cx| {
+            crate::daemon_bridge::mark_app_quitting();
             this.poll_task = None;
+            this.bridge.shutdown_now();
+            #[cfg(not(test))]
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(900));
+                std::process::exit(0);
+            });
             std::future::ready(())
         });
 
@@ -1652,6 +1659,12 @@ impl XqcodeApp {
         cx.notify();
     }
 
+    /// Stops polling and background daemon bridge loops immediately during app quit.
+    pub fn shutdown_bridge_now(&mut self) {
+        self.poll_task = None;
+        self.bridge.shutdown_now();
+    }
+
     pub fn open_assistant(&mut self, cx: &mut Context<Self>) {
         self.state.close_popovers();
         if let Some(id) = self.state.assistant_session().map(|s| s.id) {
@@ -1675,6 +1688,67 @@ impl XqcodeApp {
             self.state.status_banner =
                 Some("Starting xqcd daemon — opening Shepherd assistant…".to_string());
         }
+        cx.notify();
+    }
+
+    /// Triggers an empirical verification command run against a project workspace.
+    pub fn verify_project(
+        &mut self,
+        path: String,
+        command: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(proj) = self.state.projects.iter_mut().find(|p| p.path == path) {
+            proj.verification_status = xqcode_proto::VerificationStatus::Verifying;
+        }
+        self.state.status_banner = Some(format!(
+            "Running empirical verification for {}…",
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path)
+        ));
+        self.bridge.verify_project(path, command, Some(120));
+        cx.notify();
+    }
+
+    /// Pivots a project's objective/direction in one step via `xqcd`.
+    pub fn steer_project(
+        &mut self,
+        path: String,
+        direction: String,
+        abort_active_swarms: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = direction.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.bridge
+            .steer_project(path.clone(), trimmed.clone(), abort_active_swarms, true);
+        self.state.status_banner = Some(format!(
+            "Pivoting {} -> {}",
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path),
+            trimmed
+        ));
+        cx.notify();
+    }
+
+    /// Prefills Shepherd's composer so the user can type a new direction for a project in 1 click.
+    pub fn prefill_shepherd_pivot(
+        &mut self,
+        project_name: String,
+        project_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_assistant(cx);
+        let prefill = format!("Pivot project \"{project_name}\" ({project_path}) to: ");
+        let existing_len = self.state.composer_text.len();
+        self.state
+            .composer_replace_range(Some(0..existing_len), &prefill);
         cx.notify();
     }
 
@@ -5165,6 +5239,10 @@ mod tests {
             name: "mcp-created-app".into(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            goal: None,
+            verification_status: xqcode_proto::VerificationStatus::Unverified,
+            verification_checks: Vec::new(),
+            last_verified_at: None,
         };
         app.update(vcx, |app, cx| {
             app.bridge
